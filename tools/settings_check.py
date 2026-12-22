@@ -973,6 +973,7 @@ def tunnels(bed):
 @check
 def login_records(bed):
     """What `who`, `last`, `lastlog` and `lastb` say, which read the files the way the system's own programs write them."""
+    if b"GLIBC_" not in Path(bed.server).read_bytes(): raise Skip("musl keeps no such records")
     here = Path("/run/utmp")
     new = not here.exists()
     if new: here.touch()
