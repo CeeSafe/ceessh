@@ -172,7 +172,7 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
         unsafe {
             setsid();
             if (tty >= 0) {
-                ioctl(tty, TIOCSCTTY, 0i32);
+                control(tty, TIOCSCTTY, 0 as *mut void);
                 dup2(tty, 0);
                 dup2(tty, 1);
                 dup2(tty, 2);

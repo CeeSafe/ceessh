@@ -140,9 +140,10 @@ fn makeKey(path: StringView) -> never {
     let Ok(text) = key.toFile("ceessh") else { die("the key cannot be written"); };
     let options = OpenOptions.of().write().create(0o600).exclusive();
     let Ok(var file) = File.openWith(path, options) else { die("the key file exists, or cannot be made"); };
-    if (file.write(text.view().bytes()).isErr() || file.syncAll().isErr()) {
+    if (file.write(text.view().bytes()).isErr()) {
         die("the key file cannot be written");
     }
+    let _ = file.syncAll(); // a file system in memory has nothing to do, and may say so with an error
     var public = String.from(path);
     public.append(".pub");
     let line = key.publicLine("ceessh");

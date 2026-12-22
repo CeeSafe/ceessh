@@ -109,7 +109,7 @@ fn setWindow(fd: i32, columns: u32, rows: u32, width: u32, height: u32) {
         width: saturatingTruncate<u16>(width),
         height: saturatingTruncate<u16>(height),
     };
-    unsafe { ioctl(fd, TIOCSWINSZ, borrow size as *WindowSize as *void); }
+    unsafe { control(fd, TIOCSWINSZ, borrow size as *WindowSize as *void as *mut void); }
 }
 
 /// Applies the client's terminal modes (RFC 4254 §8): pairs of a code and a number, up to code 0.

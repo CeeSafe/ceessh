@@ -15,6 +15,7 @@
     "sys/ioctl.h",
     "sys/socket.h",
     "sys/stat.h",
+    "sys/syscall.h",
     "sys/wait.h",
     "termios.h",
     "time.h",
@@ -89,6 +90,7 @@ extern "C" {
     const SIGSEGV: i32;
     const SIGILL: i32;
     const SIGFPE: i32;
+    const SYS_ioctl: isize;
     const TIOCSWINSZ: usize;
     const TIOCSCTTY: usize;
     const TIOCGWINSZ: usize;
@@ -158,6 +160,10 @@ extern "C" {
     fn grantpt(fd: i32) -> i32;
     fn unlockpt(fd: i32) -> i32;
     fn ptsname(fd: i32) -> *mut CChar;
+    // On Linux `ioctl` is called through `syscall`, for its second argument is a `long` in glibc and an `int` in musl.
+    @cfg("target.linux")
+    fn syscall(number: isize, ...) -> isize;
+    @cfg("!target.linux")
     fn ioctl(fd: i32, request: usize, ...) -> i32;
 }
 
@@ -337,6 +343,16 @@ struct CTexts {
         }
         this.pointers.push(0 as *mut CChar);
         return this.pointers.view().ptr;
+    }
+}
+
+/// `ioctl` for the terminal's requests, whose argument is an address or nothing.
+/// Safety: `argument` is what `request` takes: writable for one that writes.
+unsafe fn control(fd: i32, request: usize, argument: *mut void) -> i32 {
+    if (cfg("target.linux")) {
+        return truncate<i32>(syscall(SYS_ioctl, fd as isize, request, argument));
+    } else {
+        return ioctl(fd, request, argument);
     }
 }
 
