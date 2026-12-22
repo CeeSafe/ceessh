@@ -52,7 +52,7 @@ is `C:\ProgramData\ssh\logs\ceesshd.log`. A user can also run `ceesshd -f config
 ## Packages
 
 `tools/dist.sh` makes an archive of generated C and a Makefile, for systems without this ceesafec: CosmoOS's port builds
-from it. `tools/musl.sh` makes a static Linux program.
+from the one in [`dist/`](dist/README.md). `tools/musl.sh` makes a static Linux program.
 
 What CeeSafe lacked on the way is in [CEESAFE_GAPS.md](CEESAFE_GAPS.md).
 
