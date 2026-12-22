@@ -908,6 +908,29 @@ def security_keys(bed):
                 s.ssh("true", key=c, env=env, ok=0 if option or k in keys[::2] else 255)
 
 
+@check
+def sftp_limits_and_log(bed):
+    def sftp(s, script, ok=0):
+        return run(["sftp", *s.options(), "-P", s.port, "-b", bed.write(script), f"{bed.user}@127.0.0.1"], ok=ok)
+    with tempfile.TemporaryDirectory() as folder:
+        os.chmod(folder, 0o777)
+        with Server(bed, "Subsystem sftp internal-sftp -l INFO") as s:
+            sftp(s, f"cd {folder}\nput /etc/hostname a\nrename a b\nchmod 640 b\nget b {bed.path('got')}\nmkdir d\nrmdir d\nls\nrm b\n")
+            text = s.text()
+            for line in (f"session opened for local user {bed.user} from [", f'open "{folder}/a" flags WRITE,CREATE,TRUNCATE mode 0644',
+                         f'close "{folder}/a" bytes read 0 written {os.path.getsize("/etc/hostname")}', f'posix-rename old "{folder}/a" new "{folder}/b"',
+                         f'set "{folder}/b" mode 640', f'mkdir name "{folder}/d" mode 0777', f'rmdir name "{folder}/d"', f'opendir "{folder}', 'closedir "',
+                         f'remove name "{folder}/b"', f"session closed for local user {bed.user}"): holds(text, line)
+        with Server(bed, "Subsystem sftp internal-sftp -P remove,mkdir -l VERBOSE") as s:
+            r = sftp(s, f"put /etc/hostname {folder}/c\nrm {folder}/c\n", ok=1)
+            holds(r.stderr, "Permission denied")
+            holds(s.text(), "refusing remove request")
+        with Server(bed, "Subsystem sftp internal-sftp -p open,close,read,realpath,stat,lstat,fstat,limits") as s:
+            sftp(s, f"get {folder}/c {bed.path('got')}\n")
+            sftp(s, f"put /etc/hostname {folder}/c\n", ok=1)
+            sftp(s, f"ls {folder}\n", ok=1)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))

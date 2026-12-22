@@ -216,6 +216,9 @@ public interface SftpFiles {
 struct OpenFile<F: SftpFiles> {
     file: F.Open;
     path: Vector<u8>;
+    /// Bytes read from it and written to it.
+    taken: u64;
+    given: u64;
 }
 
 struct OpenDirectory {
@@ -238,9 +241,32 @@ public enum SftpTurn {
     Broken,
 }
 
+/// What a session may ask for beyond the files' own rights: `sftp-server`'s `-R`, `-p` and `-P`.
+public struct SftpLimits {
+    /// Nothing that changes a file.
+    public readOnly: bool;
+    /// Names of requests, by commas: only these when there are any, and never those.
+    public allowed: String;
+    public denied: String;
+    /// Keep a line for the log of each file that is opened, closed or changed; see `takeNotes`.
+    public notes: bool;
+
+    public fn none() -> SftpLimits => SftpLimits {
+        readOnly: false,
+        allowed: String.create(),
+        denied: String.create(),
+        notes: false,
+    };
+}
+
+/// The names of requests, as `SftpLimits` and OpenSSH's `sftp-server -Q requests` have them.
+public fn sftpRequests() -> StringView =>
+    "open,close,read,write,lstat,fstat,setstat,fsetstat,opendir,readdir,remove,mkdir,rmdir,realpath,stat,rename,readlink,symlink,posix-rename,statvfs,fstatvfs,hardlink,fsync,lsetstat,limits,expand-path,copy-data,home-directory,users-groups-by-id";
+
 public struct SftpServer<F: SftpFiles> {
     files: F;
-    readOnly: bool;
+    limits: SftpLimits;
+    notes: Vector<String>;
     input: Vector<u8>;
     /// How much of `input` has been answered.
     at: usize;
@@ -250,9 +276,10 @@ public struct SftpServer<F: SftpFiles> {
 }
 
 impl<F: SftpFiles> SftpServer<F> {
-    public fn create(files: F, readOnly: bool) -> SftpServer<F> => SftpServer {
+    public fn create(files: F, limits: SftpLimits) -> SftpServer<F> => SftpServer {
         files: files,
-        readOnly: readOnly,
+        limits: limits,
+        notes: Vector<String>.create(),
         input: Vector<u8>.create(),
         at: 0,
         output: Vector<u8>.create(),
@@ -265,6 +292,90 @@ impl<F: SftpFiles> SftpServer<F> {
 
     public fn sent(borrow mut this) {
         this.output.clear();
+    }
+
+    /// The lines for the log since the last call.
+    public fn takeNotes(borrow mut this) -> Vector<String> => replace(mut this.notes, Vector<String>.create());
+
+    /// What each open file has moved, for the end of a session that did not close them.
+    public fn closeAll(borrow mut this) {
+        for (i in 0..this.handles.length) { this.closing(i, "forced close"); }
+        this.handles.clear();
+    }
+
+    fn note(borrow mut this, what: StringView, path: Slice<u8>, more: StringView) {
+        if (this.limits.notes) {
+            let name = shownPath(path);
+            var line = String.create();
+            line.format($"{what} \"{name}\"{more}");
+            this.notes.push(line);
+        }
+    }
+
+    fn noteTwo(borrow mut this, what: StringView, from: Slice<u8>, to: Slice<u8>) {
+        if (this.limits.notes) {
+            let a = shownPath(from);
+            let b = shownPath(to);
+            var line = String.create();
+            line.format($"{what} old \"{a}\" new \"{b}\"");
+            this.notes.push(line);
+        }
+    }
+
+    fn noteChange(borrow mut this, path: Slice<u8>, a: borrow SftpAttributes) {
+        if (!this.limits.notes) {
+            return;
+        }
+        var more = String.create();
+        match (a.size) { Some(n) => { more.format($" size {n}"); } null => {} }
+        match (a.permissions) {
+            Some(n) => {
+                more.append(" mode ");
+                more.appendOctal(n as u64);
+            }
+            null => {}
+        }
+        match (a.modified) { Some(n) => { more.format($" modtime {n}"); } null => {} }
+        match (a.user) {
+            Some(n) => {
+                let g = a.group ?? 0;
+                more.format($" owner {n} group {g}");
+            }
+            null => {}
+        }
+        this.note("set", path, more.view());
+    }
+
+    fn closing(borrow mut this, i: usize, what: StringView) {
+        var path = Vector<u8>.create();
+        var more = String.create();
+        match (this.handles[i].asBorrow()) {
+            Some(h) => {
+                match (h) {
+                    SftpHandle.File(f) => {
+                        path = f.path.clone();
+                        more.format($" bytes read {f.taken} written {f.given}");
+                    }
+                    SftpHandle.Directory(d) => { path = d.path.clone(); }
+                }
+            }
+            null => { return; }
+        }
+        this.note(if (more.length > 0) what else "closedir", path.view(), more.view());
+    }
+
+    /// Whether the session may make requests of this name.
+    fn may(borrow mut this, name: StringView) -> Result<void, SftpStatus> {
+        if ((this.limits.allowed.length > 0 && !listHas(this.limits.allowed.view(), name)) ||
+            listHas(this.limits.denied.view(), name)) {
+            if (this.limits.notes) {
+                var line = String.create();
+                line.format($"refusing {name} request");
+                this.notes.push(line);
+            }
+            return refused(SftpStatus.PermissionDenied);
+        }
+        return Ok();
     }
 
     /// Takes what the client sent; `turn` answers it.
@@ -353,10 +464,33 @@ impl<F: SftpFiles> SftpServer<F> {
 
     /// Does one request and replies to it; a failure is for the caller to reply with.
     fn perform(borrow mut this, kind: u8, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
+        let name = match (kind) {
+            FXP_OPEN => "open",
+            FXP_CLOSE => "close",
+            FXP_READ => "read",
+            FXP_WRITE => "write",
+            FXP_LSTAT => "lstat",
+            FXP_FSTAT => "fstat",
+            FXP_SETSTAT => "setstat",
+            FXP_FSETSTAT => "fsetstat",
+            FXP_OPENDIR => "opendir",
+            FXP_READDIR => "readdir",
+            FXP_REMOVE => "remove",
+            FXP_MKDIR => "mkdir",
+            FXP_RMDIR => "rmdir",
+            FXP_REALPATH => "realpath",
+            FXP_STAT => "stat",
+            FXP_RENAME => "rename",
+            FXP_READLINK => "readlink",
+            FXP_SYMLINK => "symlink",
+            _ => "",
+        };
+        if (name.length > 0) { this.may(name)?; }
         match (kind) {
             FXP_OPEN => { return this.open(id, r); }
             FXP_CLOSE => {
                 let i = this.handle(r)?;
+                this.closing(i, "close");
                 this.handles[i] = null;
                 return this.done(id);
             }
@@ -389,6 +523,7 @@ impl<F: SftpFiles> SftpServer<F> {
                 let path = pathIn(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
+                this.noteChange(path.view(), a);
                 this.files.change(path.view(), a, true)?;
                 return this.done(id);
             }
@@ -396,6 +531,11 @@ impl<F: SftpFiles> SftpServer<F> {
                 let i = this.handle(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
+                let path = match (this.handles[i].asBorrow()!) {
+                    SftpHandle.File(f) => f.path.clone(),
+                    SftpHandle.Directory(d) => d.path.clone(),
+                };
+                this.noteChange(path.view(), a);
                 match (this.handles[i].asBorrowMut()!) {
                     SftpHandle.File(f) => { this.files.changeOpen(mut f.file, a)?; }
                     SftpHandle.Directory(d) => { this.files.change(d.path.view(), a, true)?; }
@@ -405,12 +545,14 @@ impl<F: SftpFiles> SftpServer<F> {
             FXP_OPENDIR => {
                 let path = pathIn(r)?;
                 let names = this.files.list(path.view())?;
+                this.note("opendir", path.view(), "");
                 return this.give(id, SftpHandle<F>.Directory(OpenDirectory { path: path, names: names, at: 0 }));
             }
             FXP_READDIR => { return this.readDirectory(id, r); }
             FXP_REMOVE => {
                 let path = pathIn(r)?;
                 this.mayWrite()?;
+                this.note("remove name", path.view(), "");
                 this.files.remove(path.view())?;
                 return this.done(id);
             }
@@ -418,12 +560,17 @@ impl<F: SftpFiles> SftpServer<F> {
                 let path = pathIn(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
-                this.files.makeDirectory(path.view(), (a.permissions ?? 0o777) & 0o777)?;
+                let mode = (a.permissions ?? 0o777) & 0o777;
+                var more = String.from(" mode 0");
+                more.appendOctal(mode as u64);
+                this.note("mkdir name", path.view(), more.view());
+                this.files.makeDirectory(path.view(), mode)?;
                 return this.done(id);
             }
             FXP_RMDIR => {
                 let path = pathIn(r)?;
                 this.mayWrite()?;
+                this.note("rmdir name", path.view(), "");
                 this.files.removeDirectory(path.view())?;
                 return this.done(id);
             }
@@ -436,6 +583,7 @@ impl<F: SftpFiles> SftpServer<F> {
                 let from = pathIn(r)?;
                 let to = pathIn(r)?;
                 this.mayWrite()?;
+                this.noteTwo("rename", from.view(), to.view());
                 this.files.rename(from.view(), to.view(), false)?;
                 return this.done(id);
             }
@@ -449,6 +597,7 @@ impl<F: SftpFiles> SftpServer<F> {
                 let target = pathIn(r)?;
                 let path = pathIn(r)?;
                 this.mayWrite()?;
+                this.noteTwo("symlink", target.view(), path.view());
                 this.files.makeLink(target.view(), path.view())?;
                 return this.done(id);
             }
@@ -458,7 +607,7 @@ impl<F: SftpFiles> SftpServer<F> {
     }
 
     fn mayWrite(borrow this) -> Result<void, SftpStatus> =>
-        if (this.readOnly) refused(SftpStatus.PermissionDenied) else Ok();
+        if (this.limits.readOnly) refused(SftpStatus.PermissionDenied) else Ok();
 
     /// A new handle, and the reply that names it.
     fn give(borrow mut this, id: u32, handle: SftpHandle<F>) -> Result<void, SftpStatus> {
@@ -530,7 +679,16 @@ impl<F: SftpFiles> SftpServer<F> {
             permissions: (a.permissions ?? 0o666) & 0o777,
         };
         let file = this.files.open(path.view(), how)?;
-        return this.give(id, SftpHandle<F>.File(OpenFile<F> { file: file, path: path }));
+        var more = String.from(" flags ");
+        more.append(if (reads && writes) "READ,WRITE" else if (writes) "WRITE" else "READ");
+        if (how.appends) { more.append(",APPEND"); }
+        if (how.creates) { more.append(",CREATE"); }
+        if (how.truncates) { more.append(",TRUNCATE"); }
+        if (how.exclusive) { more.append(",EXCL"); }
+        more.append(" mode 0");
+        more.appendOctal(how.permissions as u64);
+        this.note("open", path.view(), more.view());
+        return this.give(id, SftpHandle<F>.File(OpenFile<F> { file: file, path: path, taken: 0, given: 0 }));
     }
 
     fn read(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
@@ -548,6 +706,7 @@ impl<F: SftpFiles> SftpServer<F> {
         if (n == 0 && most > 0) {
             return refused(SftpStatus.Eof);
         }
+        fileAt(mut this.handles, i)?.taken += n as u64;
         m.truncate(9 + n);
         m.writeBE(5, truncate<u32>(n));
         this.reply(m.view());
@@ -559,6 +718,7 @@ impl<F: SftpFiles> SftpServer<F> {
         let offset = field(r.u64())?;
         let data = field(r.string())?;
         this.files.write(mut fileAt(mut this.handles, i)?.file, offset, data)?;
+        fileAt(mut this.handles, i)?.given += data.length as u64;
         return this.done(id);
     }
 
@@ -603,11 +763,14 @@ impl<F: SftpFiles> SftpServer<F> {
 
     /// SSH_FXP_EXTENDED (draft §8): OpenSSH's extensions.
     fn extended(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
-        match (field(r.text())?) {
+        let request = field(r.text())?;
+        this.may(match (request.splitOnce("@")) { Some(p) => p.left, null => request })?;
+        match (request) {
             "posix-rename@openssh.com" => {
                 let from = pathIn(r)?;
                 let to = pathIn(r)?;
                 this.mayWrite()?;
+                this.noteTwo("posix-rename", from.view(), to.view());
                 this.files.rename(from.view(), to.view(), true)?;
                 return this.done(id);
             }
@@ -627,6 +790,7 @@ impl<F: SftpFiles> SftpServer<F> {
                 let from = pathIn(r)?;
                 let to = pathIn(r)?;
                 this.mayWrite()?;
+                this.noteTwo("hardlink", from.view(), to.view());
                 this.files.hardLink(from.view(), to.view())?;
                 return this.done(id);
             }
@@ -639,6 +803,7 @@ impl<F: SftpFiles> SftpServer<F> {
                 let path = pathIn(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
+                this.noteChange(path.view(), a);
                 this.files.change(path.view(), a, false)?;
                 return this.done(id);
             }
@@ -736,6 +901,12 @@ impl<F: SftpFiles> SftpServer<F> {
         return this.done(id);
     }
 }
+
+/// A path for the log.
+fn shownPath(path: Slice<u8>) -> String => match (StringView.fromUtf8(path)) {
+    Some(t) => String.from(t),
+    null => String.from("(a name that is not UTF-8)"),
+};
 
 /// The open file at `i`; a directory there is a failure.
 fn fileAt<F: SftpFiles>(

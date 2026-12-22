@@ -9,12 +9,17 @@ fn serveSftp() -> never {
         if (i > 2) { options.append(" "); }
         options.append(Process.argument(i) ?? { usage(); });
     }
-    serveSftpWith(options.view());
+    serveSftpWith(options.view(), false);
 }
 
-/// Safety: `umask` and `signal` take and give plain values, and the path lives through `chdir`.
-fn serveSftpWith(options: StringView) -> never {
-    var readOnly = false;
+/// `inside`: in a connection's own process, whose log it uses.
+/// Safety: `umask` and `signal` take and give plain values, and the path lives through `chdir`; the log's statics are set
+/// by the one thread there is.
+fn serveSftpWith(options: StringView, inside: bool) -> never {
+    var limits = SftpLimits.none();
+    var level = LOG_ERROR;
+    var facility: u32 = 4;
+    var onErrors = false;
     var words = Vector<StringView>.create();
     for (w in options.split(" ")) {
         if (w.length > 0) { words.push(w); }
@@ -23,8 +28,8 @@ fn serveSftpWith(options: StringView) -> never {
     while (i < words.length) {
         let option = words[i];
         i += 1;
-        if (option == "-R") {
-            readOnly = true;
+        if (option == "-R" || option == "-e") {
+            if (option == "-R") { limits.readOnly = true; } else { onErrors = true; }
             continue;
         }
         if (i == words.length) {
@@ -43,19 +48,51 @@ fn serveSftpWith(options: StringView) -> never {
                 let mask = value.parseIntRadix<u32>(8) ?? { die("-u needs an octal number"); };
                 unsafe { umask(mask & 0o777); }
             }
-            // OpenSSH's logging options. This server writes no log of transfers yet (docs/PLAN.md, stage 9).
-            "-f" | "-l" => {}
+            "-f" => { facility = facilityOf(value) ?? { usage(); }; }
+            "-l" => { level = logLevel(value) ?? { usage(); }; }
+            "-p" | "-P" => {
+                for (name in value.split(",")) {
+                    if (!listHas(sftpRequests(), name)) { die("a request for -p or -P is not known"); }
+                }
+                if (option == "-p") {
+                    limits.allowed = String.from(value);
+                } else {
+                    limits.denied = String.from(value);
+                }
+            }
+            "-Q" => {
+                if (value != "requests") { usage(); }
+                for (name in sftpRequests().split(",")) { Console.writeLine(name); }
+                Process.exit(0);
+            }
             _ => { usage(); }
         }
     }
     unsafe { signal(SIGPIPE, ignoreSignal()); }
-    var server = SftpServer.create(UnixFiles {}, readOnly);
+    if (inside) {
+        unsafe {
+            LOG_FACILITY = facility;
+            LOG_LEVEL = level;
+        }
+    } else {
+        setLog(onErrors, facility, level);
+    }
+    limits.notes = level >= LOG_INFO;
+    let me = UnixFiles {}.userName(effectiveUser());
+    let from = Environment.variable("SSH_CONNECTION") ?? "";
+    let client = match (from.splitOnce(" ")) { Some(p) => p.left, null => "UNKNOWN" };
+    var line = String.create();
+    line.format($"session opened for local user {me} from [{client}]");
+    logLine(line.view());
+    var server = SftpServer.create(UnixFiles {}, limits);
     let input = Fd { n: 0 };
     let output = Fd { n: 1 };
     var chunk = Vector<u8>.create();
     chunk.resize(256 * 1024, 0);
     loop {
-        match (server.turn()) {
+        let turn = server.turn();
+        for (n in server.takeNotes().view()) { logLine(n.view()); }
+        match (turn) {
             SftpTurn.Broken => { Process.exit(1); }
             SftpTurn.Answered => { if (server.replies().length < 256 * 1024) { continue; } }
             SftpTurn.Waiting => {}
@@ -68,7 +105,14 @@ fn serveSftpWith(options: StringView) -> never {
             continue;
         }
         match (input.read(mut chunk[..])) {
-            Transfer.Moved(0) => { Process.exit(0); }
+            Transfer.Moved(0) => {
+                server.closeAll();
+                for (n in server.takeNotes().view()) { logLine(n.view()); }
+                line.clear();
+                line.format($"session closed for local user {me} from [{client}]");
+                logLine(line.view());
+                Process.exit(0);
+            }
             Transfer.Moved(n) => { server.receive(chunk[..n]); }
             Transfer.Later => { waitOn(0, POLLIN); }
             Transfer.Failed => { Process.exit(1); }

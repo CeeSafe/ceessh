@@ -18,6 +18,8 @@ const LOG_DEBUG: u32 = 5;
 
 /// One thread writes these, before anything is logged.
 static mut LOG_SOCKET: i32 = -1;
+/// Standard error, or a copy of it where a client has that.
+static mut LOG_ERRORS: i32 = 2;
 static mut LOG_FACILITY: u32 = 4;
 static mut LOG_LEVEL: u32 = 3;
 
@@ -107,6 +109,12 @@ fn logSetting() -> String {
     return out;
 }
 
+/// Keeps the way to the log when standard error becomes something else.
+/// Safety: as `openLog`.
+fn keepLog() {
+    unsafe { LOG_ERRORS = fcntl(2, F_DUPFD_CLOEXEC, 16i32); }
+}
+
 fn logLine(text: StringView) {
     logAt(LOG_INFO, text);
 }
@@ -125,7 +133,9 @@ fn logAt(level: u32, text: StringView) {
     }
     let n = unsafe { LOG_SOCKET };
     if (n < 0) {
-        Console.writeErrorLine($"ceesshd[{pid}]: {safe}");
+        var line = String.create();
+        line.format($"ceesshd[{pid}]: {safe}\n");
+        unsafe { write(LOG_ERRORS, line.view().bytes().ptr as *void, line.length); }
         return;
     }
     let priority = unsafe { LOG_FACILITY } * 8 + (if (level <= LOG_ERROR) 3u32 else if (level == LOG_INFO) 6 else 7);

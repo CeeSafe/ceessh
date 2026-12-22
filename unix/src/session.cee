@@ -553,6 +553,7 @@ fn startProgram(
     if (pid == 0) {
         unsafe {
             setsid();
+            if (program.sftp) { keepLog(); }
             if (tty >= 0) {
                 control(tty, TIOCSCTTY, 0 as *mut void);
                 for (n in 0i32..3) { dup2(tty, n); }
@@ -581,7 +582,7 @@ fn startProgram(
         if (program.sftp) {
             // In this process: there may be no file of this program's in the cage. It keeps nothing of the connection.
             closeOthers();
-            serveSftpWith(program.command.asBorrow()!.view());
+            serveSftpWith(program.command.asBorrow()!.view(), true);
         }
         unsafe {
             if (rc.length > 0 || told.length > 0) {
@@ -622,6 +623,6 @@ fn startProgram(
 /// Safety: only this child's copies are closed, and nothing in it uses them after.
 fn closeOthers() {
     for (n in 3i32..1024) {
-        if (n != unsafe { LOG_SOCKET }) { unsafe { close(n); } }
+        if (n != unsafe { LOG_SOCKET } && n != unsafe { LOG_ERRORS }) { unsafe { close(n); } }
     }
 }
