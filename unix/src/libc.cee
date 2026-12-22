@@ -48,6 +48,7 @@ extern "C" {
     static errno: i32;
     const EINTR: i32;
     const EAGAIN: i32;
+    const EADDRINUSE: i32;
     const O_NONBLOCK: i32;
     const O_RDWR: i32;
     const O_NOCTTY: i32;

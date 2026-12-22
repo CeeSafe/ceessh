@@ -307,6 +307,7 @@ fn listenAt(host: StringView?, port: u16, listeners: borrow mut Vector<Fd>) {
     var room = [0u64; 6];
     let hints = borrow mut room[0] as *mut u64 as *mut addrinfo;
     var found = 0 as *mut addrinfo;
+    let shown = host ?? "*";
     unsafe {
         let h = Ptr.toBorrowMut(hints);
         h.ai_family = AF_UNSPEC;
@@ -320,8 +321,13 @@ fn listenAt(host: StringView?, port: u16, listeners: borrow mut Vector<Fd>) {
         var at = found;
         while (!at.isNull()) {
             let a = Ptr.toBorrow(at);
-            let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
-            if (n >= 0) {
+            // The server this one takes over from may not have let go of the port yet: ten seconds at most.
+            var tries = 0;
+            loop {
+                let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
+                if (n < 0) {
+                    break; // this system has no addresses of the family
+                }
                 let fd = Fd.own(n);
                 setOption(n, SOL_SOCKET, SO_REUSEADDR, 1);
                 if (a.ai_family == AF_INET6) {
@@ -333,7 +339,19 @@ fn listenAt(host: StringView?, port: u16, listeners: borrow mut Vector<Fd>) {
                     line.format($"listening on {here.host} port {here.port}");
                     logLine(line.view());
                     listeners.push(fd);
+                    break;
                 }
+                let why = errno;
+                tries += 1;
+                if (why != EADDRINUSE || tries > 40) {
+                    let family = if (a.ai_family == AF_INET6) "IPv6" else "IPv4";
+                    var line = String.create();
+                    line.format($"cannot listen on {shown} port {port} ({family}): error {why}");
+                    logLine(line.view());
+                    break;
+                }
+                var none = Vector<PollEntry>.create();
+                waitFor(mut none, 250);
             }
             at = a.ai_next;
         }
