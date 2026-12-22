@@ -23,17 +23,16 @@ language and the key formats are CeeSafe.
 |---|---|
 | SHA-1, SHA-256, HMAC-SHA-256, AES-128/256 (block, CTR, GCM), constant-time compare | CeeSafe's `lib/std` |
 | SHA-384/512, HMAC-SHA-512, ChaCha20, Poly1305, X25519, Ed25519, ECDH and ECDSA on P-256 and P-384, RSA sign, verify and key generation | `ceetls` (MIT or Apache-2.0), tested with Project Wycheproof's vectors, against OpenSSL, and for timing |
-| Blowfish (for encrypted private keys) | CeeSafeLibs `bcrypt` |
 | Sockets, files, threads, channels, processes with pipes | CeeSafe's `lib/std` |
 
-New cryptography to write: AES-192, SHA-3/SHAKE and ML-KEM-768, sntrup761, P-521, finite-field Diffie-Hellman, UMAC,
-bcrypt-pbkdf. New system code: pseudo-terminals, switching user, ConPTY and the Windows service.
+New cryptography, here in `src/`: AES-192, SHA-3/SHAKE and ML-KEM-768, sntrup761, P-521, finite-field Diffie-Hellman, UMAC,
+and the passwords' hashes. New system code: pseudo-terminals, switching user, ConPTY and the Windows service.
 
 ## 3. The design
 
 - **`ceessh`, a library with no I/O:** bytes in, bytes and events out. Packets, key exchange, authentication, channels,
   SFTP's messages, key files. Every part is tested without a socket, and fuzzed.
-- **`ceessh_crypto`:** the new cryptography, apart, so it can be reviewed alone and later move to `ceetls`.
+  The new cryptography is in files of its own there, so that it can be reviewed alone and later move to `ceetls`.
 - **`ceesshd`, the program:** the configuration, the listener, sessions, and one platform layer with a Unix and a
   Windows implementation. CosmoOS uses the Unix one through its Linux personality.
 - **One process per connection.** The listener accepts and starts a new process of the same program for each connection,
@@ -43,8 +42,9 @@ bcrypt-pbkdf. New system code: pseudo-terminals, switching user, ConPTY and the 
 
 ## 4. Order of work
 
-Each stage ends with something that runs and is tested against stock clients. Stages 1 to 4 are built; what is left of 3
-and 4 is CosmoOS on AArch64 and a real Windows machine.
+Each stage ends with something that runs and is tested against stock clients. **All nine are built.** What is left is a
+real Windows machine and macOS, which nobody has tried: the Unix program is meant for macOS too, and only Linux and CosmoOS
+have run it.
 
 1. **Log in and run a command, on Linux.** Version exchange, strict key exchange (the Terrapin fix), Curve25519, Ed25519
    host key and logins, ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC, rekeying, commands, shells on a terminal, exit
@@ -64,50 +64,47 @@ and 4 is CosmoOS on AArch64 and a real Windows machine.
 
 ## 5. The feature checklist
 
-`[1]` is the stage that does it.
+`[1]` is the stage that did it. Everything here is on Linux; the second table says what CosmoOS and Windows lack of it.
 
 **Transport**
-- [x] Key exchange: `curve25519-sha256`, `ecdh-sha2-nistp256/384` [1]
-- [x] `mlkem768x25519-sha256` [5]
-- [ ] `sntrup761x25519-sha512`, `ecdh-sha2-nistp521`, `diffie-hellman-group14/16/18`, group exchange [9]
-- [x] Strict key exchange, `ext-info`, `server-sig-algs`, rekeying by bytes [1]
-- [x] Ciphers: `chacha20-poly1305@openssh.com`, `aes128/256-gcm@openssh.com`, `aes128/256-ctr` [1]
-- [ ] `aes192-ctr`, rekeying by time [9]
-- [x] MACs: `hmac-sha2-256/512` and their `-etm` forms [1]
-- [ ] `umac-64/128`, `hmac-sha1` (off by default) [9]
-- [ ] Compression `zlib@openssh.com` [9]
-- [x] Host keys: Ed25519, ECDSA, several keys [1]
-- [ ] Host keys: RSA, host certificates, host key rotation (`hostkeys-00`) [5];
-  an agent holding the host key [9]
+- [x] Key exchange: `mlkem768x25519-sha256` [5], `sntrup761x25519-sha512` [9], `curve25519-sha256` [1],
+  `ecdh-sha2-nistp256/384` [1] and `nistp521` [9], `diffie-hellman-group14/16/18` and group exchange [9]
+- [x] Strict key exchange, `ext-info`, `server-sig-algs`, rekeying by bytes [1] and by time [6]
+- [x] Ciphers: `chacha20-poly1305@openssh.com`, `aes128/256-gcm@openssh.com`, `aes128/256-ctr` [1], `aes192-ctr` [9]
+- [x] MACs: `hmac-sha2-256/512` and `-etm` [1]; `umac-64/128` and `hmac-sha1`, off by default [9]
+- [x] Compression `zlib@openssh.com` [9]
+- [x] Host keys: Ed25519, ECDSA [1], RSA, certificates, rotation (`hostkeys-00`) [5], held by an agent [9]
 
 **Logging in**
-- [x] Public keys: Ed25519, ECDSA, RSA (SHA-2 signatures only) [1]
-- [ ] OpenSSH certificates [5]; FIDO keys (`sk-`) [9]
-- [ ] `authorized_keys` with all its options, `AuthorizedKeysCommand`, principals, `TrustedUserCAKeys`, `RevokedKeys` [5];
-  binary revocation lists (KRL) [9]
-- [ ] Password, keyboard-interactive, `AuthenticationMethods`, host-based [8]
-- [ ] `AllowUsers`, `DenyUsers`, groups, `PermitRootLogin`, `MaxAuthTries` [5]
+- [x] Public keys: Ed25519, ECDSA, RSA with SHA-2 [1]; security keys (`sk-`, with touch and PIN rules) [9]
+- [x] Certificates, `TrustedUserCAKeys`, principals, `RevokedKeys` with text and binary lists [5]
+- [x] `authorized_keys` with all its options, `AuthorizedKeysCommand` [5]
+- [x] Password (SHA-crypt, yescrypt, bcrypt hashes; expired ones are changed first), keyboard-interactive,
+  `AuthenticationMethods`, host-based [8]
+- [x] `AllowUsers`, `DenyUsers`, groups, `PermitRootLogin`, `MaxAuthTries` [5]
 
 **Sessions**
-- [x] Shell, command, subsystem, terminal with modes and window size, environment (`AcceptEnv`), signals, exit
-  status, several sessions on one connection [1]
-- [x] SFTP version 3 with `posix-rename`, `statvfs`, `hardlink`, `fsync`, `lsetstat`, `limits`, `expand-path`,
-  `copy-data`, `home-directory`, `users-groups-by-id`; `internal-sftp` with `-R`, `-d` and `-u` [2]
-- [ ] `internal-sftp` with `ChrootDirectory` [6], its log of transfers (`-f`, `-l`) [5], `-P` and `-p` [9]
-- [ ] `ForceCommand`, `PermitTTY`, `PermitUserRC`, `Banner`, message of the day [5]; last login and login records [9]
+- [x] Shell, command, subsystem, terminal with modes and window size, environment, signals, exit status, several sessions
+  on one connection [1]
+- [x] SFTP version 3 with OpenSSH's extensions; `internal-sftp` with all of `sftp-server`'s options [2, 9]
+- [x] `ChrootDirectory` [6], `ForceCommand`, `PermitTTY`, `PermitUserRC`, `Banner`, message of the day [5]
+- [x] Last login and login records (`utmp`, `wtmp`, `lastlog`, `btmp`) [9]
 
-- [x] CosmoOS package and service [3]; Windows: ConPTY terminals, sessions as the user who logged in,
-  `administrators_authorized_keys`, the service, SFTP on its drives [4]
-
-**Forwarding** [7]
-- [ ] Local, remote, Unix sockets, agent, X11; `PermitOpen`, `PermitListen`, `GatewayPorts`, `DisableForwarding`
-- [ ] `PermitTunnel` (tun devices) [9]
+**Forwarding**
+- [x] Local, remote, Unix sockets, agent, X11; `PermitOpen`, `PermitListen`, `GatewayPorts`, `DisableForwarding` [7]
+- [x] `PermitTunnel` (tun and tap devices) [9]
 
 **Running the server**
-- [ ] `sshd_config`: every keyword read; one that is not supported is an error that names it, never ignored [5]
-- [ ] `Match`, `Include`, `-t`, `-T`, `-D`, `-d`, `-e`, `-f`, `-p`, `-h`, `-o` [5]; reload on SIGHUP [6]
-- [ ] Keep-alives, idle timeouts (`ChannelTimeout`, `UnusedConnectionTimeout`) [6]
-- [ ] Syslog and the Windows event log [6]
+- [x] `sshd_config`: every keyword read; one that is not supported is an error that names it, never ignored [5]
+- [x] `Match`, `Include`, `-t`, `-T`, `-G`, `-C`, `-D`, `-d`, `-e`, `-f`, `-p`, `-h`, `-o` [5]; reload on SIGHUP [6]
+- [x] Privilege separation, `MaxStartups`, `LoginGraceTime`, `PerSourcePenalties`, a filter of system calls [6]
+- [x] Keep-alives, `ChannelTimeout`, `UnusedConnectionTimeout`, syslog [6]
+
+| | CosmoOS (its Linux personality) | Windows |
+|---|---|---|
+| Runs, tested | the package, on x86-64 and AArch64, in `make test-ports` | under Wine alone |
+| Rights | as on Linux, but the kernel has no filter of system calls | the process that talks to the client is the system's own account and holds the host keys |
+| Not there | Unix-socket and agent forwarding (a message there carries no Unix socket), login records | Unix sockets, agent, X11, tunnels, `ChrootDirectory` (it refuses the login), `AuthorizedKeysCommand`, host-based logins, `UseDNS`, `HostKeyAgent`, the event log (it has a file) |
 
 ## 6. Left out, and why
 
@@ -117,7 +114,9 @@ and 4 is CosmoOS on AArch64 and a real Windows machine.
 - **PKCS#11 smart cards for host keys.** Vendors ship these as C libraries. An agent holding the host key covers much of it.
 - **The client programs** (`ssh`, `sftp`, `ssh-agent`, `ssh-add`, and `ssh-keygen` beyond making and showing keys).
   You asked for the server; `openssh-client` stays the C package on CosmoOS.
-- **Solaris, AIX and SELinux support.**
+- **Solaris, AIX and SELinux support**, and routing domains (`RDomain`).
+- **CBC ciphers, and passwords hashed with MD5 or DES.** Broken or too weak; OpenSSH has the ciphers off.
+- **`ssh-mldsa44-ed25519` keys**, which OpenSSH 10.6 has and leaves off.
 
 ## 7. Security
 
@@ -132,13 +131,16 @@ checks stop memory errors. They do not stop these:
 - **No outside review.** `ceetls` says of itself that it has had none and should not protect anything until it has. The
   same is true of this.
 
-How it is tested:
+How it is tested (README.md has the commands):
 
-- **Published vectors:** the RFCs', NIST's for SHA-3 and ML-KEM, Project Wycheproof's for the curves, RSA and ML-KEM.
-- **Against others:** OpenSSH's, dropbear's and PuTTY's clients, for every algorithm, both ways.
-- **Hostile clients:** a test client that sends messages out of order, cut short, oversized or altered.
-- **Fuzzing** of every parser, and the allocation-failure sweep.
-- **Timing tests** (dudect's method, `ceetls`'s tool) on every operation with a secret.
+- **Published vectors:** the RFCs', NIST's for SHA-3, Project Wycheproof's for ML-KEM-768 and P-521.
+- **Against others:** OpenSSH's, dropbear's and PuTTY's clients, for every algorithm, both ways; the SFTP server's answers
+  beside those of OpenSSH's; its settings with OpenSSH's own keys, certificates and tools.
+- **Hostile clients:** a client that sends messages out of order, cut short, oversized or altered.
+- **Damage:** messages, SFTP requests, key files, certificates, lists and configurations, changed at random (`CEESSH_FUZZ`).
+- **Timing** (dudect's method) of every new operation with a secret: `tools/timing.py`.
+
+What this does not do: nobody else has read the code, and the tests were written by who wrote it.
 
 **Advice:** keep dropbear as CosmoOS's default until someone outside has reviewed this. Until then it is an optional
 package that you choose to install.
@@ -148,4 +150,5 @@ package that you choose to install.
 - **Two compiler versions.** `ceetls` needs ceesafec 0.95.77 or later and CosmoOS is pinned to 0.95.69. The CosmoOS port
   would build from a source archive that carries the generated C, as `make dist` does, so the pin can stay.
 - **CosmoOS's 1.3 rules** do not list this work, so its pull request will say you chose it.
-- **Windows** needs a real Windows machine for the last tests: GitHub's runners, or yours.
+- **Windows** needs a real Windows machine for the last tests: GitHub's runners, or yours. Passwords above all: Wine takes
+  any.

@@ -22,3 +22,7 @@ Found while writing ceessh, with ceesafec 0.95.118.
    `CreatePseudoConsole`). In use here: `GetProcAddress` and a function type with plain integers (`windows/src/calls.cee`).
 9. **`File.write` first tries `send`** and goes on to `write` only when that says ENOTSOCK. A system whose `send` says
    anything else for a file (CosmoOS said EBADF, until fixed) cannot write one.
+10. **No condition for the processor.** `@cfg` knows systems and not machines, and the numbers of Linux's system calls differ
+    between them. In use here: the number of `read` tells which it is (`unix/src/rights.cee`).
+11. **`@cfg` is refused on C constants and structs** (N0290), so a constant that one system's headers lack cannot be named at
+    all. In use here: only constants that every Unix has, and sums for the rest (`unix/src/records.cee`).

@@ -6,23 +6,26 @@ checklist of features and what is left out are in [docs/PLAN.md](docs/PLAN.md).
 **It has had no outside review. Do not use it to protect anything yet.**
 
 - `src/` is the protocol, with no I/O: bytes in, bytes and events out (`Server`).
-- `unix/` is `ceesshd` for Linux and CosmoOS (macOS to come).
+- `unix/` is `ceesshd` for Linux and CosmoOS. It is meant for macOS too, where nobody has built it yet.
 - `windows/` is `ceesshd` for Windows 10 1809 and later. **It has only run under Wine so far, never on Windows.**
 
 ```sh
 tools/build.sh                         # unix/out/ceesshd
-ceesafec test                          # the library's tests
+ceesafec test                          # the library's tests; CEESSH_FUZZ=5000 for more damaged input
 python3 -I tools/interop.py            # against OpenSSH's, dropbear's and PuTTY's clients
 python3 -I tools/sftp_check.py         # the SFTP server's answers beside those of OpenSSH's
 python3 -I tools/hostile.py            # against clients that break the protocol (needs paramiko)
+python3 -I tools/settings_check.py     # its settings, logins and forwarding, with OpenSSH's tools (as root, for a test user)
+python3 -I tools/timing.py             # whether the new cryptography's time depends on its secrets
 ```
 
-To try it:
+It reads OpenSSH's `sshd_config`, and stops at a keyword that it does not support. As root it serves every user; as
+anyone else, that user. To try it:
 
 ```sh
 unix/out/ceesshd -K /tmp/hostkey
 printf 'Port 2222\nHostKey /tmp/hostkey\nSubsystem sftp internal-sftp\n' > /tmp/ceesshd.conf
-unix/out/ceesshd -f /tmp/ceesshd.conf
+unix/out/ceesshd -D -e -f /tmp/ceesshd.conf     # -D stays in the foreground, -e logs here and not to syslog
 ```
 
 `ceesshd -S` is the SFTP server alone, for another SSH server to run in place of OpenSSH's `sftp-server`.
@@ -42,7 +45,7 @@ ceesshd -K C:\ProgramData\ssh\ssh_host_ed25519_key
 net start ceesshd
 ```
 
-It reads what Windows' own OpenSSH server reads: `C:\ProgramData\ssh\sshd_config`, each user's
+A password is checked by Windows itself. It reads what Windows' own OpenSSH server reads: `C:\ProgramData\ssh\sshd_config`, each user's
 `.ssh\authorized_keys`, `administrators_authorized_keys` for administrators, and the registry's `DefaultShell`. The log
 is `C:\ProgramData\ssh\logs\ceesshd.log`. A user can also run `ceesshd -f config` for themselves, without the service.
 
