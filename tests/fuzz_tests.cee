@@ -1,0 +1,339 @@
+// The files that others write, and SFTP's requests, damaged in many ways: every reader refuses them or makes something of
+// them, and never panics. CEESSH_FUZZ is how many of each (400), CEESSH_SEED another start for the noise.
+
+/// The number in an environment variable.
+fn numberOf(name: StringView, otherwise: u64) -> u64 =>
+    (Environment.variable(name) ?? "").parseInt<u64>() ?? otherwise;
+
+/// `bytes` with a few changes; `other` gives pieces to put in.
+fn damaged(noise: borrow mut Noise, bytes: Slice<u8>, other: Slice<u8>) -> Vector<u8> {
+    var m = Vector<u8>.create();
+    m.extend(bytes);
+    for (k in 0..1 + noise.below(5)) {
+        if (m.length == 0) {
+            break;
+        }
+        let at = noise.below(m.length);
+        match (noise.below(9)) {
+            0 => { m[at] = truncate<u8>(noise.next()); }
+            1 => { m[at] = m[at] ^ truncate<u8>(1u32 << truncate<u32>(noise.below(8))); }
+            2 => { m.truncate(at); }
+            3 => {
+                // A length or a count that is far too large, or nothing.
+                let word: u32 = [0u32, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFF0][noise.below(6)];
+                for (i in 0usize..4) {
+                    if (at + i < m.length) { m[at + i] = truncate<u8>(word >> truncate<u32>(24 - 8 * i)); }
+                }
+            }
+            4 => { m[at] = ["\n", " ", "\"", ",", "%", "*", "=", ":", "\\", "\0"][noise.below(10)].bytes()[0]; }
+            5 => {
+                // Without a piece.
+                let n = noise.below(20).min(m.length - at);
+                m.copyWithin(at + n, at, m.length - at - n);
+                m.truncate(m.length - n);
+            }
+            6 => {
+                // A piece twice.
+                let n = noise.below(200).min(m.length - at);
+                var again = Vector<u8>.create();
+                again.extend(m[at..at + n]);
+                m.extend(again.view());
+            }
+            7 => { m.push(truncate<u8>(noise.next())); }
+            _ => {
+                let from = noise.below(other.length);
+                for (i in 0..noise.below(12)) {
+                    if (at + i < m.length && from + i < other.length) { m[at + i] = other[from + i]; }
+                }
+            }
+        }
+    }
+    return m;
+}
+
+/// A key's or a certificate's blob, damaged, in a line of text as files have it; half the time the text itself is.
+fn damagedLine(noise: borrow mut Noise, line: Slice<u8>) -> String {
+    let text = StringView.fromUtf8(line)!;
+    var parts = Vector<StringView>.create();
+    for (p in text.trim().split(" ")) { parts.push(p); }
+    if (parts.length >= 2 && noise.below(2) == 0) {
+        match (Base64.decode(parts[1].bytes())) {
+            Some(blob) => {
+                let b = damaged(noise, blob.view(), blob.view());
+                var out = String.from(parts[0]);
+                out.append(" ");
+                out.append(Base64.encode(b.view(), true).view());
+                return out;
+            }
+            null => {}
+        }
+    }
+    return String.fromUtf8(damaged(noise, line, line)).ok() ?? String.from(text);
+}
+
+fn file(name: StringView) -> Vector<u8> {
+    var path = String.from("files/");
+    path.append(name);
+    return vectors(path.view());
+}
+
+fn offerOf(line: Slice<u8>) -> Offer? {
+    let h = (StringView.fromUtf8(line) ?? "").splitOnce(" ") ?? { return null; };
+    let data = match (h.right.splitOnce(" ")) { Some(p) => p.left, null => h.right };
+    return Offer.of((Base64.decode(data.trim().bytes())?).view());
+}
+
+@test
+fn damagedKeyFiles() -> Result<void, TestFailure> {
+    var noise = Noise { state: numberOf("CEESSH_SEED", 6364136223846793005) };
+    let rounds = numberOf("CEESSH_FUZZ", 400);
+    let other = file("k_rsa.pub");
+    for (name in ["k_ed25519", "k_ecdsa", "k_rsa", "k_p521"]) {
+        let whole = file(name);
+        let Ok(key) = HostKey.fromFile(whole.view()) else { return Check.fail(name); };
+        // The text between the lines, so that what is damaged is the key and not its Base64.
+        let text = StringView.fromUtf8(whole.view())!;
+        var data = String.create();
+        for (line in text.split("\n")) { if (!line.startsWith("-")) { data.append(line); } }
+        let inside = Base64.decode(data.view().bytes())!;
+        for (round in 0..rounds) {
+            var made = String.from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+            made.append(Base64.encode(damaged(mut noise, inside.view(), other.view()).view(), true).view());
+            made.append("\n-----END OPENSSH PRIVATE KEY-----\n");
+            match (HostKey.fromFile(made.view().bytes())) {
+                Ok(k) => { Check.isTrue(k.blob().length > 0 && k.sign("rsa-sha2-256", "x".bytes()).length > 0, name)?; }
+                Err(_) => {}
+            }
+        }
+        Check.isTrue(key.blob().length > 0, name)?;
+    }
+    Check.isTrue(HostKey.fromFile(file("k_locked").view()).isErr(), "a passphrase")?;
+    return Ok();
+}
+
+@test
+fn damagedLists() -> Result<void, TestFailure> {
+    var noise = Noise { state: numberOf("CEESSH_SEED", 1442695040888963407) };
+    let rounds = numberOf("CEESSH_FUZZ", 400);
+    let peer = peerOf("u", "10.1.2.3");
+    let now: u64 = 1767225600;
+    var why = String.create();
+    let certificate = file("k_ecdsa-cert.pub");
+    let offer = offerOf(certificate.view())!;
+    let plain = offerOf(file("k_ed25519.pub").view())!;
+    let authorities = String.fromUtf8(file("k_ed25519.pub")).ok()!;
+    Check.isTrue(
+        grantFromAuthority(authorities.view(), null, offer, peerOf("u", "10.2.0.1"), now, mut why).isSome(),
+        why.view(),
+    )?;
+    let authorized = file("authorized");
+    Check.isTrue(isRevoked(file("krl").view(), offerOf(file("k_rsa.pub").view())!), "the list's key")?;
+    Check.isTrue(!isRevoked(file("krl").view(), plain), "another key")?;
+    for (round in 0..rounds) {
+        // Certificates, against the authority that made the good one.
+        let line = damagedLine(mut noise, certificate.view());
+        match (offerOf(line.view().bytes())) {
+            Some(o) => {
+                let g = grantFromAuthority(authorities.view(), null, o, peerOf("u", "10.2.0.1"), now, mut why);
+                let same = match (borrow o.certificate) {
+                    Some(c) => c.serial == 7 && c.id.view() == "an id",
+                    null => false,
+                };
+                Check.isTrue(g.isNull() || same, "a damaged certificate counts")?;
+                let _ = isRevoked(file("krl").view(), o);
+            }
+            null => {}
+        }
+        let keys = String.fromUtf8(damaged(mut noise, authorized.view(), certificate.view())).ok() ?? String.create();
+        let _ = grantFromKeys(keys.view(), plain, peer, now, mut why);
+        let _ = grantFromKeys(keys.view(), offer, peer, now, mut why);
+        let _ = isRevoked(damaged(mut noise, file("krl").view(), certificate.view()).view(), offer);
+        let known = String.fromUtf8(
+            damaged(mut noise, file("known").view(), authorized.view()),
+        ).ok() ?? String.create();
+        let _ = knowsHost(known.view(), plain, "h", now);
+        let _ = knowsHost(known.view(), offer, "10.0.0.1", now);
+        let hosts = String.fromUtf8(
+            damaged(mut noise, file("hosts").view(), known.view().bytes()),
+        ).ok() ?? String.create();
+        let _ = trustsUser(hosts.view(), "h", "10.0.0.1", "u", "v");
+        let groups = String.fromUtf8(
+            damaged(mut noise, file("moduli").view(), hosts.view().bytes()),
+        ).ok() ?? String.create();
+        match (pickGroup(groups.view(), 2048, 3072, 8192, truncate<u32>(noise.next()))) {
+            Some(g) => { Check.isTrue(g.prime.length >= 256 && g.prime.length <= 1025, "a group's size")?; }
+            null => {}
+        }
+        let hash = String.fromUtf8(
+            damaged(mut noise, "$6$rounds=1000$abcdefgh$x".bytes(), "$y$j7T$2b$05$".bytes()),
+        ).ok();
+        let _ = hash;
+    }
+    return Ok();
+}
+
+@test
+fn damagedConfiguration() -> Result<void, TestFailure> {
+    var noise = Noise { state: numberOf("CEESSH_SEED", 4354685564936845354) };
+    let peer = peerOf("ab", "10.1.2.3");
+    let good = file("config");
+    match (configOf(StringView.fromUtf8(good.view())!, Some(borrow peer))) {
+        Ok(_) => {}
+        Err(e) => { return Check.fail(e.text().view()); }
+    }
+    for (round in 0..numberOf("CEESSH_FUZZ", 400)) {
+        let bytes = damaged(mut noise, good.view(), file("authorized").view());
+        let text = StringView.fromUtf8(bytes.view()) ?? { continue; };
+        match (configOf(text, Some(borrow peer))) {
+            Ok(c) => {
+                let _ = c.show();
+                let _ = c.algorithms();
+                let _ = c.limits();
+                let _ = c.waysIn();
+                let _ = c.admits(peer);
+                let _ = c.ports();
+                let _ = Gate.of(c);
+                let _ = Pace.begin(0, 0);
+            }
+            Err(e) => { Check.isTrue(e.text().length > 0, "an error's text")?; }
+        }
+    }
+    return Ok();
+}
+
+/// Files that are there and empty, or not, by their names' lengths.
+struct Mirage {}
+
+impl SftpFiles for Mirage {
+    type Open = u8;
+
+    fn open(borrow this, path: Slice<u8>, how: borrow SftpOpen) -> Result<u8, SftpStatus> =>
+        if (path.length % 5 == 1) Err(SftpStatus.NoSuchFile) else Ok(1);
+    fn read(borrow this, file: borrow mut u8, at: u64, into: SliceMut<u8>) -> Result<usize, SftpStatus> =>
+        Ok(if (at > 100000) 0 else into.length.min(7));
+    fn write(borrow this, file: borrow mut u8, at: u64, bytes: Slice<u8>) -> Result<void, SftpStatus> => Ok();
+    fn sync(borrow this, file: borrow mut u8) -> Result<void, SftpStatus> => Ok();
+    fn statOpen(borrow this, file: borrow u8) -> Result<SftpStat, SftpStatus> => Ok(this.one());
+    fn changeOpen(borrow this, file: borrow mut u8, to: borrow SftpAttributes) -> Result<void, SftpStatus> => Ok();
+    fn stat(borrow this, path: Slice<u8>, follow: bool) -> Result<SftpStat, SftpStatus> =>
+        if (path.length % 5 == 1) Err(SftpStatus.NoSuchFile) else Ok(this.one());
+    fn change(borrow this, path: Slice<u8>, to: borrow SftpAttributes, follow: bool) -> Result<void, SftpStatus> =>
+        Ok();
+    fn list(borrow this, path: Slice<u8>) -> Result<Vector<Vector<u8>>, SftpStatus> {
+        var out = Vector<Vector<u8>>.create();
+        for (i in 0..300) { out.push(hexBytes("61ff62")); }
+        return Ok(out);
+    }
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> => Ok();
+    fn makeDirectory(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, SftpStatus> => Ok();
+    fn removeDirectory(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> => Err(SftpStatus.Failure);
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> => Ok(hexBytes("2f61"));
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>, replace: bool) -> Result<void, SftpStatus> => Ok();
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> => Ok(hexBytes("2f61"));
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, SftpStatus> => Ok();
+    fn hardLink(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, SftpStatus> => Ok();
+    fn volume(borrow this, path: Slice<u8>) -> Result<SftpVolume, SftpStatus> => Err(SftpStatus.Failure);
+    fn userName(borrow this, id: u32) -> String => String.from("u");
+    fn groupName(borrow this, id: u32) -> String => String.create();
+    fn home(borrow this, user: StringView) -> Vector<u8>? => null;
+}
+
+impl Mirage {
+    fn one(borrow this) -> SftpStat =>
+        SftpStat { size: 9, user: 1, group: 2, mode: 0o100644, links: 1, accessed: -5, modified: 0x7FFFFFFFFFFFFFFF };
+}
+
+/// SFTP's requests: a conversation of good and damaged ones, in pieces of any size.
+@test
+fn damagedRequests() -> Result<void, TestFailure> {
+    var noise = Noise { state: numberOf("CEESSH_SEED", 2862933555777941757) };
+    // Each is a type, and what follows the request's number.
+    let kinds = [
+        "03:000000012f0000001a00000000", "05:00000004000000000000000000000000000080ff", "06:0000000400000000000000000000000000000003616263",
+        "04:0000000400000000", "07:000000022f61", "08:0000000400000000", "09:000000022f6100000004000001ff",
+        "0a:00000004000000000000000100000000000000ff", "0b:000000012f", "0c:0000000400000000", "0d:000000022f61",
+        "0e:000000022f6200000000", "0f:000000022f62", "10:000000012e", "11:000000022f61", "12:000000022f61000000022f62",
+        "13:000000022f61", "14:000000022f61000000022f62",
+        "c8:00000018706f7369782d72656e616d65406f70656e7373682e636f6d000000022f61000000022f62",
+        "c8:00000013737461747666734061", "c8:000000116673796e63406f70656e7373682e636f6d0000000400000000",
+        "c8:000000126c696d697473406f70656e7373682e636f6d", "c8:0000000d686f6d652d6469726563746f727900000001 75",
+        "c8:00000009636f70792d6461746100000004000000000000000000000000000000000000ffff000000040000000100000000000000 00",
+        "c8:0000001b75736572732d67726f7570732d62792d6964406f70656e7373682e636f6d000000040000000000000004ffffffff",
+    ];
+    for (round in 0..numberOf("CEESSH_FUZZ", 400)) {
+        var s = SftpServer.create(Mirage {}, SftpLimits.none());
+        s.receive(hexBytes("000000050100000003").view());
+        var broken = false;
+        for (step in 0..30) {
+            let halves = kinds[noise.below(kinds.length)].splitOnce(":")!;
+            var body = Vector<u8>.create();
+            for (part in halves.right.split(" ")) { body.extend(hexBytes(part).view()); }
+            if (noise.below(2) == 0) {
+                let b = damaged(mut noise, body.view(), hexBytes("00000004000000000000000400000001").view());
+                body = b;
+            }
+            var m = Vector<u8>.create();
+            m.pushBE(truncate<u32>(body.length + 5));
+            m.extend(hexBytes(halves.left).view());
+            m.pushBE(truncate<u32>(step));
+            m.extend(body.view());
+            if (noise.below(40) == 0) { m[noise.below(5)] = truncate<u8>(noise.next()); }
+            var at: usize = 0;
+            while (at < m.length) {
+                let n = (1 + noise.below(40)).min(m.length - at);
+                s.receive(m[at..at + n]);
+                at += n;
+                loop {
+                    match (s.turn()) {
+                        SftpTurn.Answered => { s.sent(); }
+                        SftpTurn.Waiting => { break; }
+                        SftpTurn.Broken => {
+                            broken = true;
+                            break;
+                        }
+                    }
+                }
+                if (broken) { break; }
+            }
+            if (broken) { break; }
+        }
+        s.closeAll();
+    }
+    return Ok();
+}
+
+/// P-521 against Project Wycheproof's vectors.
+@test
+fn p521() -> Result<void, TestFailure> {
+    let bytes = vectors("p521.txt");
+    var key: P521PublicKey? = null;
+    var signatures = 0;
+    var secrets = 0;
+    for (line in StringView.fromUtf8(bytes.view())!.split("\n")) {
+        var f = Vector<StringView>.create();
+        for (p in line.split(" ")) { f.push(if (p == "-") "" else p); }
+        match (f[0]) {
+            "key" => { key = P521PublicKey.fromBytes(hexBytes(f[1]).view()); }
+            "sign" => {
+                let good = match (borrow key) {
+                    Some(k) => k.verify(hexBytes(f[1]).view(), hexBytes(f[2]).view()),
+                    null => false,
+                };
+                Check.isTrue(good == (f[3] == "valid"), line[..80])?;
+                signatures += 1;
+            }
+            "share" => {
+                let private = P521PrivateKey.fromBytes(hexBytes(f[2]).view())!;
+                let public = P521PublicKey.fromBytes(hexBytes(f[1]).view());
+                Check.isTrue(public.isSome() == (f[3] == "valid"), line[..80])?;
+                match (borrow public) {
+                    Some(p) => { Check.equalBytes(hexBytes(f[4]).view(), private.sharedSecret(p).view())?; }
+                    null => {}
+                }
+                secrets += 1;
+            }
+            _ => {}
+        }
+    }
+    return Check.isTrue(signatures > 300 && secrets > 600, "enough vectors");
+}

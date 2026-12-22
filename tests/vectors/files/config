@@ -1,0 +1,16 @@
+Port 22
+ListenAddress [::1]:2200
+AllowUsers a*@10.0.0.0/8 !b
+Ciphers +aes192-ctr
+RekeyLimit 1G 1h
+PerSourcePenalties crash:90 authfail:5 min:15
+ChannelTimeout session=5m direct-*=1h
+AuthenticationMethods publickey,password publickey
+SetEnv "A=b c" D=e
+Match User a* Address 10.0.0.0/8,!10.1.0.0/16 LocalPort 22
+    ForceCommand internal-sftp -d "/x y"
+    IPQoS af21 cs1
+Match Group g,!h Host *.x
+    PermitOpen h:1 [::1]:2
+Match all
+    Banner none

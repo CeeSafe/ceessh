@@ -1,0 +1,160 @@
+// The measuring half of tools/timing.py, which sets CEESSH_TIMING to `target samples`: each target is timed on a fixed
+// secret (class 0) and on random ones (class 1), chosen before any measuring, as dudect does (Reparaz, Balasch and
+// Verbauwhede, 2017). It writes `class nanoseconds` a line. Without the variable there is nothing to do.
+
+/// What a target does with 66 secret bytes; the public inputs are the same every time.
+struct Timed {
+    target: String;
+    peer: P521PublicKey;
+    digest: [u8; 64];
+    kyberKey: Vector<u8>;
+    primeKey: Vector<u8>;
+    group: NumberGroup;
+    base: Vector<u64>;
+    text: Vector<u8>;
+}
+
+impl Timed {
+    fn create(target: StringView, noise: borrow mut Noise) -> Timed {
+        var d = Vector<u8>.create();
+        d.resize(66, 7);
+        d[0] = 0;
+        var text = Vector<u8>.create();
+        for (i in 0..1024) { text.push(truncate<u8>(noise.next())); }
+        // Any numbers below the modulus are a public key to both; what they say does not matter here.
+        var kyber = Vector<u8>.create();
+        for (i in 0..384 * 3) { kyber.push(truncate<u8>(noise.next()) & (if (i % 3 == 0) 0xFF else 0x77)); }
+        kyber.extend(text[..32]);
+        let group = fixedGroup(2048);
+        let base = group.prime.into(wordsOf(text[..200], group.prime.n.length).view());
+        var bounds = Vector<u32>.create();
+        bounds.resize(PRIME_P, 4591);
+        var numbers = Vector<u32>.create();
+        for (i in 0..PRIME_P) { numbers.push(truncate<u32>(noise.next() % 4591)); }
+        var prime = Vector<u8>.create();
+        primeEncode(numbers.view(), bounds.view(), mut prime);
+        return Timed {
+            target: String.from(target),
+            peer: P521PrivateKey.fromBytes(d.view())!.publicKey(),
+            digest: [0x5Au8; 64],
+            kyberKey: kyber,
+            primeKey: prime,
+            group: group,
+            base: base,
+            text: text,
+        };
+    }
+
+    /// The nanoseconds that the target takes with `secret`.
+    fn run(borrow this, secret: Slice<u8>, sink: borrow mut u64) -> u64 {
+        var out = Vector<u8>.create();
+        var shared = [0u8; 32];
+        var start: u64 = 0;
+        var end: u64 = 0;
+        match (this.target.view()) {
+            "p521-share" => {
+                let k = P521PrivateKey.fromBytes(secret)!;
+                start = Clock.monotonicNanos();
+                out = k.sharedSecret(this.peer);
+                end = Clock.monotonicNanos();
+            }
+            "p521-sign" => {
+                let k = P521PrivateKey.fromBytes(secret)!;
+                start = Clock.monotonicNanos();
+                out = k.sign(this.digest[..])!;
+                end = Clock.monotonicNanos();
+            }
+            "p521-public" => {
+                let k = P521PrivateKey.fromBytes(secret)!;
+                start = Clock.monotonicNanos();
+                let p = k.publicKey();
+                end = Clock.monotonicNanos();
+                out.extend(p.toBytes());
+            }
+            "mlkem" => {
+                start = Clock.monotonicNanos();
+                kyberEncapsulateWith(this.kyberKey.view(), secret[2..34], mut out, mut shared[..]);
+                end = Clock.monotonicNanos();
+            }
+            "sntrup" => {
+                // The polynomial: which of its coefficients are 1, -1 and 0 is the secret.
+                var list = Vector<u32>.create();
+                var noise = Noise { state: secret.readLE<u64>(8) | 1 };
+                for (i in 0..PRIME_P) {
+                    let n = truncate<u32>(noise.next() >> 32);
+                    list.push(if (i < PRIME_WEIGHT) n & ~1u32 else (n & ~3u32) | 1);
+                }
+                start = Clock.monotonicNanos();
+                sortSecret(list.viewMut());
+                var r = Vector<i32>.create();
+                for (n in list.view()) { r.push(truncate<i32>(n & 3) - 1); }
+                primeEncapsulateWith(this.primeKey.view(), mut r, mut out, mut shared[..]);
+                end = Clock.monotonicNanos();
+            }
+            "group14" => {
+                start = Clock.monotonicNanos();
+                let x = this.group.prime.power(this.base.view(), secret[2..]);
+                end = Clock.monotonicNanos();
+                sink ^= x[0];
+            }
+            "umac" => {
+                let m = Umac.create(secret[2..18], 4);
+                start = Clock.monotonicNanos();
+                let tag = m.of(3, this.text.view());
+                end = Clock.monotonicNanos();
+                out.extend(tag[..]);
+            }
+            "aes192" => {
+                out.extend(this.text.view());
+                start = Clock.monotonicNanos();
+                let a = Aes192.create(secret[2..26])!;
+                a.counterMode([1u8; 16], out.viewMut());
+                end = Clock.monotonicNanos();
+            }
+            "control" => {
+                // It leaks one bit on purpose: a test that does not find this finds nothing.
+                start = Clock.monotonicNanos();
+                var x: u64 = 1;
+                for (i in 0..if ((secret[65] & 1) == 0) 400 else 420) { x = x.wrappingMul(3) ^ sink; }
+                sink = x;
+                end = Clock.monotonicNanos();
+            }
+            _ => { panic("no such target"); }
+        }
+        for (b in out.view()) { sink = sink.rotateLeft(5) ^ b as u64; }
+        for (b in shared[..]) { sink = sink.rotateLeft(5) ^ b as u64; }
+        return end - start;
+    }
+}
+
+@test
+fn timing() -> Result<void, TestFailure> {
+    let h = (Environment.variable("CEESSH_TIMING") ?? "").splitOnce(" ") ?? { return Ok(); };
+    let samples = h.right.parseInt<usize>()!;
+    var noise = Noise { state: 6364136223846793005 ^ Clock.monotonicNanos() | 1 };
+    let t = Timed.create(h.left, mut noise);
+    var secrets = Vector<u8>.create();
+    var classes = Vector<u8>.create();
+    for (i in 0..samples) {
+        let class = truncate<u8>(noise.next() >> 40) & 1;
+        classes.push(class);
+        for (k in 0..66) {
+            secrets.push(
+                if (k == 0) 0 else if (class == 1) truncate<u8>(noise.next() >> 32) else if (k == 65) 2 else 0,
+            );
+        }
+    }
+    var times = Vector<u64>.create();
+    var sink: u64 = 0;
+    for (i in 0..samples) {
+        var secret = [0u8; 66];
+        secret[..].copyFrom(secrets[66 * i..66 * i + 66]);
+        times.push(t.run(secret[..], mut sink));
+    }
+    for (i in 0..samples) {
+        let c = classes[i];
+        let n = times[i];
+        Console.writeLine($"{c} {n}");
+    }
+    return Check.isTrue(sink != 1, "");
+}

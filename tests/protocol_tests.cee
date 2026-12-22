@@ -241,7 +241,13 @@ fn addresses() -> Result<void, TestFailure> {
         let h = good.splitOnce("|")!;
         Check.isTrue(matchAddress(h.right, null, h.left) == Listed.Yes, good)?;
     }
-    for (bad in ["10.1.2.3|10.1.2.0/31", "10.1.2.3|::/0", "::1|0.0.0.0/0", "11.0.0.1|10.0.0.0/8", "10.1.2.3|10.1.2.3/8"]) {
+    for (bad in [
+        "10.1.2.3|10.1.2.0/31",
+        "10.1.2.3|::/0",
+        "::1|0.0.0.0/0",
+        "11.0.0.1|10.0.0.0/8",
+        "10.1.2.3|10.1.2.3/8",
+    ]) {
         let h = bad.splitOnce("|")!;
         Check.isTrue(matchAddress(h.right, null, h.left) == Listed.No, bad)?;
     }
@@ -284,7 +290,7 @@ struct Noise {
         return this.state.wrappingMul(0x2545F4914F6CDD1D);
     }
 
-    fn below(borrow mut this, n: usize) -> usize => truncate<usize>(this.next() % n as u64);
+    fn below(borrow mut this, n: usize) -> usize => if (n == 0) 0 else truncate<usize>(this.next() % n as u64);
 }
 
 fn newServer() -> Server {
@@ -299,16 +305,16 @@ fn damagedMessages() -> Result<void, TestFailure> {
     var noise = Noise { state: 88172645463325252 };
     var samples = Vector<Vector<u8>>.create();
     for (h in [
-        "5a0000000773657373696f6e000000050020000000008000",                 // open a session
+        "5a0000000773657373696f6e000000050020000000008000",                                             // open a session
         "6200000000000000077074792d7265710100000005787465726d0000005000000018000000000000000000000000", // pty-req
-        "6200000000000000046578656301000000026c73",                         // exec ls
-        "620000000000000003656e760000000001410000000142",                   // env
+        "6200000000000000046578656301000000026c73",                                                     // exec ls
+        "620000000000000003656e760000000001410000000142",                                               // env
         "62000000000000000d77696e646f772d6368616e67650000000050000000180000000000000000",
         "5e00000000000000056162636465",                                     // data
         "5f0000000000000001000000026162",                                   // extended data
         "5d0000000000001000",                                               // window adjust
         "6000000000", "6100000000",                                         // eof, close
-        "500000000d74637069702d666f7277617264010000000000000016", // global request
+        "500000000d74637069702d666f7277617264010000000000000016",           // global request
         "c0000000026869",                                                   // ping
         "3200000001610000000e7373682d636f6e6e656374696f6e000000046e6f6e65", // a late login
     ]) {
@@ -444,7 +450,19 @@ fn passwords() -> Result<void, TestFailure> {
         Check.isTrue(passwordFits(wrong.view(), p.right) == Some(long), p.right)?;
         count += 1;
     }
-    for (bad in ["", "!", "*", "!$6$abcdefgh$x", "x", "$1$abc$def", "$6$rounds=9999999999$a$b", "$y$j9T$", "$y$jzzzzT$a$b", "$2b$99$x", "$y$"]) {
+    for (bad in [
+        "",
+        "!",
+        "*",
+        "!$6$abcdefgh$x",
+        "x",
+        "$1$abc$def",
+        "$6$rounds=9999999999$a$b",
+        "$y$j9T$",
+        "$y$jzzzzT$a$b",
+        "$2b$99$x",
+        "$y$",
+    ]) {
         Check.isTrue(passwordFits("", bad) != Some(true), bad)?;
     }
     return Check.isTrue(count > 50, "enough vectors");
@@ -453,7 +471,8 @@ fn passwords() -> Result<void, TestFailure> {
 /// Which hosts are trusted, and known; the hashed name is `ssh-keygen -H`'s.
 @test
 fn trustedHosts() -> Result<void, TestFailure> {
-    let list = "# a list\n-bad.example.com\ngood.example.com\n+\n+ +\n10.0.0.1 anna\ngood.example.com -eve\n@group\nx.example.com -tom\n";
+    let list =
+        "# a list\n-bad.example.com\ngood.example.com\n+\n+ +\n10.0.0.1 anna\ngood.example.com -eve\n@group\nx.example.com -tom\n";
     let trusts = (host: StringView, address: StringView, user: StringView, account: StringView) =>
         trustsUser(list, host, address, user, account);
     Check.isTrue(trusts("good.example.com", "10.0.0.9", "tom", "tom") == Some(true), "the same name")?;

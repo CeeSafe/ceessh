@@ -1,0 +1,4 @@
+# keys
+command="echo \"a b\"",no-pty,from="10.0.0.0/8,!10.1.0.0/16,h*",environment="A=1",permitopen="h:1",permitlisten="*:2",expiry-time="20350101",tunnel="3" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGHi4q1bq8d/NAeRlHxNeqM13yayH00EFUmZkMP68m3i for tests only
+cert-authority,principals="u,v*",restrict,port-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGHi4q1bq8d/NAeRlHxNeqM13yayH00EFUmZkMP68m3i for tests only
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQChk/YgCiBO4/hZEHe+KIh4Ov6lVcVggLh8glfrL/FjFmIY6Cy+S+vw2M26e9g4FIYGafLBPB41ku0mq1xWottDgxaOqPeQkn5+AKxED/L/hEpLyKre7/UeZfrgnm8mv3L8gywStaiKJEtUniWtOXCud0YFKKrQiI18uxUpzKNxRdzF5JlM0r1ZyxPf6TztPdaTyPiKGgJ0fyz1izAgGGdZkkeZQ0/L09xlljIs7ELM7isYYLXHAd+uBztSO29YGYZaBxNA30rjBY/iO7ZtTV5b/Wuag2TYdTz2Ieef090nBHUNo0VMJ2/biDJnnraCinmTdkvX+eZ2qxRyHAC2uefr for tests only
