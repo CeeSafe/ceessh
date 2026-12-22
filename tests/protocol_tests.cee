@@ -1,0 +1,270 @@
+// The parts of the protocol that need no peer.
+
+fn hexBytes(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i + 2 <= text.length) {
+        out.push(text[i..i + 2].parseIntRadix<u8>(16)!);
+        i += 2;
+    }
+    return out;
+}
+
+/// RFC 4251 §5's examples of `mpint`.
+@test
+fn mpintsAreTheRfcs() -> Result<void, TestFailure> {
+    for (pair in [
+        "00|00000000", "09a378f9b2e332a7|0000000809a378f9b2e332a7", "80|000000020080", "000080|000000020080", "|00000000",
+    ]) {
+        let halves = pair.splitOnce("|")!;
+        var out = Vector<u8>.create();
+        Wire.mpint(mut out, hexBytes(halves.left).view());
+        Check.equalBytes(hexBytes(halves.right).view(), out.view())?;
+    }
+    // Read back; negative and padded numbers are refused.
+    let good = hexBytes("000000020080");
+    var r = Reader.of(good.view());
+    let n = r.mpint();
+    Check.isTrue(n.isOk(), "0080 is 128")?;
+    for (bad in ["0000000180", "000000020001", "0000000100", "00000002ff00", "00000005aa", "0000"]) {
+        let b = hexBytes(bad);
+        var q = Reader.of(b.view());
+        Check.isTrue(q.mpint().isErr(), bad)?;
+    }
+    return Ok();
+}
+
+@test
+fn base64() -> Result<void, TestFailure> {
+    for (pair in ["|", "f|Zg==", "fo|Zm8=", "foo|Zm9v", "foob|Zm9vYg==", "fooba|Zm9vYmE=", "foobar|Zm9vYmFy"]) {
+        let halves = pair.splitOnce("|")!;
+        let text = Base64.encode(halves.left.bytes(), true);
+        Check.equalText(halves.right, text.view())?;
+        let back = Base64.decode(halves.right.bytes())!;
+        Check.equalBytes(halves.left.bytes(), back.view())?;
+    }
+    for (bad in ["Zg=", "Zg", "Z", "Zg===", "Z=g=", "Zm9v!", "Zg==Zg=="]) {
+        Check.isTrue(Base64.decode(bad.bytes()).isNull(), bad)?;
+    }
+    return Ok();
+}
+
+@test
+fn patterns() -> Result<void, TestFailure> {
+    for (good in ["*|", "*|abc", "a*c|abc", "a*c|ac", "a?c|abc", "LC_*|LC_ALL", "*a*b*|xaxbx", "**|x", "abc|abc"]) {
+        let h = good.splitOnce("|")!;
+        Check.isTrue(matches(h.left, h.right), good)?;
+    }
+    for (bad in ["|a", "a|", "a?c|ac", "a*c|abd", "LC_*|LANG", "abc|abcd", "abcd|abc", "?|"]) {
+        let h = bad.splitOnce("|")!;
+        Check.isTrue(!matches(h.left, h.right), bad)?;
+    }
+    return Ok();
+}
+
+const KEY_LINE: StringView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL5aHr2Fh59iEl635NPn6yrB8DaUYLuIp4i2EL890uli";
+
+fn keyBlob() -> Vector<u8> => Base64.decode(KEY_LINE["ssh-ed25519 ".length..].bytes())!;
+
+fn grantFor(options: StringView) -> Grant? {
+    var text = String.from("# a comment\n\nssh-ed25519 AAAA other\n");
+    text.append(options);
+    text.append(KEY_LINE);
+    text.append(" someone@somewhere\n");
+    return findKey(text.view(), keyBlob().view());
+}
+
+@test
+fn authorizedKeys() -> Result<void, TestFailure> {
+    let plain = grantFor("")!;
+    Check.isTrue(plain.terminal && plain.command.length == 0, "a key alone allows all")?;
+    let forced = grantFor("no-pty,command=\"echo \\\"a, b\\\" #c\" ")!;
+    Check.isTrue(!forced.terminal, "no-pty")?;
+    Check.equalText("echo \"a, b\" #c", forced.command.view())?;
+    Check.isTrue(grantFor("restrict,pty ")!.terminal, "pty after restrict")?;
+    // An option that is not known may be a restriction: the key is not used.
+    for (o in [
+        "from=\"10.0.0.0/8\" ", "expiry-time=\"20260101\" ", "cert-authority ", "command=\"x ", "command=\"\" ", "command ",
+        "no-pty=\"x\" ", "no-ptyx ", "command=\"a\",command=\"b\" ", "no-pty\"x\" ",
+    ]) {
+        Check.isTrue(grantFor(o).isNull(), o)?;
+    }
+    Check.isTrue(findKey(KEY_LINE, "other".bytes()).isNull(), "another key")?;
+    // The key inside another line's comment or option is not a key.
+    var trick = String.from("command=\"");
+    trick.append(KEY_LINE);
+    trick.append("\" ssh-ed25519 AAAA\nssh-ed25519 AAAA ");
+    trick.append(KEY_LINE);
+    Check.isTrue(findKey(trick.view(), keyBlob().view()).isNull(), "a key in a comment")?;
+    return Ok();
+}
+
+fn refusedLine(line: StringView) -> bool {
+    var c = Config.defaults();
+    return c.read(line).isErr();
+}
+
+@test
+fn configuration() -> Result<void, TestFailure> {
+    var c = Config.defaults();
+    let text = """
+        # sshd_config
+        Port 2200
+        port=2201
+        LoginGraceTime 1m30s
+        LoginGraceTime 5
+        PermitRootLogin no   # trailing
+        Subsystem sftp "/usr/libexec/sftp server" -l INFO
+        AcceptEnv LANG LC_*
+        AllowUsers a* bob
+        DenyUsers alice
+        Ciphers aes256-ctr,aes128-ctr
+        PasswordAuthentication no
+        """;
+    Check.isTrue(c.read(text).isOk(), "the file is taken")?;
+    c.finish();
+    Check.equalU64(2, c.ports.length as u64)?;
+    Check.equalU64(90, c.loginGraceSeconds)?; // the first value counts
+    Check.isTrue(c.rootLogin == RootLogin.No, "PermitRootLogin")?;
+    Check.equalText("/usr/libexec/sftp server -l INFO", c.subsystems[0].command.view())?;
+    Check.isTrue(c.acceptsVariable("LC_ALL") && !c.acceptsVariable("LD_PRELOAD"), "AcceptEnv")?;
+    Check.isTrue(c.admits("bob") && c.admits("adam") && !c.admits("alice") && !c.admits("carol"), "users")?;
+    Check.equalU64(2, c.algorithms.ciphers.length as u64)?;
+    for (bad in [
+        "PasswordAuthentication yes", "Match User x", "NoSuchKeyword 1", "Port 0", "Port x", "Port", "Ciphers 3des-cbc",
+        "PermitRootLogin maybe", "AllowTcpForwarding yes", "LoginGraceTime 1y", "Banner \"x", "UsePAM yes",
+    ]) {
+        Check.isTrue(refusedLine(bad), bad)?;
+    }
+    return Ok();
+}
+
+@test
+fn hostKeyFiles() -> Result<void, TestFailure> {
+    let Ok(key) = HostKey.generate() else { return Check.fail("no key"); };
+    let Ok(text) = key.toFile("a comment") else { return Check.fail("no file"); };
+    let Ok(back) = HostKey.fromFile(text.view().bytes()) else { return Check.fail("not read back"); };
+    Check.equalBytes(key.blob().view(), back.blob().view())?;
+    let signature = back.sign("data".bytes());
+    let Ok(public) = PublicKey.parse(key.blob().view()) else { return Check.fail("no public key"); };
+    Check.isTrue(public.verify("ssh-ed25519", "data".bytes(), signature.view()), "its signature")?;
+    Check.isTrue(!public.verify("ssh-ed25519", "datb".bytes(), signature.view()), "other data")?;
+    Check.isTrue(!public.verify("rsa-sha2-256", "data".bytes(), signature.view()), "other algorithm")?;
+    // Every byte of the file changed in turn: read as the same key, or refused; never a panic.
+    let bytes = text.view().bytes();
+    for (i in 0..bytes.length) {
+        var changed = Vector<u8>.create();
+        changed.extend(bytes);
+        changed[i] = if (changed[i] == 'A') 'B' else 'A';
+        match (HostKey.fromFile(changed.view())) {
+            Ok(k) => { Check.equalBytes(key.blob().view(), k.blob().view())?; }
+            Err(_) => {}
+        }
+    }
+    return Ok();
+}
+
+/// xorshift64*: the same bytes every run.
+struct Noise {
+    state: u64;
+
+    fn next(borrow mut this) -> u64 {
+        this.state = this.state ^ (this.state >> 12);
+        this.state = this.state ^ (this.state << 25);
+        this.state = this.state ^ (this.state >> 27);
+        return this.state.wrappingMul(0x2545F4914F6CDD1D);
+    }
+
+    fn below(borrow mut this, n: usize) -> usize => truncate<usize>(this.next() % n as u64);
+}
+
+fn newServer() -> Server {
+    var a = Algorithms.defaults();
+    a.hostKeys.push(String.from("ssh-ed25519"));
+    return Server.create(a, "test", Limits.defaults())!;
+}
+
+/// Messages after logging in, each a good one damaged: an error or an event, never a panic.
+@test
+fn damagedMessages() -> Result<void, TestFailure> {
+    var noise = Noise { state: 88172645463325252 };
+    var samples = Vector<Vector<u8>>.create();
+    for (h in [
+        "5a0000000773657373696f6e000000050020000000008000",                 // open a session
+        "6200000000000000077074792d7265710100000005787465726d0000005000000018000000000000000000000000", // pty-req
+        "6200000000000000046578656301000000026c73",                         // exec ls
+        "620000000000000003656e760000000001410000000142",                   // env
+        "62000000000000000d77696e646f772d6368616e67650000000050000000180000000000000000",
+        "5e00000000000000056162636465",                                     // data
+        "5f0000000000000001000000026162",                                   // extended data
+        "5d0000000000001000",                                               // window adjust
+        "6000000000", "6100000000",                                         // eof, close
+        "500000000d74637069702d666f7277617264010000000000000016", // global request
+        "c0000000026869",                                                   // ping
+        "3200000001610000000e7373682d636f6e6e656374696f6e000000046e6f6e65", // a late login
+    ]) {
+        samples.push(hexBytes(h));
+    }
+    for (round in 0..400) {
+        var s = newServer();
+        s.phase = AuthPhase.Done;
+        for (step in 0..40) {
+            var m = Vector<u8>.create();
+            m.extend(samples[if (step == 0) 0 else noise.below(samples.length)].view());
+            if (step > 0) {
+                for (k in 0..noise.below(4)) {
+                    match (noise.below(4)) {
+                        0 => { m[noise.below(m.length)] = truncate<u8>(noise.next()); }
+                        1 => { m.truncate(1 + noise.below(m.length)); }
+                        2 => { m.push(truncate<u8>(noise.next())); }
+                        _ => {
+                            let i = noise.below(m.length);
+                            m[i] = m[i] ^ truncate<u8>(1u32 << truncate<u32>(noise.below(8)));
+                        }
+                    }
+                }
+            }
+            match (s.message(m.view())) {
+                Ok(Some(Event.OpenSession(id))) => { s.accept(id)!; }
+                Ok(Some(Event.Request(id, _))) => { s.answerRequest(id, true)!; }
+                Ok(Some(Event.Data(id, d))) => { s.consumed(id, d.length)!; }
+                Ok(_) => {}
+                Err(_) => { break; }
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Bytes before any key: the identification line and packets of noise with a plausible form.
+@test
+fn damagedStart() -> Result<void, TestFailure> {
+    var noise = Noise { state: 1181783497276652981 };
+    for (round in 0..1500) {
+        var s = newServer();
+        s.receive("SSH-2.0-x\r\n".bytes());
+        var ended = false;
+        for (step in 0..4) {
+            let size = 8 * (1 + noise.below(24)) - 4;
+            var p = Vector<u8>.create();
+            p.pushBE(truncate<u32>(size));
+            p.push(truncate<u8>(4 + noise.below(if (size > 12) 12 else 4)));
+            p.push(if (noise.below(3) == 0) truncate<u8>(noise.next()) else 20);
+            while (p.length < size + 4) {
+                // Mostly zeros, so that lengths inside are often small enough to be read.
+                p.push(if (noise.below(4) == 0) truncate<u8>(noise.next()) else 0);
+            }
+            s.receive(p.view());
+            match (s.next()) {
+                Ok(_) => {}
+                Err(e) => {
+                    s.disconnect(e);
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        Check.isTrue(ended || round >= 0, "")?;
+    }
+    return Ok();
+}

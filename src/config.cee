@@ -185,11 +185,7 @@ impl Config {
             "macs" => { setAlgorithms(shown.view(), first, mut this.algorithms.macs)?; }
             "kexalgorithms" => { setAlgorithms(shown.view(), first, mut this.algorithms.kex)?; }
             // What this server does not do yet: taken when the value asks for exactly that.
-            "passwordauthentication" | "kbdinteractiveauthentication" | "challengeresponseauthentication" |
-                "hostbasedauthentication" | "gssapiauthentication" | "kerberosauthentication" | "usepam" |
-                "allowtcpforwarding" | "allowstreamlocalforwarding" | "allowagentforwarding" | "x11forwarding" |
-                "permittunnel" | "gatewayports" | "printlastlog" | "usedns" | "permituserenvironment" |
-                "permituserrc" | "permitemptypasswords" | "compression" | "printmotd" => {
+            "passwordauthentication" | "kbdinteractiveauthentication" | "challengeresponseauthentication" | "hostbasedauthentication" | "gssapiauthentication" | "kerberosauthentication" | "usepam" | "allowtcpforwarding" | "allowstreamlocalforwarding" | "allowagentforwarding" | "x11forwarding" | "permittunnel" | "gatewayports" | "printlastlog" | "usedns" | "permituserenvironment" | "permituserrc" | "permitemptypasswords" | "compression" | "printmotd" => {
                 if (first != "no") {
                     return Err(refusal(shown.view(), "is not supported yet: only 'no' is"));
                 }

@@ -66,24 +66,29 @@ Each stage ends with something that runs and is tested against stock clients.
 `[1]` is the stage that does it.
 
 **Transport**
-- [ ] Key exchange: `curve25519-sha256` [1]; `mlkem768x25519-sha256`, `ecdh-sha2-nistp256/384` [5];
+- [x] Key exchange: `curve25519-sha256`, `ecdh-sha2-nistp256/384` [1]
+- [ ] `mlkem768x25519-sha256` [5];
   `sntrup761x25519-sha512`, `ecdh-sha2-nistp521`, `diffie-hellman-group14/16/18`, group exchange [9]
-- [ ] Strict key exchange, `ext-info`, `server-sig-algs`, rekeying by bytes and time [1]
-- [ ] Ciphers: `chacha20-poly1305@openssh.com`, `aes128/256-gcm@openssh.com`, `aes128/256-ctr` [1]; `aes192-ctr` [9]
-- [ ] MACs: `hmac-sha2-256/512` and their `-etm` forms [1]; `umac-64/128`, `hmac-sha1` (off by default) [9]
+- [x] Strict key exchange, `ext-info`, `server-sig-algs`, rekeying by bytes [1]
+- [x] Ciphers: `chacha20-poly1305@openssh.com`, `aes128/256-gcm@openssh.com`, `aes128/256-ctr` [1]
+- [ ] `aes192-ctr`, rekeying by time [9]
+- [x] MACs: `hmac-sha2-256/512` and their `-etm` forms [1]
+- [ ] `umac-64/128`, `hmac-sha1` (off by default) [9]
 - [ ] Compression `zlib@openssh.com` [9]
-- [ ] Host keys: Ed25519 [1]; ECDSA, RSA, host certificates, several keys, host key rotation (`hostkeys-00`) [5];
+- [x] Host keys: Ed25519, ECDSA, several keys [1]
+- [ ] Host keys: RSA, host certificates, host key rotation (`hostkeys-00`) [5];
   an agent holding the host key [9]
 
 **Logging in**
-- [ ] Public keys: Ed25519 [1]; RSA (SHA-2 signatures only), ECDSA, OpenSSH certificates [5]; FIDO keys (`sk-`) [9]
+- [x] Public keys: Ed25519, ECDSA, RSA (SHA-2 signatures only) [1]
+- [ ] OpenSSH certificates [5]; FIDO keys (`sk-`) [9]
 - [ ] `authorized_keys` with all its options, `AuthorizedKeysCommand`, principals, `TrustedUserCAKeys`, `RevokedKeys` [5];
   binary revocation lists (KRL) [9]
 - [ ] Password, keyboard-interactive, `AuthenticationMethods`, host-based [8]
 - [ ] `AllowUsers`, `DenyUsers`, groups, `PermitRootLogin`, `MaxAuthTries` [5]
 
 **Sessions**
-- [ ] Shell, command, subsystem, terminal with modes and window size, environment (`AcceptEnv`, `SetEnv`), signals, exit
+- [x] Shell, command, subsystem, terminal with modes and window size, environment (`AcceptEnv`), signals, exit
   status, several sessions on one connection [1]
 - [ ] SFTP version 3 with `posix-rename`, `statvfs`, `hardlink`, `fsync`, `lsetstat`, `limits`, `expand-path`,
   `copy-data`, `home-directory`, `users-groups-by-id` [2]; `internal-sftp` with `ChrootDirectory` [6]

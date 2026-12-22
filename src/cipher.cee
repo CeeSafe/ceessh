@@ -16,6 +16,8 @@ const MAX_PACKET: u32 = 256 * 1024;
 struct ChaChaKeys {
     body: ChaCha20;
     header: ChaCha20;
+    /// The body's key again, for `applyBody`.
+    fast: ChaCha20Poly1305;
 
     /// The packet's nonce: its sequence number as 64 big-endian bits. The original ChaCha20 has a 64-bit counter
     /// before a 64-bit nonce, so RFC 8439's first nonce word is that counter's high half, always 0 here.
@@ -23,6 +25,13 @@ struct ChaChaKeys {
         var n = [0u8; 12];
         n[..].writeBE(8, sequence);
         return n;
+    }
+
+    /// Encrypts or decrypts the body in place, from the key stream's second block on. lib/std's AEAD uses the same
+    /// key stream from the same block and is several times as fast as `ChaCha20.apply`; its own tag, which is of
+    /// another form than OpenSSH's, is thrown away.
+    fn applyBody(borrow this, sequence: u32, data: SliceMut<u8>) {
+        let _ = this.fast.seal(ChaChaKeys.nonce(sequence), [], data);
     }
 
     /// The tag of `sealed` (the encrypted length and body).
@@ -139,6 +148,7 @@ struct PacketCipher {
             CipherKind.ChaCha20Poly1305 => CipherState.ChaCha(ChaChaKeys {
                 body: ChaCha20.create(key[..32])!,
                 header: ChaCha20.create(key[32..64])!,
+                fast: ChaCha20Poly1305.create(key[..32])!,
             }),
             CipherKind.Aes128Gcm => CipherState.Gcm128(Aes128Gcm.create(key)!, iv12(iv)),
             CipherKind.Aes256Gcm => CipherState.Gcm256(Aes256Gcm.create(key)!, iv12(iv)),
@@ -200,7 +210,7 @@ struct PacketCipher {
             CipherState.ChaCha(k) => {
                 let nonce = ChaChaKeys.nonce(sequence);
                 k.header.apply(nonce, 0, mut out[start..start + 4]);
-                k.body.apply(nonce, 1, mut out[start + 4..end]);
+                k.applyBody(sequence, mut out[start + 4..end]);
                 let tag = k.tag(sequence, out[start..end]);
                 out.extend(tag[..]);
             }
@@ -282,7 +292,7 @@ struct PacketCipher {
                 let tag = k.tag(sequence, input[..end]);
                 good = ConstantTime.equal(tag[..], input[end..end + 16]);
                 if (good) {
-                    k.body.apply(ChaChaKeys.nonce(sequence), 1, mut input[4..end]);
+                    k.applyBody(sequence, mut input[4..end]);
                 }
             }
             CipherState.Gcm128(k, iv) => {

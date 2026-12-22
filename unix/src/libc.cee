@@ -378,10 +378,10 @@ struct Endpoint {
         var port = [0u8; 32];
         let hostAt = borrow mut host[0] as *mut u8 as *mut CChar;
         let portAt = borrow mut port[0] as *mut u8 as *mut CChar;
-        let named = unsafe {
-            getnameinfo(address, length, hostAt, 256, portAt, 32,
-                truncate<i32>(truncate<u32>(NI_NUMERICHOST) | truncate<u32>(NI_NUMERICSERV)))
-        };
+        let named = unsafe { getnameinfo(
+            address, length, hostAt, 256, portAt, 32,
+            truncate<i32>(truncate<u32>(NI_NUMERICHOST) | truncate<u32>(NI_NUMERICSERV)),
+        ) };
         if (named != 0) {
             return Endpoint.unknown();
         }

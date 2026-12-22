@@ -416,7 +416,7 @@ impl Connection {
                 this.grant = grant;
                 var line = String.create();
                 line.format($"Accepted publickey for {user}: {kind} {shown}");
-                    this.note(line.view());
+                this.note(line.view());
                 return this.server.answerAuth(AuthAnswer.Success);
             }
         }
