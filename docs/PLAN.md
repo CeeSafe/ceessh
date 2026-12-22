@@ -68,8 +68,8 @@ and 4 is CosmoOS on AArch64 and a real Windows machine.
 
 **Transport**
 - [x] Key exchange: `curve25519-sha256`, `ecdh-sha2-nistp256/384` [1]
-- [ ] `mlkem768x25519-sha256` [5];
-  `sntrup761x25519-sha512`, `ecdh-sha2-nistp521`, `diffie-hellman-group14/16/18`, group exchange [9]
+- [x] `mlkem768x25519-sha256` [5]
+- [ ] `sntrup761x25519-sha512`, `ecdh-sha2-nistp521`, `diffie-hellman-group14/16/18`, group exchange [9]
 - [x] Strict key exchange, `ext-info`, `server-sig-algs`, rekeying by bytes [1]
 - [x] Ciphers: `chacha20-poly1305@openssh.com`, `aes128/256-gcm@openssh.com`, `aes128/256-ctr` [1]
 - [ ] `aes192-ctr`, rekeying by time [9]

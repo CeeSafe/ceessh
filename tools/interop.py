@@ -124,7 +124,10 @@ def same(got, want):
 
 @check
 def kex_algorithms(bed):
-    for a in ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384"):
+    has = run(["ssh", "-Q", "kex"]).stdout.decode().split()
+    for a in ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384",
+              *["mlkem768x25519-sha256", "mlkem768nistp256-sha256"] * 10):
+        if a not in has: continue # ssh before 9.9
         same(bed.ssh("echo", a, more=["-o", f"KexAlgorithms={a}"]).stdout.decode().strip(), a)
 
 

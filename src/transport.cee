@@ -514,7 +514,7 @@ fn firstName(list: StringView) -> StringView => match (list.splitOnce(",")) {
     null => list,
 };
 
-/// Our public value into `ours`, and the shared secret, as it is hashed (an `mpint`), into `secret`.
+/// Our public value into `ours`, and the shared secret, as it is hashed (an `mpint`, but for ML-KEM), into `secret`.
 fn agree(
     method: KexMethod,
     theirs: Slice<u8>,
@@ -522,25 +522,54 @@ fn agree(
     secret: borrow mut Vector<u8>,
 ) -> Result<void, SshError> {
     match (method) {
-        KexMethod.Curve25519 => {
-            if (theirs.length != 32) {
+        // draft-ietf-sshm-mlkem-hybrid-kex §2: both sides' values stand side by side, and so do the secrets, which are
+        // hashed to a `string` of 32 bytes.
+        KexMethod.MlKem768X25519 | KexMethod.MlKem768P256 => {
+            if (theirs.length < KYBER_KEY) {
                 return Err(SshError.KeyExchange);
             }
-            let k = X25519PrivateKey.generate() ?? { return Err(SshError.Random); };
-            let p = k.publicKey();
-            ours.extend(p[..]);
-            // Null when the result is all zeros: a public value of small order (RFC 8731 §3).
-            var s = k.sharedSecret(theirs) ?? { return Err(SshError.KeyExchange); };
+            var both = [0u8; 64];
+            if (!kyberEncapsulate(theirs[..KYBER_KEY], ours, mut both[..32])?) {
+                return Err(SshError.KeyExchange);
+            }
+            let other = if (method == KexMethod.MlKem768P256) KexMethod.P256 else KexMethod.Curve25519;
+            classic(other, theirs[KYBER_KEY..], ours, mut both[32..])?;
+            var digest = Sha256.of(both[..]);
+            Wire.string(secret, digest[..]);
+            Secret.wipe(mut both);
+            Secret.wipe(mut digest);
+        }
+        KexMethod.P384 => {
+            var s = [0u8; 48];
+            classic(method, theirs, ours, mut s[..])?;
             Wire.mpint(secret, s[..]);
             Secret.wipe(mut s);
         }
+        _ => {
+            var s = [0u8; 32];
+            classic(method, theirs, ours, mut s[..])?;
+            Wire.mpint(secret, s[..]);
+            Secret.wipe(mut s);
+        }
+    }
+    return Ok();
+}
+
+/// Diffie-Hellman on a curve: our public value onto the end of `ours`, and the shared number into `secret`.
+fn classic(
+    method: KexMethod,
+    theirs: Slice<u8>,
+    ours: borrow mut Vector<u8>,
+    secret: SliceMut<u8>,
+) -> Result<void, SshError> {
+    match (method) {
         KexMethod.P256 => {
             let peer = P256PublicKey.fromBytes(theirs) ?? { return Err(SshError.KeyExchange); };
             let k = P256PrivateKey.generate() ?? { return Err(SshError.Random); };
             let p = k.publicKey().toBytes();
             ours.extend(p[..]);
             var s = k.sharedSecret(peer);
-            Wire.mpint(secret, s[..]);
+            secret.copyFrom(s[..]);
             Secret.wipe(mut s);
         }
         KexMethod.P384 => {
@@ -549,7 +578,19 @@ fn agree(
             let p = k.publicKey().toBytes();
             ours.extend(p[..]);
             var s = k.sharedSecret(peer);
-            Wire.mpint(secret, s[..]);
+            secret.copyFrom(s[..]);
+            Secret.wipe(mut s);
+        }
+        _ => {
+            if (theirs.length != 32) {
+                return Err(SshError.KeyExchange);
+            }
+            let k = X25519PrivateKey.generate() ?? { return Err(SshError.Random); };
+            let p = k.publicKey();
+            ours.extend(p[..]);
+            // Null when the result is all zeros: a public value of small order (RFC 8731 §3).
+            var s = k.sharedSecret(theirs) ?? { return Err(SshError.KeyExchange); };
+            secret.copyFrom(s[..]);
             Secret.wipe(mut s);
         }
     }

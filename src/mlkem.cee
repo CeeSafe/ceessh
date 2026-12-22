@@ -1,0 +1,261 @@
+// ML-KEM-768 (FIPS 203), the side that answers: a server only encapsulates. Nothing here takes a time that depends on a
+// secret: no division, branch or index is made from one.
+
+const KYBER_Q: u32 = 3329;
+
+/// 17 to the power of BitRev7(i), modulo q.
+const KYBER_ZETAS: [u16; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+];
+
+/// 17 to the power of 2·BitRev7(i) + 1, modulo q.
+const KYBER_GAMMAS: [u16; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+];
+
+/// `x` modulo q, for `x` below 2^24: a multiplication in place of a division.
+fn kyberReduce(x: u32) -> u16 {
+    let t = truncate<u32>((x as u64 * 5039) >> 24);
+    return kyberOnce(x - t * KYBER_Q);
+}
+
+/// `x` modulo q, for `x` below 2q.
+fn kyberOnce(x: u32) -> u16 {
+    let d = x.wrappingSub(KYBER_Q);
+    return truncate<u16>(d.wrappingAdd(KYBER_Q & 0u32.wrappingSub(d >> 31)));
+}
+
+/// 256 numbers below q: a polynomial, or its transform.
+struct KyberPoly {
+    c: [u16; 256];
+
+    drop {
+        for (i in 0usize..256) { this.c[i] = 0; }
+    }
+
+    fn zero() -> KyberPoly => KyberPoly { c: [0u16; 256] };
+
+    fn add(borrow mut this, other: borrow KyberPoly) {
+        for (i in 0usize..256) { this.c[i] = kyberOnce(this.c[i] as u32 + other.c[i] as u32); }
+    }
+
+    /// Algorithm 9.
+    fn transform(borrow mut this) {
+        var z: usize = 1;
+        var length: usize = 128;
+        while (length >= 2) {
+            var start: usize = 0;
+            while (start < 256) {
+                let zeta = KYBER_ZETAS[z] as u32;
+                z += 1;
+                for (j in start..start + length) {
+                    let t = kyberReduce(zeta * this.c[j + length] as u32) as u32;
+                    let u = this.c[j] as u32;
+                    this.c[j + length] = kyberOnce(u + KYBER_Q - t);
+                    this.c[j] = kyberOnce(u + t);
+                }
+                start += 2 * length;
+            }
+            length /= 2;
+        }
+    }
+
+    /// Algorithm 10.
+    fn untransform(borrow mut this) {
+        var z: usize = 127;
+        var length: usize = 2;
+        while (length <= 128) {
+            var start: usize = 0;
+            while (start < 256) {
+                let zeta = KYBER_ZETAS[z] as u32;
+                z -= 1;
+                for (j in start..start + length) {
+                    let t = this.c[j] as u32;
+                    let u = this.c[j + length] as u32;
+                    this.c[j] = kyberOnce(t + u);
+                    this.c[j + length] = kyberReduce(zeta * kyberOnce(u + KYBER_Q - t) as u32);
+                }
+                start += 2 * length;
+            }
+            length *= 2;
+        }
+        for (i in 0usize..256) { this.c[i] = kyberReduce(this.c[i] as u32 * 3303); }
+    }
+
+    /// Adds the product of two transforms (Algorithm 11).
+    fn addProduct(borrow mut this, a: borrow KyberPoly, b: borrow KyberPoly) {
+        for (i in 0usize..128) {
+            let a0 = a.c[2 * i] as u32;
+            let a1 = a.c[2 * i + 1] as u32;
+            let b0 = b.c[2 * i] as u32;
+            let b1 = b.c[2 * i + 1] as u32;
+            let high = kyberReduce(a1 * b1) as u32;
+            // Each sum is of two products of numbers below q: below 2^25.
+            let c0 = a0 * b0 + high * KYBER_GAMMAS[i] as u32;
+            this.c[2 * i] = kyberOnce(this.c[2 * i] as u32 + kyberReduce(kyberReduceHalf(c0)) as u32);
+            this.c[2 * i + 1] = kyberOnce(
+                this.c[2 * i + 1] as u32 + kyberReduce(kyberReduceHalf(a0 * b1 + a1 * b0)) as u32,
+            );
+        }
+    }
+
+    /// Algorithm 7: numbers below q from SHAKE128 of the public seed and two indices.
+    fn sample(seed: Slice<u8>, first: u8, second: u8) -> KyberPoly {
+        var k = Keccak.create(168);
+        k.absorb(seed);
+        k.absorb([first, second][..]);
+        k.finish(0x1F);
+        var p = KyberPoly.zero();
+        var at: usize = 0;
+        var three = [0u8; 3];
+        while (at < 256) {
+            k.squeeze(mut three[..]);
+            let d1 = three[0] as u32 + 256 * (three[1] as u32 & 15);
+            let d2 = (three[1] as u32 >> 4) + 16 * three[2] as u32;
+            if (d1 < KYBER_Q) {
+                p.c[at] = truncate<u16>(d1);
+                at += 1;
+            }
+            if (d2 < KYBER_Q && at < 256) {
+                p.c[at] = truncate<u16>(d2);
+                at += 1;
+            }
+        }
+        return p;
+    }
+
+    /// Small numbers, from -2 to 2, made of a secret seed (Algorithm 8 with η = 2).
+    fn small(seed: Slice<u8>, number: u8) -> KyberPoly {
+        var k = Keccak.create(136);
+        k.absorb(seed);
+        k.absorb([number][..]);
+        k.finish(0x1F);
+        var bytes = [0u8; 128];
+        k.squeeze(mut bytes[..]);
+        var p = KyberPoly.zero();
+        for (i in 0usize..256) {
+            let b = (bytes[i / 2] as u32) >> truncate<u32>(i % 2 * 4);
+            let x = (b & 1) + ((b >> 1) & 1);
+            let y = ((b >> 2) & 1) + ((b >> 3) & 1);
+            p.c[i] = kyberOnce(x + KYBER_Q - y);
+        }
+        wipeBytes(mut bytes[..]);
+        return p;
+    }
+
+    /// Adds the numbers, each rounded to `bits` bits, to `out` (Compress and ByteEncode).
+    fn compress(borrow this, bits: u32, out: borrow mut Vector<u8>) {
+        var held: u32 = 0;
+        var count: u32 = 0;
+        for (i in 0usize..256) {
+            // round(2^bits x / q): the multiplier is ceil(2^37 / q), exact for every x below q.
+            let n = ((this.c[i] as u64) << bits) + 1664;
+            let v = truncate<u32>((n * 41285358) >> 37) & ((1u32 << bits) - 1);
+            held |= v << count;
+            count += bits;
+            while (count >= 8) {
+                out.push(truncate<u8>(held));
+                held >>= 8;
+                count -= 8;
+            }
+        }
+    }
+}
+
+/// `x`, below 2^25, brought below 2^24 without changing it modulo q.
+fn kyberReduceHalf(x: u32) -> u32 => (x & 0xFFFFFF) + (x >> 24) * 2385;
+
+const KYBER_KEY: usize = 1184;
+const KYBER_CIPHERTEXT: usize = 1088;
+
+/// A new shared secret for the holder of the public key `key`, into `shared` (32 bytes), and what tells it to them, into
+/// `ciphertext`. False if the key is not one.
+fn kyberEncapsulate(key: Slice<u8>, ciphertext: borrow mut Vector<u8>, shared: SliceMut<u8>) -> Result<bool, SshError> {
+    var m = [0u8; 32];
+    if (Random.fill(mut m[..]).isErr()) {
+        return Err(SshError.Random);
+    }
+    let good = kyberEncapsulateWith(key, m[..], ciphertext, shared);
+    wipeBytes(mut m[..]);
+    return Ok(good);
+}
+
+/// Algorithms 17 and 14: with the random bytes `m`.
+fn kyberEncapsulateWith(
+    key: Slice<u8>,
+    m: Slice<u8>,
+    ciphertext: borrow mut Vector<u8>,
+    shared: SliceMut<u8>,
+) -> bool {
+    if (key.length != KYBER_KEY) {
+        return false;
+    }
+    var t = Vector<KyberPoly>.create();
+    for (i in 0usize..3) {
+        var p = KyberPoly.zero();
+        for (k in 0usize..128) {
+            let at = 384 * i + 3 * k;
+            let a = key[at] as u32 | (key[at + 1] as u32 & 15) << 8;
+            let b = key[at + 1] as u32 >> 4 | (key[at + 2] as u32) << 4;
+            if (a >= KYBER_Q || b >= KYBER_Q) {
+                return false; // the modulus check of §7.2
+            }
+            p.c[2 * k] = truncate<u16>(a);
+            p.c[2 * k + 1] = truncate<u16>(b);
+        }
+        t.push(p);
+    }
+    let seed = key[1152..];
+    var both = [0u8; 64];
+    both[..32].copyFrom(m);
+    let digest = Keccak.sha3_256(key);
+    both[32..].copyFrom(digest[..]);
+    var g = Keccak.sha3_512(both[..]);
+    let r = g[32..];
+    var y = Vector<KyberPoly>.create();
+    for (i in 0u8..3) {
+        var p = KyberPoly.small(r, i);
+        p.transform();
+        y.push(p);
+    }
+    for (i in 0usize..3) {
+        var u = KyberPoly.zero();
+        for (j in 0usize..3) {
+            u.addProduct(KyberPoly.sample(seed, truncate<u8>(i), truncate<u8>(j)), y[j]);
+        }
+        u.untransform();
+        u.add(KyberPoly.small(r, 3 + truncate<u8>(i)));
+        u.compress(10, ciphertext);
+    }
+    var v = KyberPoly.zero();
+    for (j in 0usize..3) {
+        v.addProduct(t[j], y[j]);
+    }
+    v.untransform();
+    v.add(KyberPoly.small(r, 6));
+    var message = KyberPoly.zero();
+    for (i in 0usize..256) {
+        let bit = (m[i / 8] as u32 >> truncate<u32>(i % 8)) & 1;
+        message.c[i] = truncate<u16>(0u32.wrappingSub(bit) & 1665);
+    }
+    v.add(message);
+    v.compress(4, ciphertext);
+    shared.copyFrom(g[..32]);
+    wipeBytes(mut g[..]);
+    wipeBytes(mut both[..]);
+    return true;
+}

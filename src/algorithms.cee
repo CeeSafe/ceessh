@@ -3,6 +3,9 @@
 /// How the two sides agree on a secret.
 @derive(Equal)
 public enum KexMethod {
+    /// ML-KEM-768 and Curve25519 together: safe while either is.
+    MlKem768X25519,
+    MlKem768P256,
     Curve25519,
     P256,
     P384,
@@ -44,7 +47,10 @@ public struct Algorithms {
 
     /// Everything this package has, safest first. `hostKeys` is filled from the host keys that were loaded.
     public fn defaults() -> Algorithms {
-        let kex = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384"];
+        let kex = [
+            "mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org", "mlkem768nistp256-sha256",
+            "ecdh-sha2-nistp256", "ecdh-sha2-nistp384",
+        ];
         let ciphers = [
             "chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr",
             "aes256-ctr",
@@ -62,6 +68,8 @@ public struct Algorithms {
 }
 
 fn kexMethodOf(name: StringView) -> KexMethod? => match (name) {
+    "mlkem768x25519-sha256" => Some(KexMethod.MlKem768X25519),
+    "mlkem768nistp256-sha256" => Some(KexMethod.MlKem768P256),
     "curve25519-sha256" | "curve25519-sha256@libssh.org" => Some(KexMethod.Curve25519),
     "ecdh-sha2-nistp256" => Some(KexMethod.P256),
     "ecdh-sha2-nistp384" => Some(KexMethod.P384),

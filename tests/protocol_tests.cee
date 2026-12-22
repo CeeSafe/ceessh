@@ -268,3 +268,40 @@ fn damagedStart() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// ML-KEM-768 against Project Wycheproof's vectors.
+@test
+fn mlkem() -> Result<void, TestFailure> {
+    let d = Keccak.sha3_256("abc".bytes());
+    Check.equalBytes(hexBytes("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532").view(), d[..])?;
+    let Ok(var file) = File.open("tests/vectors/mlkem768.txt") else { return Check.isTrue(false, "the vectors"); };
+    var bytes = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    loop {
+        let Ok(n) = file.read(mut chunk[..]) else { return Check.isTrue(false, "the vectors"); };
+        if (n == 0) { break; }
+        bytes.extend(chunk[..n]);
+    }
+    let text = StringView.fromUtf8(bytes.view())!;
+    var count = 0;
+    for (line in text.split("\n")) {
+        if (line.length == 0 || line.startsWith("#")) {
+            continue;
+        }
+        var parts = Vector<StringView>.create();
+        for (p in line.split("|")) { parts.push(p); }
+        let m = hexBytes(parts[1]);
+        let key = hexBytes(parts[2]);
+        var c = Vector<u8>.create();
+        var k = [0u8; 32];
+        let good = kyberEncapsulateWith(key.view(), m.view(), mut c, mut k[..]);
+        Check.isTrue((parts[0] == "valid") == good, line[..60])?;
+        if (good) {
+            let sum = Sha256.of(c.view());
+            Check.equalBytes(hexBytes(parts[3]).view(), sum[..])?;
+            Check.equalBytes(hexBytes(parts[4]).view(), k[..])?;
+        }
+        count += 1;
+    }
+    return Check.isTrue(count > 50, "enough vectors");
+}
