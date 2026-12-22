@@ -55,7 +55,7 @@ struct Monitor {
     hostKey: Vector<u8>;
     login: Login?;
     /// Lists of methods of which one must be gone through, without those that have succeeded.
-    ways: Vector<String>;
+    ways: Ways;
     /// `keyboard-interactive` has asked for the password.
     asked: bool;
     /// What the methods so far allow together, and how they proved it.
@@ -116,7 +116,7 @@ fn serveConnection(
         session: Vector<u8>.create(),
         hostKey: Vector<u8>.create(),
         login: null,
-        ways: Vector<String>.create(),
+        ways: Ways.none(),
         asked: false,
         held: null,
         proof: String.create(),
@@ -409,8 +409,8 @@ impl Monitor {
         if (first) {
             this.login = Login.begin(this.source, user, this.client, this.here);
             if (this.login.isNull()) { return Ok(false); }
-            this.ways = this.login.asBorrow()!.config.waysIn();
-            if (this.ways.length == 0) { logAt(LOG_ERROR, "the configuration leaves no way to log in"); }
+            this.ways = Ways.of(borrow this.login.asBorrow()!.config);
+            if (this.ways.areNone()) { logAt(LOG_ERROR, "the configuration leaves no way to log in"); }
         }
         let login = this.login.asBorrow()!;
         if (login.peer.user.view() != user) {
@@ -442,7 +442,7 @@ impl Monitor {
             key: Vector<u8>.create(),
         };
         var answer = LOGIN_FAILED;
-        let open = this.canGoOnWith(method);
+        let open = this.ways.take(method);
         match (method) {
             "publickey" => { answer = this.tryKey(login, mut r, open, mut tried)?; }
             "password" => {
@@ -498,7 +498,7 @@ impl Monitor {
                     if (this.proof.length > 0) { this.proof.append("\n"); }
                     this.proof.append(if (tried.proof.length > 0) tried.proof.view() else method);
                     this.usedKeys.push(tried.key);
-                    answer = if (this.advance(method)) LOGIN_DONE else LOGIN_PARTLY;
+                    answer = if (this.ways.advance(method)) LOGIN_DONE else LOGIN_PARTLY;
                 }
                 null => {}
             }
@@ -530,7 +530,7 @@ impl Monitor {
                 this.failures += 1;
                 this.failure = if (known) END_FAILED_LOGIN else END_NO_SUCH_USER;
             }
-            putTexts(mut out, this.goingOn().view());
+            putTexts(mut out, this.ways.next().view());
             out.pushBE(this.login.asBorrow()!.config.limits().authTries);
             return Ok(this.link.send(REPLY, out.view(), []));
         }
@@ -602,7 +602,7 @@ impl Monitor {
             if (!good) {
                 tried.grant = null;
                 tried.why = String.from("its signature is wrong");
-            } else if (!login.present(signature, tried.grant.asBorrow()!)) {
+            } else if (!isPresent(login.config, signature, tried.grant.asBorrow()!)) {
                 tried.grant = null;
                 tried.why = String.from("the security key was not touched, or did not check who touched it");
             }
@@ -610,41 +610,6 @@ impl Monitor {
         tried.proof.format($"publickey {algorithm} ");
         tried.proof.append(Base64.encode(blob, true).view());
         return Ok(LOGIN_FAILED);
-    }
-
-    /// The methods that a login can go on with: the first of each way that is left.
-    fn goingOn(borrow this) -> Vector<String> {
-        var out = Vector<String>.create();
-        for (w in this.ways.view()) {
-            let m = match (w.view().splitOnce(",")) { Some(p) => p.left, null => w.view() };
-            if (m != "none" && !holdsText(out.view(), m)) { out.push(String.from(m)); }
-        }
-        return out;
-    }
-
-    fn canGoOnWith(borrow this, method: StringView) -> bool {
-        for (w in this.ways.view()) {
-            if (w.view() == method ||
-                (w.view().startsWith(method) && w.view()[method.length..].startsWith(","))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// Takes a method that succeeded off the ways that begin with it; true when one of them is at its end.
-    fn advance(borrow mut this, method: StringView) -> bool {
-        for (i in 0..this.ways.length) {
-            if (this.ways[i].view() == method) {
-                return true;
-            }
-            let p = this.ways[i].view().splitOnce(",") ?? { continue; };
-            if (p.left == method) {
-                let rest = String.from(p.right);
-                this.ways[i] = rest;
-            }
-        }
-        return false;
     }
 
     /// Starts the user's process; the end of the link to it that is for the network process.

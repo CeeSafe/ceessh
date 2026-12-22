@@ -114,23 +114,10 @@ struct Connection {
     doors: Vector<Door>;
     /// Connections whose channels are closed, with bytes still to write.
     leaving: Vector<Forward>;
-    /// By the channels' numbers.
-    uses: Vector<Use>;
-    idle: IdleRules;
-    /// When any channel was last used, or the last of them closed.
-    used: u64;
-    unusedSeconds: u64;
+    pace: Pace;
     quick: u32;
     bulk: u32;
     graceSeconds: u64;
-    aliveSeconds: u64;
-    aliveCount: u64;
-    /// Signs of life asked for and not answered.
-    unanswered: u64;
-    rekeySeconds: u64;
-    /// When something last came from the client, and when the keys were last changed, in milliseconds.
-    heard: u64;
-    keyed: u64;
 }
 
 /// Limits from the monitor.
@@ -141,7 +128,7 @@ struct Keeping {
     rekeyBytes: u64;
     rekeySeconds: u64;
     unusedSeconds: u64;
-    idle: IdleRules;
+    channels: Vector<String>;
     /// The traffic classes for terminals, and for the rest.
     quick: u32;
     bulk: u32;
@@ -157,7 +144,7 @@ fn takeLimits(r: borrow mut Reader) -> Result<Keeping, SshError> {
         rekeyBytes: r.u64()?,
         rekeySeconds: r.u64()?,
         unusedSeconds: r.u64()?,
-        idle: IdleRules.of(takeTexts(mut r)?.view()),
+        channels: takeTexts(mut r)?,
         quick: r.u32()?,
         bulk: r.u32()?,
     });
@@ -233,19 +220,10 @@ fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Mess
         forwards: Vector<Forward?>.create(),
         doors: Vector<Door>.create(),
         leaving: Vector<Forward>.create(),
-        uses: Vector<Use>.create(),
-        idle: keeping.idle,
-        used: now,
-        unusedSeconds: keeping.unusedSeconds,
+        pace: Pace.begin(now, keeping.rekeySeconds),
         quick: keeping.quick,
         bulk: keeping.bulk,
         graceSeconds: grace,
-        aliveSeconds: 0,
-        aliveCount: 0,
-        unanswered: 0,
-        rekeySeconds: keeping.rekeySeconds,
-        heard: now,
-        keyed: now,
     };
     c.server.setRekeyBytes(keeping.rekeyBytes);
     return Ok(c);
@@ -260,7 +238,7 @@ impl Connection {
     }
 
     fn run(borrow mut this) {
-        let deadline = this.heard + this.graceSeconds * 1000;
+        let deadline = monotonicMillis() + this.graceSeconds * 1000;
         var chunk = Vector<u8>.create();
         chunk.resize(64 * 1024, 0);
         var polls = Vector<PollEntry>.create();
@@ -331,8 +309,7 @@ impl Connection {
                 match (this.socket.read(chunk.viewMut())) {
                     Transfer.Moved(0) | Transfer.Failed => { return; }
                     Transfer.Moved(n) => {
-                        this.heard = monotonicMillis();
-                        this.unanswered = 0;
+                        this.pace.hear(monotonicMillis());
                         this.server.receive(chunk[..n]);
                     }
                     Transfer.Later => {}
@@ -354,62 +331,25 @@ impl Connection {
         }
     }
 
-    /// Asks for signs of life, and changes the keys, when it is time; how long to wait for the next of these.
+    /// Does what is due by the clock; how long to wait for the next of it.
     fn keepTime(borrow mut this, now: u64) -> Result<i32, SshError> {
-        var next = 0xFFFFFFFFFFFFu64;
-        if (this.aliveSeconds > 0) {
-            let due = this.heard + this.aliveSeconds * 1000 * (this.unanswered + 1);
-            if (now >= due) {
-                if (this.aliveCount > 0 && this.unanswered >= this.aliveCount) {
-                    this.note("timeout: the client does not answer");
-                    return Err(SshError.Disconnected);
-                }
-                this.unanswered += 1;
-                this.server.keepAlive()?;
-                next = this.aliveSeconds * 1000;
-            } else {
-                next = due - now;
-            }
+        var open = Vector<bool>.create();
+        for (i in 0..this.sessions.length.max(this.forwards.length)) {
+            open.push((i < this.sessions.length && this.sessions[i].isSome()) ||
+                (i < this.forwards.length && this.forwards[i].isSome()));
         }
-        if (this.rekeySeconds > 0) {
-            let due = this.keyed + this.rekeySeconds * 1000;
-            if (now >= due) {
-                this.keyed = now;
-                this.server.rekey()?;
-            } else if (due - now < next) {
-                next = due - now;
+        let due = this.pace.keep(mut this.server, now, open.view())?;
+        match (due.end) {
+            Some(why) => {
+                this.note(why.view());
+                return Err(SshError.Disconnected);
             }
+            null => {}
         }
-        let idle = this.closeIdle(now)?;
-        if (idle < next) { next = idle; }
-        return Ok(if (next == 0xFFFFFFFFFFFFu64) -1 else saturatingTruncate<i32>(next));
-    }
-
-    /// Closes the channels, or ends the connection, whose time without use is over; how long to the next of these.
-    fn closeIdle(borrow mut this, now: u64) -> Result<u64, SshError> {
-        var next = 0xFFFFFFFFFFFFu64;
-        var open = false;
-        for (i in 0..this.uses.length) {
-            let id = truncate<u32>(i);
-            let session = i < this.sessions.length && this.sessions[i].isSome();
-            if (!session && !(i < this.forwards.length && this.forwards[i].isSome())) {
-                continue;
-            }
-            open = true;
-            let use = borrow this.uses[i];
-            let own = use.limit > 0;
-            let limit = if (own) use.limit else this.idle.all;
-            if (limit == 0) {
-                continue;
-            }
-            let due = (if (own) use.last else this.used).saturatingAdd(limit);
-            if (now < due) {
-                if (due - now < next) { next = due - now; }
-                continue;
-            }
-            this.uses[i].limit = 0xFFFFFFFFFFFF; // once
+        for (id in due.idle.view()) {
+            let i = id as usize;
             this.note("closing a channel that is not used");
-            match (if (session) this.sessions[i].asBorrowMut() else null) {
+            match (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) {
                 Some(s) => {
                     s.input.shut();
                     s.output.shut();
@@ -422,27 +362,7 @@ impl Connection {
             this.server.eof(id)?;
             this.server.close(id)?;
         }
-        if (this.unusedSeconds > 0 && !open) {
-            let due = this.used + this.unusedSeconds * 1000;
-            if (now >= due) {
-                this.note("closing a connection without channels");
-                return Err(SshError.Disconnected);
-            }
-            if (due - now < next) { next = due - now; }
-        }
-        return Ok(next);
-    }
-
-    /// Marks a channel as used now; `kind`, its type, sets its limit anew.
-    fn touch(borrow mut this, id: u32, kind: StringView?) {
-        let i = id as usize;
-        this.used = monotonicMillis();
-        while (this.uses.length <= i) { this.uses.push(Use { limit: 0, last: 0 }); }
-        this.uses[i].last = this.used;
-        let k = kind ?? { return; };
-        let limit = this.idle.limit(k);
-        // A session's more exact name keeps the limit of the plain one, if it has none of its own.
-        if (limit > 0 || !k.startsWith("session:")) { this.uses[i].limit = limit; }
+        return Ok(match (due.next) { Some(n) => saturatingTruncate<i32>(n), null => -1 });
     }
 
     /// Asks the network to treat what is sent as a class of traffic.
@@ -473,12 +393,16 @@ impl Connection {
         for (i in 0..this.sessions.length) {
             let before = this.server.room(truncate<u32>(i));
             this.pump(i, chunk)?;
-            if (this.server.room(truncate<u32>(i)) != before) { this.touch(truncate<u32>(i), null); }
+            if (this.server.room(truncate<u32>(i)) != before) {
+                this.pace.touch(monotonicMillis(), truncate<u32>(i), null);
+            }
         }
         for (i in 0..this.forwards.length) {
             let before = this.server.room(truncate<u32>(i));
             this.pumpForward(i, chunk)?;
-            if (this.server.room(truncate<u32>(i)) != before) { this.touch(truncate<u32>(i), null); }
+            if (this.server.room(truncate<u32>(i)) != before) {
+                this.pace.touch(monotonicMillis(), truncate<u32>(i), null);
+            }
         }
         var i: usize = 0;
         while (i < this.leaving.length) {
@@ -706,7 +630,7 @@ impl Connection {
             match (this.server.open(what)?) {
                 Some(id) => {
                     this.setForward(id, f);
-                    this.touch(id, kind);
+                    this.pace.touch(monotonicMillis(), id, kind);
                 }
                 null => {}
             }
@@ -821,7 +745,7 @@ impl Connection {
                 Wire.string(mut ask, algorithm.view().bytes());
                 Wire.string(mut ask, hash.view());
                 let signature = this.askMonitor(ASK_SIGN, ask.view())?;
-                this.keyed = monotonicMillis();
+                this.pace.rekeyed(monotonicMillis());
                 return this.server.finishExchange(blob.view(), hash, signature.body.view());
             }
             Event.ProveKeys(blobs) => {
@@ -840,7 +764,7 @@ impl Connection {
                     this.sessions.push(null);
                 }
                 this.sessions[id as usize] = Some(Session.create());
-                this.touch(id, "session");
+                this.pace.touch(monotonicMillis(), id, "session");
                 return this.server.accept(id);
             }
             Event.Request(id, request) => {
@@ -848,7 +772,7 @@ impl Connection {
                 return this.server.answerRequest(id, done);
             }
             Event.OpenForward(id, place) => {
-                this.touch(id, match (borrow place) {
+                this.pace.touch(monotonicMillis(), id, match (borrow place) {
                     Place.Tcp(_, _) => "direct-tcpip",
                     Place.Unix(_) => "direct-streamlocal@openssh.com",
                     Place.Tunnel(_, _) => "tun-connection",
@@ -902,7 +826,7 @@ impl Connection {
                 return this.server.answerListen(found, null);
             }
             Event.Data(id, bytes) => {
-                this.touch(id, null);
+                this.pace.touch(monotonicMillis(), id, null);
                 if ((id as usize) < this.forwards.length) {
                     match (this.forwards[id as usize].asBorrowMut()) {
                         Some(f) => {
@@ -948,7 +872,7 @@ impl Connection {
                     return Ok();
                 }
                 this.sessions[id as usize] = null;
-                this.used = monotonicMillis();
+                this.pace.closed(monotonicMillis());
                 // Its display goes with it.
                 for (i in 0..this.doors.length) {
                     let its = match (borrow this.doors[i].kind) { DoorKind.X11(s) => s == id, _ => false };
@@ -1056,14 +980,11 @@ impl Connection {
             return Err(SshError.Disconnected);
         }
         this.user = Some(Link.of(answer.fds.remove(0)));
-        this.aliveSeconds = k.alive;
-        this.aliveCount = k.aliveCount;
-        this.rekeySeconds = k.rekeySeconds;
-        this.unusedSeconds = k.unusedSeconds;
-        this.idle = k.idle;
+        this.pace.logIn(
+            monotonicMillis(), k.alive, k.aliveCount, k.rekeySeconds, k.unusedSeconds, k.channels.view(),
+        );
         this.quick = k.quick;
         this.bulk = k.bulk;
-        this.used = monotonicMillis();
         this.classify(this.bulk);
         this.server.setLimits(k.limits);
         this.server.setRekeyBytes(k.rekeyBytes);
@@ -1181,7 +1102,7 @@ impl Connection {
             match (kind) { 0 => "session:shell", 1 => "session:command", _ => "session:subsystem:" },
         );
         if (kind == 2) { label.append(what); }
-        this.touch(id, label.view());
+        this.pace.touch(monotonicMillis(), id, label.view());
         this.classify(if (quick) this.quick else this.bulk);
         return Ok(true);
     }

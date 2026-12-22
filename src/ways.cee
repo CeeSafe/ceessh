@@ -1,0 +1,53 @@
+// The ways a user may log in, and which are left: `AuthenticationMethods`.
+
+public struct Ways {
+    /// Each a list of methods, one after the other, with commas.
+    left: Vector<String>;
+}
+
+impl Ways {
+    public fn of(config: borrow Config) -> Ways => Ways { left: config.waysIn() };
+
+    /// Before the user is known.
+    public fn none() -> Ways => Ways { left: Vector<String>.create() };
+
+    /// No way can come to an end.
+    public fn areNone(borrow this) -> bool => this.left.length == 0;
+
+    /// The methods that a login can go on with: the first of each way that is left.
+    public fn next(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (w in this.left.view()) {
+            let m = match (w.view().splitOnce(",")) { Some(p) => p.left, null => w.view() };
+            var known = m == "none";
+            for (have in out.view()) { known = known || have.view() == m; }
+            if (!known) { out.push(String.from(m)); }
+        }
+        return out;
+    }
+
+    public fn take(borrow this, method: StringView) -> bool {
+        for (w in this.left.view()) {
+            if (w.view() == method ||
+                (w.view().startsWith(method) && w.view()[method.length..].startsWith(","))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Takes a method that succeeded off the ways that begin with it; true when one of them is at its end.
+    public fn advance(borrow mut this, method: StringView) -> bool {
+        for (i in 0..this.left.length) {
+            if (this.left[i].view() == method) {
+                return true;
+            }
+            let p = this.left[i].view().splitOnce(",") ?? { continue; };
+            if (p.left == method) {
+                let rest = String.from(p.right);
+                this.left[i] = rest;
+            }
+        }
+        return false;
+    }
+}

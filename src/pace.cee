@@ -1,0 +1,199 @@
+// What a connection does by the clock: signs of life, new keys, and an end to channels and connections that stand unused
+// (`ClientAliveInterval`, `RekeyLimit`, `ChannelTimeout`, `UnusedConnectionTimeout`). Times are in milliseconds of a
+// clock that only goes forward.
+
+/// Longer than any limit counts.
+const FOREVER: u64 = 0xFFFFFFFFFFFF;
+
+/// `ChannelTimeout`'s pairs, for the types of channels as OpenSSH names them.
+struct IdleRules {
+    patterns: Vector<String>;
+    millis: Vector<u64>;
+    /// For all the channels together; 0 for none.
+    all: u64;
+}
+
+impl IdleRules {
+    fn of(words: Slice<String>) -> IdleRules {
+        var out = IdleRules { patterns: Vector<String>.create(), millis: Vector<u64>.create(), all: 0 };
+        for (w in words) {
+            let p = w.view().splitOnce("=") ?? { continue; };
+            let n = (seconds(p.right) ?? 0).saturatingMul(1000);
+            if (p.left == "global") {
+                out.all = n;
+            } else {
+                out.patterns.push(String.from(p.left));
+                out.millis.push(n);
+            }
+        }
+        return out;
+    }
+
+    /// The limit for a type of channel, by the first pattern that it matches.
+    fn limit(borrow this, kind: StringView) -> u64 {
+        for (i in 0..this.patterns.length) {
+            if (matches(this.patterns[i].view(), kind)) {
+                return this.millis[i];
+            }
+        }
+        return 0;
+    }
+}
+
+/// One channel's use.
+struct Use {
+    /// 0 for no limit.
+    limit: u64;
+    last: u64;
+}
+
+public struct Pace {
+    aliveMillis: u64;
+    aliveCount: u64;
+    rekeyMillis: u64;
+    unusedMillis: u64;
+    idle: IdleRules;
+    /// Signs of life asked for and not answered.
+    unanswered: u64;
+    /// When something last came from the client, and when the keys were last changed.
+    heard: u64;
+    keyed: u64;
+    /// When any channel was last used, or the last of them closed.
+    used: u64;
+    /// By the channels' numbers.
+    uses: Vector<Use>;
+}
+
+/// What `Pace.keep` leaves to the caller.
+public struct Due {
+    /// How long until there is something to do again; null when nothing is awaited.
+    public next: u64?;
+    /// Channels that have stood unused too long, and are to be closed.
+    public idle: Vector<u32>;
+    /// Why the connection must end, if it must.
+    public end: String?;
+}
+
+impl Pace {
+    /// Before the login: nothing but the keys has its time.
+    public fn begin(now: u64, rekeySeconds: u64) -> Pace => Pace {
+        aliveMillis: 0,
+        aliveCount: 0,
+        rekeyMillis: rekeySeconds.saturatingMul(1000),
+        unusedMillis: 0,
+        idle: IdleRules.of([]),
+        unanswered: 0,
+        heard: now,
+        keyed: now,
+        used: now,
+        uses: Vector<Use>.create(),
+    };
+
+    /// The user's limits; the times are in seconds, and `channels` is `ChannelTimeout`.
+    public fn logIn(
+        borrow mut this,
+        now: u64,
+        alive: u64,
+        aliveCount: u64,
+        rekey: u64,
+        unused: u64,
+        channels: Slice<String>,
+    ) {
+        this.aliveMillis = alive.saturatingMul(1000);
+        this.aliveCount = aliveCount;
+        this.rekeyMillis = rekey.saturatingMul(1000);
+        this.unusedMillis = unused.saturatingMul(1000);
+        this.idle = IdleRules.of(channels);
+        this.used = now;
+    }
+
+    /// Something came from the client.
+    public fn hear(borrow mut this, now: u64) {
+        this.heard = now;
+        this.unanswered = 0;
+    }
+
+    /// The keys are new.
+    public fn rekeyed(borrow mut this, now: u64) { this.keyed = now; }
+
+    /// Marks a channel as used now; `kind`, its type, sets its limit anew.
+    public fn touch(borrow mut this, now: u64, id: u32, kind: StringView?) {
+        let i = id as usize;
+        this.used = now;
+        while (this.uses.length <= i) { this.uses.push(Use { limit: 0, last: 0 }); }
+        this.uses[i].last = now;
+        let k = kind ?? { return; };
+        let limit = this.idle.limit(k);
+        // A session's more exact name keeps the limit of the plain one, if it has none of its own.
+        if (limit > 0 || !k.startsWith("session:")) { this.uses[i].limit = limit; }
+    }
+
+    /// A channel has closed: from now the connection may be without any.
+    public fn closed(borrow mut this, now: u64) { this.used = now; }
+
+    /// Does what is due on `server`, once someone has logged in; `open` says which channels there are, by number.
+    public fn keep(
+        borrow mut this,
+        server: borrow mut Server,
+        now: u64,
+        open: Slice<bool>,
+    ) -> Result<Due, SshError> {
+        var out = Due { next: null, idle: Vector<u32>.create(), end: null };
+        var next = FOREVER;
+        if (this.aliveMillis > 0) {
+            let due = this.heard.saturatingAdd(this.aliveMillis.saturatingMul(this.unanswered + 1));
+            if (now < due) {
+                next = due - now;
+            } else if (this.aliveCount > 0 && this.unanswered >= this.aliveCount) {
+                out.end = Some(String.from("timeout: the client does not answer"));
+                return Ok(out);
+            } else {
+                this.unanswered += 1;
+                server.keepAlive()?;
+                next = this.aliveMillis;
+            }
+        }
+        if (this.rekeyMillis > 0) {
+            let due = this.keyed.saturatingAdd(this.rekeyMillis);
+            if (now >= due) {
+                this.keyed = now;
+                server.rekey()?;
+            } else {
+                next = next.min(due - now);
+            }
+        }
+        var any = false;
+        for (i in 0..open.length) {
+            if (!open[i]) {
+                continue;
+            }
+            any = true;
+            if (i >= this.uses.length) {
+                continue;
+            }
+            let use = borrow mut this.uses[i];
+            let own = use.limit > 0;
+            let limit = if (own) use.limit else this.idle.all;
+            if (limit == 0) {
+                continue;
+            }
+            let due = (if (own) use.last else this.used).saturatingAdd(limit);
+            if (now < due) {
+                next = next.min(due - now);
+            } else {
+                use.limit = FOREVER; // once
+                out.idle.push(truncate<u32>(i));
+            }
+        }
+        if (this.unusedMillis > 0 && !any) {
+            let due = this.used.saturatingAdd(this.unusedMillis);
+            if (now >= due) {
+                out.end = Some(String.from("closing a connection without channels"));
+                return Ok(out);
+            }
+            next = next.min(due - now);
+        }
+        if (next < FOREVER) { out.next = Some(next); }
+        return Ok(out);
+    }
+}

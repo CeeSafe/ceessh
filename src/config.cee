@@ -644,6 +644,14 @@ impl Config {
         panic("no such keyword");
     }
 
+    /// Whether `word` is among a keyword's.
+    public fn lists(borrow this, name: StringView, word: StringView) -> bool {
+        for (w in this.words(name)) {
+            if (w.view() == word) { return true; }
+        }
+        return false;
+    }
+
     /// Whether the configuration sets `name`.
     public fn has(borrow this, name: StringView) -> bool {
         for (s in this.settings.view()) {

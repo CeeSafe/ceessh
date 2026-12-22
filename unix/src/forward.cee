@@ -63,47 +63,15 @@ fn takePlace(r: borrow mut Reader) -> Result<Place, SshError> {
     });
 }
 
-/// Whether `rules`, each `host:port` with `*` for any, or `any` or `none`, take a place; no rules take all.
-fn rulesTake(rules: Slice<String>, host: StringView, port: u16) -> bool {
-    if (rules.length == 0) {
-        return true;
-    }
-    for (r in rules) {
-        if (r.view() == "any") {
-            return true;
-        }
-        let at = r.view().lastIndexOf(":");
-        var name = match (at) { Some(i) => r.view()[..i], null => "*" };
-        let number = match (at) { Some(i) => r.view()[i + 1..], null => r.view() };
-        if (name.startsWith("[") && name.endsWith("]")) { name = name[1..name.length - 1]; }
-        if ((name == "*" || name.equalsIgnoreAsciiCase(host)) &&
-            (number == "*" || number.parseInt<u16>() == Some(port))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 impl UserSide {
-    /// Whether `keyword`, `yes`, `no`, `local` or `remote` (or `all`), and the key let connections go `way`.
-    fn mayForward(borrow this, keyword: StringView, way: StringView) -> bool {
-        if (this.config.flag("disableforwarding") || !this.grant.ports) {
-            return false;
-        }
-        let v = this.config.text(keyword) ?? "no";
-        return v == "yes" || v == "all" || v == way;
-    }
-
     /// Starts connecting to a place; what comes of it is told later.
     /// Safety: this process has one thread, so the child may use its copy of the memory; it ends by itself.
     fn connectTo(borrow mut this, id: u32, place: Place) -> bool {
         let allowed = match (borrow place) {
-            Place.Tcp(host, port) => this.mayForward("allowtcpforwarding", "local") &&
-                rulesTake(this.config.words("permitopen"), host.view(), port) &&
-                rulesTake(this.grant.opens.view(), host.view(), port),
-            Place.Unix(_) => this.mayForward("allowstreamlocalforwarding", "local"),
+            Place.Tcp(host, port) => mayReach(this.config, this.grant, host.view(), port),
+            Place.Unix(_) => mayForward(this.config, this.grant, "allowstreamlocalforwarding", "local"),
             Place.Tunnel(ethernet, _) =>
-                this.mayForward("permittunnel", if (ethernet) "ethernet" else "point-to-point"),
+                mayForward(this.config, this.grant, "permittunnel", if (ethernet) "ethernet" else "point-to-point"),
         };
         if (!allowed) {
             var line = String.create();
@@ -195,23 +163,14 @@ impl UserSide {
         var body = Vector<u8>.create();
         match (place) {
             Place.Tcp(host, port) => {
-                let gateway = this.config.text("gatewayports") ?? "no";
-                var where: StringView? = Some("localhost");
-                if (gateway == "yes" || (gateway == "clientspecified" && (host.length == 0 || host.view() == "*"))) {
-                    where = null;
-                } else if (gateway == "clientspecified") {
-                    where = Some(host.view());
-                }
                 let shown = if (host.length == 0) "*" else host.view();
-                if (!this.mayForward("allowtcpforwarding", "remote") ||
-                    !rulesTake(this.config.words("permitlisten"), shown, port) ||
-                    !rulesTake(this.grant.listens.view(), shown, port)) {
+                if (!mayListen(this.config, this.grant, host.view(), port)) {
                     var line = String.create();
                     line.format($"refused to listen for {this.account.name} on {shown} port {port}");
                     logLine(line.view());
                     return this.link.send(REPLY, [], []);
                 }
-                let doors = openDoors(where, port, familyOf(this.config));
+                let doors = openDoors(listenHost(this.config, host.view()), port, familyOf(this.config));
                 if (doors.length == 0) {
                     return this.link.send(REPLY, [], []);
                 }
@@ -222,7 +181,7 @@ impl UserSide {
             }
             Place.Tunnel(_, _) => { return this.link.send(REPLY, [], []); }
             Place.Unix(path) => {
-                if (!this.mayForward("allowstreamlocalforwarding", "remote")) {
+                if (!mayForward(this.config, this.grant, "allowstreamlocalforwarding", "remote")) {
                     return this.link.send(REPLY, [], []);
                 }
                 if (this.config.flag("streamlocalbindunlink")) { let _ = File.remove(path.view()); }

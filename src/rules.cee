@@ -1,0 +1,78 @@
+// What the configuration says of a key that is good otherwise, and of the places a connection may reach. The systems'
+// programs ask the same.
+
+/// Whether an offered key is long enough, and a certificate signed in a way that is allowed; `why` says why not.
+public fn isStrong(config: borrow Config, offer: borrow Offer, why: borrow mut String) -> bool {
+    let least = config.number("requiredrsasize");
+    var good = (rsaBits(offer.key.view()) ?? least) >= least;
+    match (borrow offer.certificate) {
+        Some(c) => {
+            good = good && (rsaBits(c.authority.view()) ?? least) >= least;
+            if (!config.lists("casignaturealgorithms", c.signature.view())) {
+                why = String.from("a certificate signed with an algorithm that is not allowed");
+                return false;
+            }
+        }
+        null => {}
+    }
+    if (!good) { why = String.from("an RSA key that is too short"); }
+    return good;
+}
+
+/// Whether a security key's signature says of the user what the configuration and the key's line ask.
+public fn isPresent(config: borrow Config, signature: Slice<u8>, grant: borrow Grant) -> bool {
+    let p = presence(signature) ?? { return true; };
+    return (p.touched || (grant.untouched && !config.lists("pubkeyauthoptions", "touch-required"))) &&
+        (p.verified || !(grant.verified || config.lists("pubkeyauthoptions", "verify-required")));
+}
+
+/// Whether `rules`, each `host:port` with `*` for any, or `any` or `none`, take a place; no rules take all.
+fn rulesTake(rules: Slice<String>, host: StringView, port: u16) -> bool {
+    if (rules.length == 0) {
+        return true;
+    }
+    for (r in rules) {
+        if (r.view() == "any") {
+            return true;
+        }
+        let at = r.view().lastIndexOf(":");
+        var name = match (at) { Some(i) => r.view()[..i], null => "*" };
+        let number = match (at) { Some(i) => r.view()[i + 1..], null => r.view() };
+        if (name.startsWith("[") && name.endsWith("]")) { name = name[1..name.length - 1]; }
+        if ((name == "*" || name.equalsIgnoreAsciiCase(host)) &&
+            (number == "*" || number.parseInt<u16>() == Some(port))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `keyword` (`yes`, `no`, `all`, or one of the ways) and the key let connections go `way`.
+public fn mayForward(config: borrow Config, grant: borrow Grant, keyword: StringView, way: StringView) -> bool {
+    if (config.flag("disableforwarding") || !grant.ports) {
+        return false;
+    }
+    let v = config.text(keyword) ?? "no";
+    return v == "yes" || v == "all" || v == way;
+}
+
+/// Whether the user may have a connection made to `port` of `host`.
+public fn mayReach(config: borrow Config, grant: borrow Grant, host: StringView, port: u16) -> bool =>
+    mayForward(config, grant, "allowtcpforwarding", "local") &&
+        rulesTake(config.words("permitopen"), host, port) && rulesTake(grant.opens.view(), host, port);
+
+/// Whether the user may listen on `port` of `host`, which is empty for every address.
+public fn mayListen(config: borrow Config, grant: borrow Grant, host: StringView, port: u16) -> bool {
+    let shown = if (host.length == 0) "*" else host;
+    return mayForward(config, grant, "allowtcpforwarding", "remote") &&
+        rulesTake(config.words("permitlisten"), shown, port) && rulesTake(grant.listens.view(), shown, port);
+}
+
+/// Where to listen for a client that asks for `host`: null for every address (`GatewayPorts`).
+public fn listenHost<region r>(config: borrow Config, host: StringView<r>) -> StringView<r>? {
+    let gateway = config.text("gatewayports") ?? "no";
+    if (gateway == "yes" || (gateway == "clientspecified" && (host.length == 0 || host == "*"))) {
+        return null;
+    }
+    return if (gateway == "clientspecified") Some(host) else Some("localhost");
+}

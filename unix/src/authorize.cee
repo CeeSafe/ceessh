@@ -89,20 +89,12 @@ impl Login {
             why = String.from("a certificate that is not good");
             return null;
         };
-        if (!this.strong(offer, mut why) || this.revoked(offer, mut why)) {
+        if (!isStrong(this.config, offer, mut why) || this.revoked(offer, mut why)) {
             return null;
         }
         let g = this.byAuthority(offer, mut why) ?? this.byFiles(offer, mut why) ?? this.byCommand(offer, mut why) ??
             { return null; };
         return if (this.suits(g)) Some(g) else null;
-    }
-
-    /// Whether a security key's signature says of the user what the configuration and the key's line ask.
-    fn present(borrow this, signature: Slice<u8>, grant: borrow Grant) -> bool {
-        let p = presence(signature) ?? { return true; };
-        let options = this.config.words("pubkeyauthoptions");
-        return (p.touched || (grant.untouched && !holdsText(options, "touch-required"))) &&
-            (p.verified || !(grant.verified || holdsText(options, "verify-required")));
     }
 
     /// What a password lets this user do; null if it does not.
@@ -148,7 +140,7 @@ impl Login {
             return null;
         }
         let offer = Offer.of(blob) ?? { return null; };
-        if (!this.strong(offer, mut why) || this.revoked(offer, mut why)) {
+        if (!isStrong(this.config, offer, mut why) || this.revoked(offer, mut why)) {
             return null;
         }
         // Its own name for itself counts only where the configuration says so.
@@ -208,23 +200,6 @@ impl Login {
             }
         }
         return false;
-    }
-
-    fn strong(borrow this, offer: borrow Offer, why: borrow mut String) -> bool {
-        let least = this.config.number("requiredrsasize");
-        var good = (rsaBits(offer.key.view()) ?? least) >= least;
-        match (borrow offer.certificate) {
-            Some(c) => {
-                good = good && (rsaBits(c.authority.view()) ?? least) >= least;
-                if (!holdsText(this.config.words("casignaturealgorithms"), c.signature.view())) {
-                    why = String.from("a certificate signed with an algorithm that is not allowed");
-                    return false;
-                }
-            }
-            null => {}
-        }
-        if (!good) { why = String.from("an RSA key that is too short"); }
-        return good;
     }
 
     /// Whether `RevokedKeys` names it. A list that cannot be read revokes everything.
