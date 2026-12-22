@@ -359,6 +359,11 @@ fn putLimits(out: borrow mut Vector<u8>, config: borrow Config) {
     let rekey = config.words("rekeylimit");
     out.pushBE(bytesOf(rekey[0].view()) ?? 0);
     out.pushBE(if (rekey.length > 1) seconds(rekey[1].view()) ?? 0 else 0);
+    out.pushBE(config.number("unusedconnectiontimeout"));
+    putTexts(out, config.words("channeltimeout"));
+    let classes = config.words("ipqos");
+    out.pushBE(trafficClass(classes[0].view()) ?? NO_CLASS);
+    out.pushBE(trafficClass(classes[classes.length - 1].view()) ?? NO_CLASS);
 }
 
 fn putGrant(out: borrow mut Vector<u8>, g: borrow Grant) {

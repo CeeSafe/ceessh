@@ -85,7 +85,7 @@ struct FilterProgram {
 }
 
 /// The calls of the network process: for each its number on x86-64, then on AArch64; 9999 is one that a machine lacks.
-const ALLOWED_CALLS: [u32; 82] = [
+const ALLOWED_CALLS: [u32; 86] = [
     0, 63, 1, 64, 19, 65, 20, 66,                        // read, write, readv, writev
     3, 57, 7, 9999, 271, 73,                             // close, poll, ppoll
     44, 206, 45, 207, 46, 211, 47, 212,                  // sendto, recvfrom, sendmsg, recvmsg
@@ -96,11 +96,12 @@ const ALLOWED_CALLS: [u32; 82] = [
     318, 278, 202, 98,                                   // getrandom, futex
     14, 135, 15, 139, 13, 134, 219, 128,                 // rt_sigprocmask, rt_sigreturn, rt_sigaction, restart_syscall
     72, 25, 32, 23, 39, 172, 186, 178,                   // fcntl, dup, getpid, gettid
+    43, 202, 288, 242,                                   // accept, accept4
     102, 174, 107, 175, 5, 80, 262, 79,                  // getuid, geteuid, fstat, newfstatat
 ];
 
-/// Installs a filter (seccomp) that ends the process at any other call, but refuses `ioctl` only when it is not for a
-/// terminal's size. A kernel without filters goes on without.
+/// Installs a filter (seccomp) that ends the process at any other call, but refuses `ioctl` and `setsockopt` only when
+/// they are for something else than it needs. A kernel without filters goes on without.
 /// Safety: the program is a live array of the length given, which the kernel copies.
 fn filterCalls() -> bool {
     // The language does not say which machine this is; the number of `read` does.
@@ -118,9 +119,15 @@ fn filterCalls() -> bool {
         steps.push(jumpIf(ALLOWED_CALLS[2 * i + (if (intel) 0 else 1)], 0, 1));
         steps.push(finish(FILTER_ALLOW));
     }
-    let ioctlNumber: u32 = if (intel) 16 else 29;
-    steps.push(jumpIf(ioctlNumber, 0, 4));
-    steps.push(load(24));             // the low half of the second argument
+    // `setsockopt`, only for the level of IPv4 or of IPv6: how the network is to treat the packets.
+    steps.push(jumpIf(if (intel) 54u32 else 208, 0, 5));
+    steps.push(load(24)); // the low half of the second argument
+    steps.push(jumpIf(0, 1, 0));
+    steps.push(jumpIf(41, 0, 1));
+    steps.push(finish(FILTER_ALLOW));
+    steps.push(finish(FILTER_REFUSE));
+    steps.push(jumpIf(if (intel) 16u32 else 29, 0, 4)); // `ioctl`
+    steps.push(load(24));
     steps.push(jumpIf(0x5414, 0, 1)); // TIOCSWINSZ
     steps.push(finish(FILTER_ALLOW));
     steps.push(finish(FILTER_REFUSE));

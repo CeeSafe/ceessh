@@ -14,11 +14,20 @@ const ASK_ENVIRONMENT: u8 = 21;
 const ASK_START: u8 = 22;
 const TELL_SIGNAL: u8 = 23;
 const TELL_CLOSED: u8 = 24;
+const TELL_CONNECT: u8 = 25;
+const ASK_LISTEN: u8 = 26;
+const TELL_UNLISTEN: u8 = 27;
+const ASK_AGENT: u8 = 28;
+const ASK_X11: u8 = 29;
 /// The answer to any `ASK`.
 const REPLY: u8 = 100;
 /// To the network process, unasked.
 const TELL_SETUP: u8 = 101;
 const TELL_ENDED: u8 = 102;
+const TELL_CONNECTED: u8 = 103;
+
+/// In place of a traffic class: the system's own.
+const NO_CLASS: u32 = 256;
 
 /// The longest message: a session's description, with room for its lists.
 const MAX_MESSAGE: usize = 1024 * 1024;

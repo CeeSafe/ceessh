@@ -38,6 +38,59 @@ struct Session {
     fn drained(borrow this) -> bool => !this.output.isOpen() && !this.errors.isOpen();
 }
 
+/// A forwarded connection's channel.
+struct Forward {
+    /// Closed until the place is reached, or the client takes the channel.
+    socket: Fd;
+    open: bool;
+    pending: Vector<u8>;
+    /// The client sends no more; and we have said so to the other side.
+    inputDone: bool;
+    shut: bool;
+    /// The other side sends no more, and we have said so to the client.
+    outputDone: bool;
+
+    fn create() -> Forward => Forward {
+        socket: Fd { n: -1 },
+        open: false,
+        pending: Vector<u8>.create(),
+        inputDone: false,
+        shut: false,
+        outputDone: false,
+    };
+}
+
+impl Forward {
+    /// Writes what it can of the bytes left, and says whether that is the end of them.
+    fn drain(borrow mut this) -> bool {
+        match (this.socket.write(this.pending.view())) {
+            Transfer.Moved(n) => {
+                let left = this.pending.length - n;
+                this.pending.copyWithin(n, 0, left);
+                this.pending.truncate(left);
+                return left == 0;
+            }
+            Transfer.Later => { return false; }
+            Transfer.Failed => { return true; }
+        }
+    }
+}
+
+/// What a listening socket that the user's process opened is for.
+enum DoorKind {
+    Forward(Place),
+    Agent,
+    /// With the session's channel.
+    X11(u32),
+}
+
+struct Door {
+    socket: Fd;
+    kind: DoorKind;
+    /// It takes one connection and no more.
+    single: bool;
+}
+
 struct Connection {
     server: Server;
     socket: Fd;
@@ -50,6 +103,19 @@ struct Connection {
     user: Link?;
     hostKeys: Vector<Vector<u8>>;
     sessions: Vector<Session?>;
+    /// By the same numbers: a channel is one or the other.
+    forwards: Vector<Forward?>;
+    doors: Vector<Door>;
+    /// Connections whose channels are closed, with bytes still to write.
+    leaving: Vector<Forward>;
+    /// By the channels' numbers.
+    uses: Vector<Use>;
+    idle: IdleRules;
+    /// When any channel was last used, or the last of them closed.
+    used: u64;
+    unusedSeconds: u64;
+    quick: u32;
+    bulk: u32;
     graceSeconds: u64;
     aliveSeconds: u64;
     aliveCount: u64;
@@ -68,6 +134,11 @@ struct Keeping {
     aliveCount: u64;
     rekeyBytes: u64;
     rekeySeconds: u64;
+    unusedSeconds: u64;
+    idle: IdleRules;
+    /// The traffic classes for terminals, and for the rest.
+    quick: u32;
+    bulk: u32;
 }
 
 fn takeLimits(r: borrow mut Reader) -> Result<Keeping, SshError> {
@@ -79,6 +150,10 @@ fn takeLimits(r: borrow mut Reader) -> Result<Keeping, SshError> {
         aliveCount: r.u64()?,
         rekeyBytes: r.u64()?,
         rekeySeconds: r.u64()?,
+        unusedSeconds: r.u64()?,
+        idle: IdleRules.of(takeTexts(mut r)?.view()),
+        quick: r.u32()?,
+        bulk: r.u32()?,
     });
 }
 
@@ -147,6 +222,15 @@ fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Mess
         user: null,
         hostKeys: blobs,
         sessions: Vector<Session?>.create(),
+        forwards: Vector<Forward?>.create(),
+        doors: Vector<Door>.create(),
+        leaving: Vector<Forward>.create(),
+        uses: Vector<Use>.create(),
+        idle: keeping.idle,
+        used: now,
+        unusedSeconds: keeping.unusedSeconds,
+        quick: keeping.quick,
+        bulk: keeping.bulk,
         graceSeconds: grace,
         aliveSeconds: 0,
         aliveCount: 0,
@@ -201,6 +285,17 @@ impl Connection {
                 let room = !congested && this.server.room(truncate<u32>(i)) > 0;
                 this.watch(i, room, mut polls);
             }
+            for (i in 0..this.forwards.length) {
+                let room = !congested && this.server.room(truncate<u32>(i)) > 0;
+                this.watchForward(i, room, mut polls);
+            }
+            for (f in this.leaving.view()) {
+                polls.push(PollEntry { fd: f.socket.n, events: truncate<i16>(POLLOUT), ready: 0 });
+            }
+            let doorsFrom = polls.length;
+            for (d in this.doors.view()) {
+                polls.push(PollEntry { fd: d.socket.n, events: truncate<i16>(want), ready: 0 });
+            }
             if (this.server.output().length > 0) {
                 polls.push(PollEntry { fd: this.output.n, events: truncate<i16>(POLLOUT), ready: 0 });
             }
@@ -236,6 +331,12 @@ impl Connection {
                 // The monitor says nothing unasked: it has gone.
                 return;
             }
+            // The doors first, by their places in the list, which hearing the user's process does not change.
+            for (i in 0..this.doors.length) {
+                if (polls[doorsFrom + i].ready != 0 && this.greet(i).isErr()) {
+                    return;
+                }
+            }
             if (polls[2].ready != 0 && !this.hearUser()) {
                 return;
             }
@@ -268,7 +369,77 @@ impl Connection {
                 next = due - now;
             }
         }
+        let idle = this.closeIdle(now)?;
+        if (idle < next) { next = idle; }
         return Ok(if (next == 0xFFFFFFFFFFFFu64) -1 else saturatingTruncate<i32>(next));
+    }
+
+    /// Closes the channels, or ends the connection, whose time without use is over; how long to the next of these.
+    fn closeIdle(borrow mut this, now: u64) -> Result<u64, SshError> {
+        var next = 0xFFFFFFFFFFFFu64;
+        var open = false;
+        for (i in 0..this.uses.length) {
+            let id = truncate<u32>(i);
+            let session = i < this.sessions.length && this.sessions[i].isSome();
+            if (!session && !(i < this.forwards.length && this.forwards[i].isSome())) {
+                continue;
+            }
+            open = true;
+            let use = borrow this.uses[i];
+            let own = use.limit > 0;
+            let limit = if (own) use.limit else this.idle.all;
+            if (limit == 0) {
+                continue;
+            }
+            let due = (if (own) use.last else this.used).saturatingAdd(limit);
+            if (now < due) {
+                if (due - now < next) { next = due - now; }
+                continue;
+            }
+            this.uses[i].limit = 0xFFFFFFFFFFFF; // once
+            this.note("closing a channel that is not used");
+            match (if (session) this.sessions[i].asBorrowMut() else null) {
+                Some(s) => {
+                    s.input.shut();
+                    s.output.shut();
+                    s.errors.shut();
+                    s.pending.clear();
+                    s.reported = true;
+                }
+                null => { this.forwards[i].asBorrowMut()!.socket.shut(); }
+            }
+            this.server.eof(id)?;
+            this.server.close(id)?;
+        }
+        if (this.unusedSeconds > 0 && !open) {
+            let due = this.used + this.unusedSeconds * 1000;
+            if (now >= due) {
+                this.note("closing a connection without channels");
+                return Err(SshError.Disconnected);
+            }
+            if (due - now < next) { next = due - now; }
+        }
+        return Ok(next);
+    }
+
+    /// Marks a channel as used now; `kind`, its type, sets its limit anew.
+    fn touch(borrow mut this, id: u32, kind: StringView?) {
+        let i = id as usize;
+        this.used = monotonicMillis();
+        while (this.uses.length <= i) { this.uses.push(Use { limit: 0, last: 0 }); }
+        this.uses[i].last = this.used;
+        let k = kind ?? { return; };
+        let limit = this.idle.limit(k);
+        // A session's more exact name keeps the limit of the plain one, if it has none of its own.
+        if (limit > 0 || !k.startsWith("session:")) { this.uses[i].limit = limit; }
+    }
+
+    /// Asks the network to treat what is sent as a class of traffic.
+    fn classify(borrow this, class: u32) {
+        if (class != NO_CLASS) {
+            setOption(this.output.n, IPPROTO_IP, IP_TOS, truncate<i32>(class));
+            setOption(this.output.n, IPPROTO_IPV6, IPV6_TCLASS, truncate<i32>(class));
+        }
     }
 
     /// Everything that can be done without waiting.
@@ -282,8 +453,25 @@ impl Connection {
                 return Err(SshError.Disconnected);
             }
         }
+        // What the user's process said along with an answer has been read with it: no poll tells of it.
+        loop {
+            let link = this.user.asBorrowMut() ?? { break; };
+            let m = link.take() ?? { break; };
+            this.told(m)?;
+        }
         for (i in 0..this.sessions.length) {
+            let before = this.server.room(truncate<u32>(i));
             this.pump(i, chunk)?;
+            if (this.server.room(truncate<u32>(i)) != before) { this.touch(truncate<u32>(i), null); }
+        }
+        for (i in 0..this.forwards.length) {
+            let before = this.server.room(truncate<u32>(i));
+            this.pumpForward(i, chunk)?;
+            if (this.server.room(truncate<u32>(i)) != before) { this.touch(truncate<u32>(i), null); }
+        }
+        var i: usize = 0;
+        while (i < this.leaving.length) {
+            if (this.leaving[i].drain()) { this.leaving.swapRemove(i); } else { i += 1; }
         }
         return Ok();
     }
@@ -366,6 +554,124 @@ impl Connection {
                     null => {}
                 }
             }
+        }
+        if (m.kind == TELL_CONNECTED) {
+            let id = r.u32()?;
+            let how = r.byte()?;
+            var fds = m.fds;
+            if ((id as usize) >= this.forwards.length || this.forwards[id as usize].isNull()) {
+                return Ok();
+            }
+            if (how != CONNECTED || fds.length != 1) {
+                this.forwards[id as usize] = null;
+                return this.server.refuse(id, how == FORBIDDEN);
+            }
+            let f = this.forwards[id as usize].asBorrowMut()!;
+            f.socket = fds.remove(0);
+            f.open = true;
+            return this.server.accept(id);
+        }
+        return Ok();
+    }
+
+    /// Adds a forwarded connection's socket to those waited for, if there is anything to wait for.
+    fn watchForward(borrow this, i: usize, room: bool, polls: borrow mut Vector<PollEntry>) {
+        let f = this.forwards[i].asBorrow() ?? { return; };
+        if (!f.open || !f.socket.isOpen()) {
+            return;
+        }
+        var want: u32 = if (room && !f.outputDone) truncate<u32>(POLLIN) else 0;
+        if (f.pending.length > 0) { want |= truncate<u32>(POLLOUT); }
+        if (want != 0) {
+            polls.push(PollEntry { fd: f.socket.n, events: truncate<i16>(truncate<i32>(want)), ready: 0 });
+        }
+    }
+
+    /// Moves a forwarded connection's bytes both ways, and closes its channel when both sides are done.
+    /// Safety: the socket is open.
+    fn pumpForward(borrow mut this, i: usize, chunk: borrow mut Vector<u8>) -> Result<void, SshError> {
+        let id = truncate<u32>(i);
+        let f = this.forwards[i].asBorrowMut() ?? { return Ok(); };
+        if (!f.open || !f.socket.isOpen()) {
+            return Ok();
+        }
+        if (f.pending.length > 0) {
+            var used: usize = 0;
+            if (f.shut) {
+                used = f.pending.length;
+            } else {
+                match (f.socket.write(f.pending.view())) {
+                    Transfer.Moved(n) => { used = n; }
+                    Transfer.Later => {}
+                    Transfer.Failed => {
+                        // It takes no more: what comes is dropped.
+                        used = f.pending.length;
+                        f.shut = true;
+                    }
+                }
+            }
+            let left = f.pending.length - used;
+            f.pending.copyWithin(used, 0, left);
+            f.pending.truncate(left);
+            this.server.consumed(id, used)?;
+        }
+        if (f.inputDone && f.pending.length == 0 && !f.shut) {
+            unsafe { shutdown(f.socket.n, SHUT_WR); }
+            f.shut = true;
+        }
+        if (!f.outputDone && relay(mut this.server, id, mut f.socket, false, mut chunk)?) {
+            f.outputDone = true;
+            this.server.eof(id)?;
+        }
+        if (f.outputDone && f.shut) {
+            f.socket.shut();
+            this.server.close(id)?;
+        }
+        return Ok();
+    }
+
+    fn setForward(borrow mut this, id: u32, f: Forward) {
+        while (this.forwards.length <= id as usize) { this.forwards.push(null); }
+        this.forwards[id as usize] = Some(f);
+    }
+
+    /// Takes the connections that wait at a door, and offers the client a channel for each.
+    /// Safety: the door is a listening socket, and what `accept` gives is this process's own.
+    fn greet(borrow mut this, i: usize) -> Result<void, SshError> {
+        for (turn in 0..16) {
+            if (!this.doors[i].socket.isOpen()) {
+                return Ok();
+            }
+            let n = unsafe { accept(this.doors[i].socket.n, 0 as *mut sockaddr, 0 as *mut u32) };
+            if (n < 0) {
+                return Ok();
+            }
+            var f = Forward.create();
+            f.socket = Fd.own(n);
+            let from = Endpoint.of(n, true);
+            let port = from.port.view().parseInt<u16>() ?? 0;
+            let what = match (borrow this.doors[i].kind) {
+                DoorKind.Forward(place) => match (place) {
+                    Place.Tcp(host, asked) => Incoming.Tcp(host.clone(), asked, from.host, port),
+                    Place.Unix(path) => Incoming.Unix(path.clone()),
+                },
+                DoorKind.Agent => Incoming.Agent,
+                DoorKind.X11(_) => Incoming.X11(from.host, port),
+            };
+            let kind = match (borrow what) {
+                Incoming.Tcp(_, _, _, _) => "forwarded-tcpip",
+                Incoming.Unix(_) => "forwarded-streamlocal@openssh.com",
+                Incoming.Agent => "agent-connection",
+                Incoming.X11(_, _) => "x11-connection",
+            };
+            match (this.server.open(what)?) {
+                Some(id) => {
+                    this.setForward(id, f);
+                    this.touch(id, kind);
+                }
+                null => {}
+            }
+            if (this.doors[i].single) { this.doors[i].socket.shut(); }
         }
         return Ok();
     }
@@ -485,13 +791,75 @@ impl Connection {
                     this.sessions.push(null);
                 }
                 this.sessions[id as usize] = Some(Session.create());
+                this.touch(id, "session");
                 return this.server.accept(id);
             }
             Event.Request(id, request) => {
                 let done = this.request(id, request)?;
                 return this.server.answerRequest(id, done);
             }
+            Event.OpenForward(id, place) => {
+                this.touch(id, match (borrow place) {
+                    Place.Tcp(_, _) => "direct-tcpip",
+                    Place.Unix(_) => "direct-streamlocal@openssh.com",
+                });
+                this.setForward(id, Forward.create());
+                var ask = Vector<u8>.create();
+                ask.pushBE(id);
+                putPlace(mut ask, place);
+                match (this.user.asBorrowMut()) {
+                    Some(u) => { u.send(TELL_CONNECT, ask.view(), []); }
+                    null => {}
+                }
+                return Ok();
+            }
+            Event.Opened(id) => {
+                match (this.forwards[id as usize].asBorrowMut()) {
+                    Some(f) => { f.open = true; }
+                    null => {}
+                }
+                return Ok();
+            }
+            Event.Refused(id) => {
+                this.forwards[id as usize] = null;
+                return Ok();
+            }
+            Event.Listen(place) => { return this.listen(place); }
+            Event.StopListening(place) => {
+                var found = false;
+                var i: usize = 0;
+                while (i < this.doors.length) {
+                    let same = match (borrow this.doors[i].kind) {
+                        DoorKind.Forward(p) => samePlace(p, place),
+                        _ => false,
+                    };
+                    if (same) {
+                        found = true;
+                        this.doors.swapRemove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                var ask = Vector<u8>.create();
+                ask.pushBE(0u32);
+                putPlace(mut ask, place);
+                match (this.user.asBorrowMut()) {
+                    Some(u) => { if (found) { u.send(TELL_UNLISTEN, ask.view(), []); } }
+                    null => {}
+                }
+                return this.server.answerListen(found, null);
+            }
             Event.Data(id, bytes) => {
+                this.touch(id, null);
+                if ((id as usize) < this.forwards.length) {
+                    match (this.forwards[id as usize].asBorrowMut()) {
+                        Some(f) => {
+                            f.pending.extend(bytes.view());
+                            return Ok();
+                        }
+                        null => {}
+                    }
+                }
                 let s = this.sessions[id as usize].asBorrowMut() ?? { return Ok(); };
                 if (s.inputDone) {
                     return this.server.consumed(id, bytes.length);
@@ -500,6 +868,15 @@ impl Connection {
                 return Ok();
             }
             Event.Eof(id) => {
+                if ((id as usize) < this.forwards.length) {
+                    match (this.forwards[id as usize].asBorrowMut()) {
+                        Some(f) => {
+                            f.inputDone = true;
+                            return Ok();
+                        }
+                        null => {}
+                    }
+                }
                 match (this.sessions[id as usize].asBorrowMut()) {
                     Some(s) => { s.inputDone = true; }
                     null => {}
@@ -507,7 +884,18 @@ impl Connection {
                 return Ok();
             }
             Event.Closed(id) => {
+                if ((id as usize) < this.forwards.length && this.forwards[id as usize].isSome()) {
+                    let f = replace(mut this.forwards[id as usize], null) ?? { return Ok(); };
+                    if (f.socket.isOpen() && !f.shut && f.pending.length > 0) { this.leaving.push(f); }
+                    return Ok();
+                }
                 this.sessions[id as usize] = null;
+                this.used = monotonicMillis();
+                // Its display goes with it.
+                for (i in 0..this.doors.length) {
+                    let its = match (borrow this.doors[i].kind) { DoorKind.X11(s) => s == id, _ => false };
+                    if (its) { this.doors[i].socket.shut(); }
+                }
                 var m = Vector<u8>.create();
                 m.pushBE(id);
                 match (this.user.asBorrowMut()) {
@@ -517,6 +905,29 @@ impl Connection {
                 return Ok();
             }
         }
+    }
+
+    /// Asks the user's process to listen at a place, and answers the client.
+    fn listen(borrow mut this, place: Place) -> Result<void, SshError> {
+        var ask = Vector<u8>.create();
+        ask.pushBE(0u32);
+        putPlace(mut ask, place);
+        var m = this.askUser(ASK_LISTEN, ask.view()) ?? { return Err(SshError.Disconnected); };
+        if (m.fds.length == 0) {
+            return this.server.answerListen(false, null);
+        }
+        var r = Reader.of(m.body.view());
+        let port = truncate<u16>(r.u32()?);
+        // A port that the client left to the server is from now on the one it was given.
+        let free = match (borrow place) { Place.Tcp(_, p) => p == 0, Place.Unix(_) => false };
+        for (fd in m.fds.drain()) {
+            let its = match (borrow place) {
+                Place.Tcp(host, _) => Place.Tcp(host.clone(), port),
+                Place.Unix(path) => Place.Unix(path.clone()),
+            };
+            this.doors.push(Door { socket: fd, kind: DoorKind.Forward(its), single: false });
+        }
+        return this.server.answerListen(true, if (free) Some(port) else null);
     }
 
     /// The host key, or its certificate, that goes with `algorithm`.
@@ -561,6 +972,12 @@ impl Connection {
         this.aliveSeconds = k.alive;
         this.aliveCount = k.aliveCount;
         this.rekeySeconds = k.rekeySeconds;
+        this.unusedSeconds = k.unusedSeconds;
+        this.idle = k.idle;
+        this.quick = k.quick;
+        this.bulk = k.bulk;
+        this.used = monotonicMillis();
+        this.classify(this.bulk);
         this.server.setLimits(k.limits);
         this.server.setRekeyBytes(k.rekeyBytes);
         this.server.answerAuth(AuthAnswer.Success)?;
@@ -627,6 +1044,24 @@ impl Connection {
                 }
                 return Ok(true);
             }
+            SessionRequest.Agent => {
+                var m = this.askUser(ASK_AGENT, ask.view()) ?? { return Err(SshError.Disconnected); };
+                for (fd in m.fds.drain()) {
+                    this.doors.push(Door { socket: fd, kind: DoorKind.Agent, single: false });
+                }
+                return Ok(m.body.length == 1);
+            }
+            SessionRequest.X11(x) => {
+                Wire.boolean(mut ask, x.single);
+                Wire.string(mut ask, x.protocol.view().bytes());
+                Wire.string(mut ask, x.cookie.view().bytes());
+                ask.pushBE(x.screen);
+                var m = this.askUser(ASK_X11, ask.view()) ?? { return Err(SshError.Disconnected); };
+                for (fd in m.fds.drain()) {
+                    this.doors.push(Door { socket: fd, kind: DoorKind.X11(id), single: x.single });
+                }
+                return Ok(m.body.length == 1);
+            }
             SessionRequest.Break(_) | SessionRequest.Other(_) => { return Ok(false); }
         }
     }
@@ -654,6 +1089,13 @@ impl Connection {
             s.errors = m.fds.remove(0);
         }
         s.started = true;
+        let quick = s.terminal;
+        var label = String.from(
+            match (kind) { 0 => "session:shell", 1 => "session:command", _ => "session:subsystem:" },
+        );
+        if (kind == 2) { label.append(what); }
+        this.touch(id, label.view());
+        this.classify(if (quick) this.quick else this.bulk);
         return Ok(true);
     }
 }
@@ -684,3 +1126,14 @@ fn relay(
     }
     return Ok(false);
 }
+
+fn samePlace(a: borrow Place, b: borrow Place) -> bool => match (a) {
+    Place.Tcp(host, port) => match (b) {
+        Place.Tcp(other, number) => host.view() == other.view() && port == number,
+        Place.Unix(_) => false,
+    },
+    Place.Unix(path) => match (b) {
+        Place.Unix(other) => path.view() == other.view(),
+        Place.Tcp(_, _) => false,
+    },
+};

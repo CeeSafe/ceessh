@@ -337,9 +337,9 @@ def external_sftp_server(bed):
     assert b"Remote working directory" in r.stdout
 
 @check
-def forwarding_refused(bed):
-    r = bed.ssh(more=["-W", f"127.0.0.1:{bed.port}"], ok=None)
-    assert b"SSH-2.0" not in r.stdout and r.returncode != 0, r
+def forwarding(bed):
+    r = bed.ssh(more=["-W", f"127.0.0.1:{bed.port}"], ok=None, stdin=subprocess.DEVNULL)
+    assert r.stdout.startswith(b"SSH-2.0"), r
 
 
 @check

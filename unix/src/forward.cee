@@ -1,0 +1,427 @@
+// Forwarding, on the user's side: connecting to places, and listening at places, with the user's rights and within what
+// the configuration and the key allow.
+
+import ceessh;
+
+@header("sys/socket.h")
+extern "C" {
+    const SHUT_WR: i32;
+    fn shutdown(fd: i32, how: i32) -> i32;
+}
+
+/// A process of the user's process's that looks up a name and connects to it, which may take minutes.
+struct Connecting {
+    id: u32;
+    pid: i32;
+    link: Link;
+}
+
+/// The X11 display of a session.
+struct Display {
+    number: u32;
+    /// `DISPLAY` for the programs, and the name `xauth` knows it by.
+    shown: String;
+    known: String;
+    protocol: String;
+    cookie: String;
+}
+
+/// What came of a connection that was asked for, as `TELL_CONNECTED` says it.
+const CONNECTED: u8 = 0;
+const FORBIDDEN: u8 = 1;
+const UNREACHABLE: u8 = 2;
+
+fn putPlace(out: borrow mut Vector<u8>, place: borrow Place) {
+    match (place) {
+        Place.Tcp(host, port) => {
+            out.push(0);
+            Wire.string(out, host.view().bytes());
+            out.pushBE(port as u32);
+        }
+        Place.Unix(path) => {
+            out.push(1);
+            Wire.string(out, path.view().bytes());
+            out.pushBE(0u32);
+        }
+    }
+}
+
+fn takePlace(r: borrow mut Reader) -> Result<Place, SshError> {
+    let kind = r.byte()?;
+    let name = String.from(r.text()?);
+    let port = truncate<u16>(r.u32()?);
+    return Ok(if (kind == 0) Place.Tcp(name, port) else Place.Unix(name));
+}
+
+/// Whether `rules`, each `host:port` with `*` for any, or `any` or `none`, take a place; no rules take all.
+fn rulesTake(rules: Slice<String>, host: StringView, port: u16) -> bool {
+    if (rules.length == 0) {
+        return true;
+    }
+    for (r in rules) {
+        if (r.view() == "any") {
+            return true;
+        }
+        let at = r.view().lastIndexOf(":");
+        var name = match (at) { Some(i) => r.view()[..i], null => "*" };
+        let number = match (at) { Some(i) => r.view()[i + 1..], null => r.view() };
+        if (name.startsWith("[") && name.endsWith("]")) { name = name[1..name.length - 1]; }
+        if ((name == "*" || name.equalsIgnoreAsciiCase(host)) &&
+            (number == "*" || number.parseInt<u16>() == Some(port))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+impl UserSide {
+    /// Whether `keyword`, `yes`, `no`, `local` or `remote` (or `all`), and the key let connections go `way`.
+    fn mayForward(borrow this, keyword: StringView, way: StringView) -> bool {
+        if (this.config.flag("disableforwarding") || !this.grant.ports) {
+            return false;
+        }
+        let v = this.config.text(keyword) ?? "no";
+        return v == "yes" || v == "all" || v == way;
+    }
+
+    /// Starts connecting to a place; what comes of it is told later.
+    /// Safety: this process has one thread, so the child may use its copy of the memory; it ends by itself.
+    fn connectTo(borrow mut this, id: u32, place: Place) -> bool {
+        let allowed = match (borrow place) {
+            Place.Tcp(host, port) => this.mayForward("allowtcpforwarding", "local") &&
+                rulesTake(this.config.words("permitopen"), host.view(), port) &&
+                rulesTake(this.grant.opens.view(), host.view(), port),
+            Place.Unix(_) => this.mayForward("allowstreamlocalforwarding", "local"),
+        };
+        if (!allowed) {
+            var line = String.create();
+            match (borrow place) {
+                Place.Tcp(host, port) => {
+                    line.format($"refused to connect {this.account.name} to {host} port {port}");
+                }
+                Place.Unix(path) => { line.format($"refused to connect {this.account.name} to {path}"); }
+            }
+            logLine(line.view());
+            return this.tellConnected(id, FORBIDDEN, -1);
+        }
+        var pair = makeLink() ?? { return this.tellConnected(id, UNREACHABLE, -1); };
+        let family = familyOf(this.config);
+        let pid = unsafe { fork() };
+        if (pid == 0) {
+            unsafe {
+                signal(SIGCHLD, 0 as extern "C" fn(i32));
+                signal(SIGTERM, 0 as extern "C" fn(i32));
+            }
+            let mine = Link.of(replace(mut pair.right, Fd { n: -1 }));
+            let n = match (place) {
+                Place.Tcp(host, port) => reachHost(host.view(), port, family),
+                Place.Unix(path) => reachPath(path.view()),
+            };
+            if (n >= 0) { mine.send(REPLY, [], [n][..]); }
+            unsafe { leave(0); }
+        }
+        if (pid < 0) {
+            return this.tellConnected(id, UNREACHABLE, -1);
+        }
+        this.connecting.push(Connecting { id: id, pid: pid, link: Link.of(replace(mut pair.left, Fd { n: -1 })) });
+        return true;
+    }
+
+    fn tellConnected(borrow this, id: u32, how: u8, fd: i32) -> bool {
+        var m = Vector<u8>.create();
+        m.pushBE(id);
+        m.push(how);
+        let one = [fd];
+        return this.link.send(TELL_CONNECTED, m.view(), if (fd >= 0) one[..] else []);
+    }
+
+    /// Passes on what the connecting processes have come to.
+    /// Safety: each is this process's own child, waited for once.
+    fn hearConnecting(borrow mut this) -> bool {
+        var i: usize = 0;
+        while (i < this.connecting.length) {
+            let c = borrow mut this.connecting[i];
+            c.link.fill();
+            let answer = c.link.take();
+            if (answer.isNull() && !c.link.ended) {
+                i += 1;
+                continue;
+            }
+            let done = this.connecting.swapRemove(i);
+            let good = match (answer) {
+                Some(m) => m.fds.length == 1 && this.tellConnected(done.id, CONNECTED, m.fds[0].n),
+                null => this.tellConnected(done.id, UNREACHABLE, -1),
+            };
+            unsafe { waitpid(done.pid, 0 as *mut i32, 0); }
+            if (!good) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Listens at a place for the client: the answer holds the port and the sockets, or no sockets.
+    /// Safety: `umask` takes and gives numbers.
+    fn listenFor(borrow mut this, place: Place) -> bool {
+        var body = Vector<u8>.create();
+        match (place) {
+            Place.Tcp(host, port) => {
+                let gateway = this.config.text("gatewayports") ?? "no";
+                var where: StringView? = Some("localhost");
+                if (gateway == "yes" || (gateway == "clientspecified" && (host.length == 0 || host.view() == "*"))) {
+                    where = null;
+                } else if (gateway == "clientspecified") {
+                    where = Some(host.view());
+                }
+                let shown = if (host.length == 0) "*" else host.view();
+                if (!this.mayForward("allowtcpforwarding", "remote") ||
+                    !rulesTake(this.config.words("permitlisten"), shown, port) ||
+                    !rulesTake(this.grant.listens.view(), shown, port)) {
+                    var line = String.create();
+                    line.format($"refused to listen for {this.account.name} on {shown} port {port}");
+                    logLine(line.view());
+                    return this.link.send(REPLY, [], []);
+                }
+                let doors = openDoors(where, port, familyOf(this.config));
+                if (doors.length == 0) {
+                    return this.link.send(REPLY, [], []);
+                }
+                body.pushBE((Endpoint.of(doors[0].n, false).port.view().parseInt<u16>() ?? 0) as u32);
+                var fds = [-1i32; MAX_FDS];
+                for (i in 0..doors.length) { fds[i] = doors[i].n; }
+                return this.link.send(REPLY, body.view(), fds[..doors.length]);
+            }
+            Place.Unix(path) => {
+                if (!this.mayForward("allowstreamlocalforwarding", "remote")) {
+                    return this.link.send(REPLY, [], []);
+                }
+                if (this.config.flag("streamlocalbindunlink")) { let _ = File.remove(path.view()); }
+                let mask = (this.config.text("streamlocalbindmask") ?? "0177").parseIntRadix<u32>(8) ?? 0o177;
+                let door = openPath(path.view(), mask) ?? { return this.link.send(REPLY, [], []); };
+                this.paths.push(path);
+                body.pushBE(0u32);
+                return this.link.send(REPLY, body.view(), [door.n][..]);
+            }
+        }
+    }
+
+    /// The socket of this connection's agent, made at the first session that asks: its programs find it by
+    /// `SSH_AUTH_SOCK`.
+    fn openAgent(borrow mut this) -> bool {
+        if (this.config.flag("disableforwarding") || !this.config.flag("allowagentforwarding") || !this.grant.agent) {
+            return this.link.send(REPLY, [], []);
+        }
+        let yes = [1u8];
+        if (this.agent.length > 0) {
+            return this.link.send(REPLY, yes[..], []);
+        }
+        var folder = String.from("/tmp/ssh-");
+        folder.append(randomName().view());
+        if (Directory.createWith(folder.view(), 0o700).isErr()) {
+            return this.link.send(REPLY, [], []);
+        }
+        this.paths.push(folder.clone());
+        let path = under(folder.view(), "agent");
+        let door = openPath(path.view(), 0o177) ?? { return this.link.send(REPLY, [], []); };
+        this.agent = path.clone();
+        this.paths.push(path);
+        return this.link.send(REPLY, yes[..], [door.n][..]);
+    }
+
+    /// A display for a session: the first free number from `X11DisplayOffset` on.
+    fn openDisplay(borrow mut this, id: u32, request: X11Request) -> bool {
+        let p = this.place(id);
+        let fresh = !p.started && p.display.asBorrow().isNull();
+        let xauth = this.config.text("xauthlocation");
+        var good = !this.config.flag("disableforwarding") && this.config.flag("x11forwarding") && this.grant.x11 &&
+            fresh && request.cookie.length > 0 &&
+            request.cookie.length <= 256 && request.protocol.length > 0 && request.protocol.length <= 64;
+        // These go to a program as they are.
+        for (c in request.cookie.view().bytes()) { good = good && isLetterOrDigit(c); }
+        for (c in request.protocol.view().bytes()) { good = good && (isLetterOrDigit(c) || c == '-'); }
+        match (xauth) {
+            Some(path) => { good = good && File.status(path).isOk(); }
+            null => { good = false; }
+        }
+        if (!good) {
+            return this.link.send(REPLY, [], []);
+        }
+        let local = this.config.flag("x11uselocalhost");
+        let first = saturatingTruncate<u32>(this.config.number("x11displayoffset"));
+        for (n in first..first.saturatingAdd(1000)) {
+            if (n > 59535) {
+                break;
+            }
+            let doors = openDoors(
+                if (local) Some("localhost") else null,
+                truncate<u16>(6000 + n),
+                familyOf(this.config),
+            );
+            if (doors.length == 0) {
+                continue;
+            }
+            var shown = String.create();
+            var known = String.create();
+            if (local) {
+                shown.format($"localhost:{n}.{request.screen}");
+                known.format($"unix:{n}.{request.screen}");
+            } else {
+                let host = this.here.host.view();
+                shown.format($"{host}:{n}.{request.screen}");
+                known = shown.clone();
+            }
+            this.place(id).display = Some(Display {
+                number: n,
+                shown: shown,
+                known: known,
+                protocol: request.protocol,
+                cookie: request.cookie,
+            });
+            var fds = [-1i32; MAX_FDS];
+            for (i in 0..doors.length) { fds[i] = doors[i].n; }
+            let yes = [1u8];
+            return this.link.send(REPLY, yes[..], fds[..doors.length]);
+        }
+        return this.link.send(REPLY, [], []);
+    }
+
+    /// Removes the sockets and folders this process made, the last first.
+    fn sweep(borrow mut this) {
+        loop {
+            let p = this.paths.pop() ?? { return; };
+            if (File.remove(p.view()).isErr()) { let _ = Directory.remove(p.view()); }
+        }
+    }
+}
+
+fn isLetterOrDigit(c: u8) -> bool => (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+
+fn familyOf(config: borrow Config) -> i32 => match (config.text("addressfamily") ?? "any") {
+    "inet" => AF_INET,
+    "inet6" => AF_INET6,
+    _ => AF_UNSPEC,
+};
+
+/// Twenty hexadecimal digits that nobody can guess.
+fn randomName() -> String {
+    var random = [0u8; 10];
+    if (Random.fill(mut random[..]).isErr()) {
+        die("no random data");
+    }
+    var out = String.create();
+    for (b in random) { out.appendHex(b as u64, 2, false); }
+    return out;
+}
+
+/// Connects to `port` at the first address of `host` that takes it; -1 if none does. This may take minutes.
+/// Safety: as `listenAt`.
+fn reachHost(host: StringView, port: u16, family: i32) -> i32 {
+    let number = port.toString();
+    let service = CText.of(number.view());
+    let name = CText.of(host);
+    var room = [0u64; 6];
+    let hints = borrow mut room[0] as *mut u64 as *mut addrinfo;
+    var found = 0 as *mut addrinfo;
+    unsafe {
+        let h = Ptr.toBorrowMut(hints);
+        h.ai_family = family;
+        h.ai_socktype = SOCK_STREAM;
+        h.ai_flags = AI_NUMERICSERV;
+        if (getaddrinfo(name.ptr(), service.ptr(), hints, borrow mut found as *mut *mut addrinfo) != 0) {
+            return -1;
+        }
+        var at = found;
+        while (!at.isNull()) {
+            let a = Ptr.toBorrow(at);
+            let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
+            if (n >= 0) {
+                if (connect(n, a.ai_addr, a.ai_addrlen) == 0) {
+                    setOption(n, IPPROTO_TCP, TCP_NODELAY, 1);
+                    return n;
+                }
+                close(n);
+            }
+            at = a.ai_next;
+        }
+    }
+    return -1;
+}
+
+/// Connects to a Unix socket; -1 if that fails.
+/// Safety: the address is a live local of the length given.
+fn reachPath(path: StringView) -> i32 {
+    let a = UnixAddress.of(path) ?? { return -1; };
+    let n = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+    if (n < 0 || unsafe { connect(n, a.ptr(), a.length()) } != 0) {
+        return -1;
+    }
+    return n;
+}
+
+/// Sockets that listen on `port` at every address of `host`, or at all of this machine's for null; with 0 for the port,
+/// all on the one that the system gives the first. None if any address refuses.
+/// Safety: as `listenAt`; the port stands in both kinds of address at the same place, in network order.
+fn openDoors(host: StringView?, port: u16, family: i32) -> Vector<Fd> {
+    var out = Vector<Fd>.create();
+    let name = CText.of(host ?? "");
+    var room = [0u64; 6];
+    let hints = borrow mut room[0] as *mut u64 as *mut addrinfo;
+    var found = 0 as *mut addrinfo;
+    var chosen = port;
+    unsafe {
+        let h = Ptr.toBorrowMut(hints);
+        h.ai_family = family;
+        h.ai_socktype = SOCK_STREAM;
+        h.ai_flags = truncate<i32>(truncate<u32>(AI_PASSIVE) | truncate<u32>(AI_NUMERICSERV));
+        let service = CText.of("0");
+        let node = if (host.isNull()) 0 as *CChar else name.ptr();
+        if (getaddrinfo(node, service.ptr(), hints, borrow mut found as *mut *mut addrinfo) != 0) {
+            return out;
+        }
+        var at = found;
+        while (!at.isNull() && out.length < MAX_FDS) {
+            let a = Ptr.toBorrow(at);
+            at = a.ai_next;
+            let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
+            if (n < 0) {
+                continue; // this system has no addresses of the family
+            }
+            let fd = Fd.own(n);
+            if (a.ai_family == AF_INET6) { setOption(n, IPPROTO_IPV6, IPV6_V6ONLY, 1); }
+            setOption(n, SOL_SOCKET, SO_REUSEADDR, 1);
+            setOption(n, IPPROTO_TCP, TCP_NODELAY, 1);
+            let digits = a.ai_addr as *mut u8;
+            digits.add(2).write(truncate<u8>(chosen >> 8));
+            digits.add(3).write(truncate<u8>(chosen));
+            if (bind(n, a.ai_addr, a.ai_addrlen) != 0 || listen(n, 128) != 0) {
+                if (errno != EADDRINUSE && out.length > 0) {
+                    continue; // an address that is not up, such as ::1 without IPv6
+                }
+                if (errno != EADDRINUSE) {
+                    continue;
+                }
+                out.clear();
+                break;
+            }
+            if (chosen == 0) { chosen = Endpoint.of(n, false).port.view().parseInt<u16>() ?? 0; }
+            out.push(fd);
+        }
+        freeaddrinfo(found);
+    }
+    return out;
+}
+
+/// A Unix socket that listens at `path`, made with `mask` as the umask.
+/// Safety: as `reachPath`; `umask` takes and gives numbers.
+fn openPath(path: StringView, mask: u32) -> Fd? {
+    let a = UnixAddress.of(path) ?? { return null; };
+    let n = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+    if (n < 0) {
+        return null;
+    }
+    let fd = Fd.own(n);
+    let before = unsafe { umask(mask) };
+    let good = unsafe { bind(n, a.ptr(), a.length()) } == 0 && unsafe { listen(n, 128) } == 0;
+    unsafe { umask(before); }
+    return if (good) Some(fd) else null;
+}

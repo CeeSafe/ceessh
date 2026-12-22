@@ -80,6 +80,9 @@ extern "C" {
     const IPPROTO_TCP: i32;
     const IPPROTO_IPV6: i32;
     const IPV6_V6ONLY: i32;
+    const IPPROTO_IP: i32;
+    const IP_TOS: i32;
+    const IPV6_TCLASS: i32;
     const TCP_NODELAY: i32;
     const WNOHANG: i32;
     const SIGHUP: i32;

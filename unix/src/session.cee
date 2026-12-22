@@ -3,8 +3,8 @@
 
 import ceessh;
 
-/// A channel, as this process sees it.
-struct Place {
+/// A session's channel, as this process sees it.
+struct Room {
     /// The variables the client set and may set, by name and value.
     names: Vector<String>;
     values: Vector<String>;
@@ -14,8 +14,9 @@ struct Place {
     started: bool;
     pid: i32;
     ended: bool;
+    display: Display?;
 
-    fn create() -> Place => Place {
+    fn create() -> Room => Room {
         names: Vector<String>.create(),
         values: Vector<String>.create(),
         terminal: null,
@@ -23,6 +24,7 @@ struct Place {
         started: false,
         pid: 0,
         ended: false,
+        display: null,
     };
 
     /// Sends the program's process group a signal.
@@ -44,7 +46,12 @@ struct UserSide {
     proof: String;
     proofFile: String;
     link: Link;
-    places: Vector<Place?>;
+    places: Vector<Room?>;
+    connecting: Vector<Connecting>;
+    /// The path of the agent's socket, once there is one.
+    agent: String;
+    /// Files, sockets and folders to remove at the end.
+    paths: Vector<String>;
 }
 
 /// The write end of the pipe that `SIGCHLD` wakes the loop through.
@@ -87,9 +94,10 @@ fn runUser(source: ConfigSource) -> never {
             null => {}
         }
     }
-    if (u.proofFile.length > 0) {
-        let _ = File.remove(u.proofFile.view());
+    for (c in u.connecting.view()) {
+        unsafe { kill(c.pid, SIGTERM); }
     }
+    u.sweep();
     Process.exit(0);
 }
 
@@ -139,7 +147,10 @@ fn userSideOf(source: ConfigSource, m: Message, link: Link) -> Result<UserSide?,
         proof: proof,
         proofFile: String.create(),
         link: link,
-        places: Vector<Place?>.create(),
+        places: Vector<Room?>.create(),
+        connecting: Vector<Connecting>.create(),
+        agent: String.create(),
+        paths: Vector<String>.create(),
     }));
 }
 
@@ -176,12 +187,15 @@ impl UserSide {
                     _ => { return; }
                 }
             }
-            if (this.link.ended || !this.reap()) {
+            if (this.link.ended || !this.reap() || !this.hearConnecting()) {
                 return;
             }
             polls.clear();
             polls.push(PollEntry { fd: this.link.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
             polls.push(PollEntry { fd: wake.n, events: truncate<i16>(POLLIN), ready: 0 });
+            for (c in this.connecting.view()) {
+                polls.push(PollEntry { fd: c.link.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
+            }
             waitFor(mut polls, -1);
             if (polls[0].ready != 0) { this.link.fill(); }
             loop {
@@ -216,9 +230,9 @@ impl UserSide {
         return true;
     }
 
-    fn place(borrow mut this, id: u32) -> borrow mut Place {
+    fn place(borrow mut this, id: u32) -> borrow mut Room {
         while (this.places.length <= id as usize) { this.places.push(null); }
-        if (this.places[id as usize].isNull()) { this.places[id as usize] = Some(Place.create()); }
+        if (this.places[id as usize].isNull()) { this.places[id as usize] = Some(Room.create()); }
         return this.places[id as usize].asBorrowMut()!;
     }
 
@@ -283,6 +297,34 @@ impl UserSide {
                     this.places[id as usize] = null;
                 }
                 return Ok(true);
+            }
+            TELL_CONNECT => { return Ok(this.connectTo(id, takePlace(mut r)?)); }
+            ASK_LISTEN => { return Ok(this.listenFor(takePlace(mut r)?)); }
+            TELL_UNLISTEN => {
+                // The network process has closed the socket; its path is this one's to remove.
+                match (takePlace(mut r)?) {
+                    Place.Unix(path) => {
+                        for (i in 0..this.paths.length) {
+                            if (this.paths[i].view() == path.view()) {
+                                let _ = File.remove(path.view());
+                                this.paths.remove(i);
+                                break;
+                            }
+                        }
+                    }
+                    Place.Tcp(_, _) => {}
+                }
+                return Ok(true);
+            }
+            ASK_AGENT => { return Ok(this.openAgent()); }
+            ASK_X11 => {
+                let request = X11Request {
+                    single: r.boolean()?,
+                    protocol: String.from(r.text()?),
+                    cookie: String.from(r.text()?),
+                    screen: r.u32()?,
+                };
+                return Ok(this.openDisplay(id, request));
             }
             _ => { return Ok(false); }
         }
@@ -349,6 +391,11 @@ impl UserSide {
             }
             null => {}
         }
+        match (borrow p.display) {
+            Some(d) => { out.set("DISPLAY", d.shown.view()); }
+            null => {}
+        }
+        if (this.agent.length > 0) { out.set("SSH_AUTH_SOCK", this.agent.view()); }
         let c = borrow this.client;
         let h = borrow this.here;
         var text = String.create();
@@ -362,7 +409,10 @@ impl UserSide {
             null => {}
         }
         if (this.config.flag("exposeauthinfo")) {
-            if (this.proofFile.length == 0) { this.proofFile = writeProof(this.proof.view()); }
+            if (this.proofFile.length == 0) {
+                this.proofFile = writeProof(this.proof.view());
+                if (this.proofFile.length > 0) { this.paths.push(this.proofFile.clone()); }
+            }
             if (this.proofFile.length > 0) { out.set("SSH_USER_AUTH", this.proofFile.view()); }
         }
         for (e in this.config.words("setenv")) {
@@ -383,12 +433,8 @@ fn setPermitted(out: borrow mut CTexts, permitted: StringView, line: StringView)
 
 /// How the user logged in, in a file that only they can read; its path, or nothing.
 fn writeProof(proof: StringView) -> String {
-    var random = [0u8; 12];
-    if (Random.fill(mut random[..]).isErr()) {
-        return String.create();
-    }
     var path = String.from("/tmp/sshauth.");
-    for (b in random) { path.appendHex(b as u64, 2, false); }
+    path.append(randomName().view());
     let options = OpenOptions.of().write().create(0o600).exclusive();
     let Ok(var file) = File.openWith(path.view(), options) else { return String.create(); };
     var line = String.from(proof);
@@ -403,7 +449,7 @@ const DEFAULT_PATH: StringView = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 /// Safety: everything the child uses is made before `fork`; this process has one thread, so the child may use its
 /// copy of the memory. The arrays for `execve` live until it, or until the parent's return.
 fn startProgram(
-    place: borrow mut Place,
+    place: borrow mut Room,
     account: borrow Account,
     config: borrow Config,
     grant: borrow Grant,
@@ -453,6 +499,22 @@ fn startProgram(
     rcArguments.add("sh");
     rcArguments.add(rc);
     let rcArgv = rcArguments.ptr();
+    // What xauth is told, or the rc file in its place.
+    let xauth = CText.of(config.text("xauthlocation") ?? "");
+    var xauthArguments = CTexts.create();
+    for (w in ["xauth", "-q", "-"]) { xauthArguments.add(w); }
+    let xauthArgv = xauthArguments.ptr();
+    var told = String.create();
+    match (borrow place.display) {
+        Some(d) => {
+            if (rc.length > 0) {
+                told.format($"{d.protocol} {d.cookie}\n");
+            } else {
+                told.format($"remove {d.known}\nadd {d.known} {d.protocol} {d.cookie}\n");
+            }
+        }
+        null => {}
+    }
     let nothing = CText.of("/dev/null");
     var message = String.create();
     if (config.flag("printmotd") && program.command.isNull() && place.terminal.isSome() &&
@@ -522,13 +584,27 @@ fn startProgram(
             serveSftpWith(program.command.asBorrow()!.view());
         }
         unsafe {
-            if (rc.length > 0) {
+            if (rc.length > 0 || told.length > 0) {
+                var ends = [-1i32; 2];
+                pipe(borrow mut ends[0] as *mut i32);
                 let helper = fork();
                 if (helper == 0) {
-                    dup2(open(nothing.ptr(), O_RDWR), 0);
-                    execve(sh.ptr(), rcArgv, envp);
+                    dup2(ends[0], 0);
+                    close(ends[0]);
+                    close(ends[1]);
+                    if (rc.length > 0) {
+                        execve(sh.ptr(), rcArgv, envp);
+                    } else {
+                        dup2(open(nothing.ptr(), O_RDWR), 1);
+                        execve(xauth.ptr(), xauthArgv, envp);
+                    }
                     leave(127);
                 }
+                close(ends[0]);
+                signal(SIGPIPE, ignoreSignal());
+                write(ends[1], told.view().bytes().ptr as *void, told.length);
+                signal(SIGPIPE, 0 as extern "C" fn(i32));
+                close(ends[1]);
                 if (helper > 0) { waitpid(helper, 0 as *mut i32, 0); }
             }
             if (message.length > 0) { writeAll(Fd { n: 1 }, message.view().bytes()); }

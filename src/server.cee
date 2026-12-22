@@ -28,6 +28,9 @@ const MSG_PONG: u8 = 193;
 const WINDOW: u32 = 2 * 1024 * 1024;
 const MAX_DATA: u32 = 32 * 1024;
 
+/// Channels of every kind on one connection.
+const MAX_CHANNELS: usize = 4096;
+
 /// Requests to log in on one connection, whatever became of them.
 const MAX_AUTH_REQUESTS: u32 = 128;
 
@@ -71,6 +74,34 @@ public struct TerminalRequest {
     public modes: Vector<u8>;
 }
 
+/// Where a client wants a forwarded connection to go, or connections to come from.
+public enum Place {
+    /// A host and a port.
+    Tcp(String, u16),
+    /// The path of a Unix socket.
+    Unix(String),
+}
+
+/// A channel that the server opens (RFC 4254 §7.2, OpenSSH's PROTOCOL §2.4).
+public enum Incoming {
+    /// A connection to a forwarded port: the address and port the client asked to listen on, and who connected.
+    Tcp(String, u16, String, u16),
+    /// A connection to a forwarded Unix socket, by the path the client asked for.
+    Unix(String),
+    /// A connection to the session's agent.
+    Agent,
+    /// A connection to the session's X11 display, and who connected.
+    X11(String, u16),
+}
+
+/// What `x11-req` asks (RFC 4254 §6.3.1).
+public struct X11Request {
+    public single: bool;
+    public protocol: String;
+    public cookie: String;
+    public screen: u32;
+}
+
 /// What a client asks of a session (RFC 4254 §6).
 public enum SessionRequest {
     Terminal(TerminalRequest),
@@ -84,6 +115,9 @@ public enum SessionRequest {
     Signal(String),
     /// RFC 4335, in milliseconds.
     Break(u32),
+    /// Forward the connections of an agent (`auth-agent-req@openssh.com`).
+    Agent,
+    X11(X11Request),
     Other(String),
 }
 
@@ -97,6 +131,15 @@ public enum Event {
     Auth(String, AuthMethod),
     /// The client opens a session channel: `accept` or `refuse`.
     OpenSession(u32),
+    /// The client opens a channel to a place: `accept` or `refuse`, when it is known which.
+    OpenForward(u32, Place),
+    /// The client wants connections to a place here forwarded to it: `answerListen`.
+    Listen(Place),
+    /// It no longer does: `answerListen` too.
+    StopListening(Place),
+    /// The client has taken, or refused, a channel that `open` offered.
+    Opened(u32),
+    Refused(u32),
     /// A request on a session channel: `answerRequest`.
     Request(u32, SessionRequest),
     /// Data for a channel. Say with `consumed` when it has been used, so that the client may send more.
@@ -117,6 +160,10 @@ struct Channel {
     ourWindow: u32;
     used: u32;
     accepted: bool;
+    /// It is one of the client's sessions, which `MaxSessions` counts.
+    session: bool;
+    /// We offered it, and the client has not answered.
+    offered: bool;
     eofSent: bool;
     closeSent: bool;
     eofSeen: bool;
@@ -148,6 +195,8 @@ public struct Server {
     channels: Vector<Channel?>;
     /// The channel request that waits for `answerRequest` wants a reply.
     replyWanted: bool;
+    /// The client has said that it opens no more sessions.
+    noMoreSessions: bool;
 }
 
 impl Server {
@@ -166,6 +215,7 @@ impl Server {
             waiting: false,
             channels: Vector<Channel?>.create(),
             replyWanted: false,
+            noMoreSessions: false,
         });
 
     /// Takes bytes that arrived from the client.
@@ -302,6 +352,8 @@ impl Server {
             MSG_USERAUTH_REQUEST => { return Ok(null); } // ignored after success (RFC 4252 §5.1)
             MSG_GLOBAL_REQUEST => { return this.globalRequest(r); }
             MSG_CHANNEL_OPEN => { return this.channelOpen(r); }
+            MSG_CHANNEL_OPEN_CONFIRMATION => { return this.offerTaken(r); }
+            MSG_CHANNEL_OPEN_FAILURE => { return this.offerRefused(r); }
             MSG_CHANNEL_WINDOW_ADJUST => { return this.windowAdjust(r); }
             MSG_CHANNEL_DATA => { return this.channelData(r); }
             MSG_CHANNEL_EXTENDED_DATA => { return this.extendedData(r); }
@@ -485,13 +537,52 @@ impl Server {
             }
             return Ok(Some(Event.ProveKeys(blobs)));
         }
+        match (name) {
+            "tcpip-forward" | "cancel-tcpip-forward" => {
+                let host = String.from(r.text()?);
+                let port = r.u32()?;
+                r.end()?;
+                if (port <= 0xFFFF) {
+                    this.replyWanted = wanted;
+                    let place = Place.Tcp(host, truncate<u16>(port));
+                    return Ok(Some(if (name == "tcpip-forward") Event.Listen(place) else Event.StopListening(place)));
+                }
+            }
+            "streamlocal-forward@openssh.com" | "cancel-streamlocal-forward@openssh.com" => {
+                let place = Place.Unix(String.from(r.text()?));
+                r.end()?;
+                this.replyWanted = wanted;
+                return Ok(Some(
+                    if (name == "streamlocal-forward@openssh.com") Event.Listen(place) else Event.StopListening(place),
+                ));
+            }
+            "no-more-sessions@openssh.com" => { this.noMoreSessions = true; }
+            _ => {}
+        }
         if (wanted) {
-            // Nothing is offered yet; a keep-alive only wants any answer.
+            // Not a request that is known; a keep-alive only wants any answer.
             var m = Vector<u8>.create();
             m.push(MSG_REQUEST_FAILURE);
             this.transport.send(m)?;
         }
         return Ok(null);
+    }
+
+    /// Answers `Listen` and `StopListening`. `port` is the one listened on, when the client left it to the server.
+    public fn answerListen(borrow mut this, good: bool, port: u16?) -> Result<void, SshError> {
+        if (!this.replyWanted) {
+            return Ok();
+        }
+        this.replyWanted = false;
+        var m = Vector<u8>.create();
+        m.push(if (good) MSG_REQUEST_SUCCESS else MSG_REQUEST_FAILURE);
+        if (good) {
+            match (port) {
+                Some(p) => { m.pushBE(p as u32); }
+                null => {}
+            }
+        }
+        return this.transport.send(m);
     }
 
     fn channelOpen(borrow mut this, request: Reader) -> Result<Event?, SshError> {
@@ -500,23 +591,65 @@ impl Server {
         let remote = r.u32()?;
         let window = r.u32()?;
         let maxData = r.u32()?;
-        var open: usize = 0;
-        var free: usize = this.channels.length;
-        for (i in 0..this.channels.length) {
-            if (this.channels[i].isNull()) {
-                if (free == this.channels.length) { free = i; }
-            } else {
-                open += 1;
+        var sessions: usize = 0;
+        for (c in this.channels.view()) {
+            match (c) {
+                Some(open) => { if (open.session) { sessions += 1; } }
+                null => {}
             }
         }
-        if (kind != "session") {
-            this.refuseRemote(remote, 1)?; // administratively prohibited
-            return Ok(null);
+        var place: Place? = null;
+        match (kind) {
+            "session" => {
+                r.end()?;
+                if (sessions >= this.limits.channels || this.noMoreSessions) {
+                    this.refuseRemote(remote, 4)?; // resource shortage
+                    return Ok(null);
+                }
+            }
+            "direct-tcpip" => {
+                let host = String.from(r.text()?);
+                let port = r.u32()?;
+                let _ = r.string()?; // who asks, as the client says it
+                let _ = r.u32()?;
+                r.end()?;
+                if (port == 0 || port > 0xFFFF) {
+                    this.refuseRemote(remote, 2)?;
+                    return Ok(null);
+                }
+                place = Some(Place.Tcp(host, truncate<u16>(port)));
+            }
+            "direct-streamlocal@openssh.com" => {
+                place = Some(Place.Unix(String.from(r.text()?)));
+                let _ = r.string()?;
+                let _ = r.u32()?;
+                r.end()?;
+            }
+            _ => {
+                this.refuseRemote(remote, 3)?; // a kind that is not known
+                return Ok(null);
+            }
         }
-        r.end()?;
-        if (open >= this.limits.channels) {
-            this.refuseRemote(remote, 4)?; // resource shortage
+        let id = this.newChannel(remote, window, maxData, place.isNull(), false) ?? {
+            this.refuseRemote(remote, 4)?;
             return Ok(null);
+        };
+        return match (place) {
+            Some(p) => Ok(Some(Event.OpenForward(id, p))),
+            null => Ok(Some(Event.OpenSession(id))),
+        };
+    }
+
+    fn newChannel(borrow mut this, remote: u32, window: u32, maxData: u32, session: bool, offered: bool) -> u32? {
+        var free = this.channels.length;
+        for (i in 0..this.channels.length) {
+            if (this.channels[i].isNull()) {
+                free = i;
+                break;
+            }
+        }
+        if (free >= MAX_CHANNELS) {
+            return null;
         }
         let channel = Channel {
             remote: remote,
@@ -525,6 +658,8 @@ impl Server {
             ourWindow: WINDOW,
             used: 0,
             accepted: false,
+            session: session,
+            offered: offered,
             eofSent: false,
             closeSent: false,
             eofSeen: false,
@@ -535,7 +670,75 @@ impl Server {
         } else {
             this.channels[free] = Some(channel);
         }
-        return Ok(Some(Event.OpenSession(truncate<u32>(free))));
+        return truncate<u32>(free);
+    }
+
+    /// Offers the client a channel: `Opened` or `Refused` follows. Null when there are too many.
+    public fn open(borrow mut this, what: Incoming) -> Result<u32?, SshError> {
+        let id = this.newChannel(0, 0, 0, false, true) ?? { return Ok(null); };
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_OPEN);
+        Wire.string(mut m, match (borrow what) {
+            Incoming.Tcp(_, _, _, _) => "forwarded-tcpip".bytes(),
+            Incoming.Unix(_) => "forwarded-streamlocal@openssh.com".bytes(),
+            Incoming.Agent => "auth-agent@openssh.com".bytes(),
+            Incoming.X11(_, _) => "x11".bytes(),
+        });
+        m.pushBE(id);
+        m.pushBE(WINDOW);
+        m.pushBE(MAX_DATA);
+        match (what) {
+            Incoming.Tcp(host, port, from, fromPort) => {
+                Wire.string(mut m, host.view().bytes());
+                m.pushBE(port as u32);
+                Wire.string(mut m, from.view().bytes());
+                m.pushBE(fromPort as u32);
+            }
+            Incoming.Unix(path) => {
+                Wire.string(mut m, path.view().bytes());
+                Wire.string(mut m, []);
+            }
+            Incoming.Agent => {}
+            Incoming.X11(from, fromPort) => {
+                Wire.string(mut m, from.view().bytes());
+                m.pushBE(fromPort as u32);
+            }
+        }
+        this.transport.send(m)?;
+        return Ok(Some(id));
+    }
+
+    /// The offered channel that a client's answer names.
+    fn offeredChannel(borrow mut this, r: borrow mut Reader) -> Result<u32, SshError> {
+        let id = r.u32()?;
+        let c = this.channel(id)?;
+        if (!c.offered) {
+            return Err(SshError.Unexpected);
+        }
+        return Ok(id);
+    }
+
+    fn offerTaken(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.offeredChannel(mut r)?;
+        let remote = r.u32()?;
+        let window = r.u32()?;
+        let maxData = r.u32()?;
+        r.end()?;
+        let c = this.channel(id)?;
+        c.offered = false;
+        c.accepted = true;
+        c.remote = remote;
+        c.window = window;
+        c.maxData = maxData;
+        return Ok(Some(Event.Opened(id)));
+    }
+
+    fn offerRefused(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.offeredChannel(mut r)?;
+        this.channels[id as usize] = null;
+        return Ok(Some(Event.Refused(id)));
     }
 
     fn refuseRemote(borrow mut this, remote: u32, reason: u32) -> Result<void, SshError> {
@@ -569,7 +772,7 @@ impl Server {
         return Ok(id);
     }
 
-    /// Answers `OpenSession`: the channel is open.
+    /// Answers `OpenSession` or `OpenForward`: the channel is open.
     public fn accept(borrow mut this, id: u32) -> Result<void, SshError> {
         let c = this.channel(id)?;
         c.accepted = true;
@@ -583,11 +786,11 @@ impl Server {
         return this.transport.send(m);
     }
 
-    /// Answers `OpenSession`: no.
-    public fn refuse(borrow mut this, id: u32) -> Result<void, SshError> {
+    /// Answers `OpenSession` or `OpenForward`: no; because it is not allowed, or because the place cannot be reached.
+    public fn refuse(borrow mut this, id: u32, forbidden: bool) -> Result<void, SshError> {
         let remote = this.channel(id)?.remote;
         this.channels[id as usize] = null;
-        return this.refuseRemote(remote, 2);
+        return this.refuseRemote(remote, if (forbidden) 1 else 2);
     }
 
     fn windowAdjust(borrow mut this, request: Reader) -> Result<Event?, SshError> {
@@ -709,12 +912,28 @@ impl Server {
             }
             "signal" => SessionRequest.Signal(String.from(r.text()?)),
             "break" => SessionRequest.Break(r.u32()?),
+            "auth-agent-req@openssh.com" => SessionRequest.Agent,
+            "x11-req" => {
+                let single = r.boolean()?;
+                let protocol = String.from(r.text()?);
+                let cookie = String.from(r.text()?);
+                SessionRequest.X11(X11Request {
+                    single: single,
+                    protocol: protocol,
+                    cookie: cookie,
+                    screen: r.u32()?,
+                })
+            }
             other => {
                 let _ = r.rest();
                 SessionRequest.Other(String.from(other))
             }
         };
         r.end()?;
+        if (!this.channel(id)?.session) {
+            // Only sessions have requests; `eow@openssh.com` on another channel wants no answer.
+            return if (wanted) Err(SshError.Unexpected) else Ok(null);
+        }
         this.replyWanted = wanted;
         return Ok(Some(Event.Request(id, what)));
     }

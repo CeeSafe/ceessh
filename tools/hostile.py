@@ -291,12 +291,13 @@ def after_keys(port, key, log):
         bad.append("MaxSessions: twelve sessions were opened")
     t.close()
 
-    # Forwarding is off: asking for it opens nothing.
+    # A place that is not there, channels of a kind that a client may not open, and names of no use.
     t, c = session()
-    for kind, rest in (("direct-tcpip", s("127.0.0.1") + u32(port) + s("127.0.0.1") + u32(1)), ("x11", s("a") + u32(1))):
+    for kind, rest in (("direct-tcpip", ("127.0.0.1", 1)), ("direct-tcpip", ("a" * 5000, port)), ("direct-tcpip", ("127.0.0.1\0x", port)),
+                       ("forwarded-tcpip", ("127.0.0.1", port)), ("x11", ("a", 1))):
         try:
-            t.open_channel(kind, ("127.0.0.1", port), ("127.0.0.1", 1), timeout=3)
-            bad.append(f"{kind} was opened")
+            t.open_channel(kind, rest, ("127.0.0.1", 1), timeout=3)
+            bad.append(f"{kind} to {rest!r:.40} was opened")
         except paramiko.ChannelException:
             pass
     t.close()

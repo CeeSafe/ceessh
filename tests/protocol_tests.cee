@@ -191,7 +191,7 @@ fn configuration() -> Result<void, TestFailure> {
     for (bad in [
         "PasswordAuthentication yes", "Match Nothing x", "Match User", "Match all User x", "Match Address 10.0.0.1/8",
         "Match User x\nPort 22", "NoSuchKeyword 1", "Port 0", "Port x", "Port", "Ciphers 3des-cbc", "Ciphers +x",
-        "PermitRootLogin maybe", "AllowTcpForwarding yes", "LoginGraceTime 1y", "Banner \"x", "UsePAM yes",
+        "PermitRootLogin maybe", "AllowTcpForwarding some", "ChannelTimeout session", "IPQoS best", "LoginGraceTime 1y", "Banner \"x", "UsePAM yes",
         "Match User x\nPermitTTY maybe", "MaxStartups 10:30:5",
     ]) {
         Check.isTrue(configOf(bad, null).isErr(), bad)?;

@@ -4,7 +4,7 @@
 
 Run as root, with a user to log in as (--user, made with `useradd -m`): much of this is about becoming a user."""
 
-import argparse, os, pwd, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, ctypes, os, pwd, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -104,13 +104,13 @@ class Server:
 
     def text(self): return self.logfile.read_text(errors="replace")
 
-    def options(self, key="key"):
+    def options(self, key="key", agent=False):
         key = key if isinstance(key, Path) else self.bed.dir / key
         return ["-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
-                "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", str(key)]
+                "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes", *([] if agent else ["-o", "IdentityAgent=none"]), "-i", str(key)]
 
     def ssh(self, *command, key="key", more=(), user=None, **kw):
-        return run(["ssh", *self.options(key), "-p", self.port, *more, f"{user or self.bed.user}@127.0.0.1", *command], **kw)
+        return run(["ssh", *self.options(key, "-A" in more), "-p", self.port, *more, f"{user or self.bed.user}@127.0.0.1", *command], **kw)
 
     def refused(self, *a, **kw): return self.ssh(*(a or ("true",)), ok=255, **kw)
 
@@ -194,14 +194,14 @@ def revoked(bed):
                             (krl("serial: 1\nserial: 3\nserial: 7\nserial: 9\nserial: 12\n"), [bad, named], [good]),
                             (krl(f"key: {bed.pub('rsa')}\n"), ["rsa"], ["key", good]),
                             (krl(f"sha1: {bed.pub('rsa')}\nsha256: {bed.pub('other')}\n"), ["rsa", good], ["key"]),
-                            (bed.dir / "nothing here", ["key", good], []),
+                            (bed.dir / "nothing-here", ["key", good], []),
                             (bed.write("SSHKRL\n\0broken", "krl"), ["key"], [])):
         with Server(bed, f"TrustedUserCAKeys {ca}\nRevokedKeys {list_}", keys=bed.pub("key") + "\n" + bed.pub("rsa")) as s:
             try:
                 for k in out: s.refused(key=k)
                 for k in in_: s.ssh("true", key=k)
             except AssertionError as e:
-                raise AssertionError(f"{list_}: {Path(list_).read_bytes()[:300]}\n{e}")
+                raise AssertionError(f"{list_}: {Path(list_).exists() and Path(list_).read_bytes()[:300]}\n{e}")
 
 
 @check
@@ -501,15 +501,308 @@ Match Address 10.0.0.0/8,!10.1.0.0/16
         holds(r.stderr, why)
 
 
+class Echo:
+    """Listens at a port or a path, and answers what it is sent, in capitals, once the other side has said that that is all."""
+
+    def __init__(self, path=None):
+        if path: self.door = socket.socket(socket.AF_UNIX); self.door.bind(str(path)); os.chmod(path, 0o666)
+        else: self.door = socket.socket(); self.door.bind(("127.0.0.1", 0)); self.port = self.door.getsockname()[1]
+        self.door.listen(100)
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try: c, _ = self.door.accept()
+            except OSError: return
+            threading.Thread(target=self.answer, args=(c,), daemon=True).start()
+
+    def answer(self, c):
+        whole = b""
+        while got := c.recv(1 << 16): whole += got
+        try: c.sendall(whole.upper())
+        except OSError: pass
+        c.close()
+
+    def __enter__(self): return self
+
+    def __exit__(self, *a): self.door.close()
+
+
+def ask(where, text=b"hello", wait=0.0):
+    """What the echo at a port or path answers, or None."""
+    end = time.time() + wait
+    while True:
+        try:
+            c = socket.create_connection(where, 5) if isinstance(where, tuple) else socket.socket(socket.AF_UNIX)
+            if not isinstance(where, tuple): c.connect(str(where))
+            break
+        except OSError:
+            if time.time() > end: return None
+            time.sleep(0.05)
+    c.settimeout(20)
+    with c:
+        threading.Thread(target=lambda: (c.sendall(text), c.shutdown(socket.SHUT_WR)), daemon=True).start()
+        whole = b""
+        try:
+            while got := c.recv(1 << 16): whole += got
+        except OSError: return None
+        return whole
+
+
+class Client:
+    """An ssh client that stays, with a control socket."""
+
+    def __init__(self, server, *more, command=("-N",), key="key", user=None, env=None):
+        self.control = server.bed.path("control")
+        target = f"{user or server.bed.user}@127.0.0.1"
+        options = server.options(key)
+        self.base = ["ssh", *options, "-S", str(self.control), "-p", str(server.port)]
+        self.target = target
+        self.process = subprocess.Popen([*self.base, "-M", *more, *command, target], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        end = time.time() + 10
+        while not self.control.exists():
+            if time.time() > end or self.process.poll() is not None: raise AssertionError(self.process.communicate())
+            time.sleep(0.02)
+
+    def tell(self, *what, ok=0): return run([*self.base, *what[:-1], self.target, what[-1]] if what[0] == "true" else [*self.base, *what, self.target], ok=ok)
+
+    def __enter__(self): return self
+
+    def __exit__(self, *a):
+        self.process.terminate()
+        self.process.communicate()
+
+
+def free():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@check
+def forwards_to_ports(bed):
+    big = os.urandom(3 << 20).replace(b"z", b"y")
+    with Server(bed, "") as s, Echo() as echo:
+        port = free()
+        with Client(s, "-L", f"127.0.0.1:{port}:127.0.0.1:{echo.port}", "-L", f"127.0.0.1:{port + 1}:127.0.0.1:1",
+                    "-L", f"127.0.0.1:{port + 2}:localhost:{echo.port}") as c:
+            here = ("127.0.0.1", port)
+            same(ask(here, wait=5), b"HELLO")
+            same(ask(("127.0.0.1", port + 2)), b"HELLO")
+            assert ask(here, big) == big.upper()
+            with ThreadPoolExecutor(40) as pool:
+                for i, got in enumerate(pool.map(lambda i: ask(here, b"x%d" % i * 5000), range(150))):
+                    assert got == b"X%d" % i * 5000, (i, len(got or b""))
+            assert not ask(("127.0.0.1", port + 1)), "nobody listens at port 1"
+            same(c.tell("true").returncode, 0)
+        r = s.ssh(more=["-W", f"127.0.0.1:{echo.port}"], input=b"through")
+        same(r.stdout, b"THROUGH")
+
+
+@check
+def forwards_back(bed):
+    with Server(bed, "") as s, Echo() as echo:
+        with Client(s) as c:
+            given = int(c.tell("-O", "forward", "-R", f"0:127.0.0.1:{echo.port}").stdout)
+            same(ask(("127.0.0.1", given)), b"HELLO")
+            assert ask(("127.0.0.2", given)) is None, "it listens at other addresses"
+            fixed = free()
+            c.tell("-O", "forward", "-R", f"{fixed}:127.0.0.1:{echo.port}")
+            same(ask(("127.0.0.1", fixed), os.urandom(0) + b"q" * 2000000), b"Q" * 2000000)
+            with Client(s) as another: another.tell("-O", "forward", "-R", f"{fixed}:127.0.0.1:{echo.port}", ok=255)  # taken
+            c.tell("-O", "cancel", "-R", f"{fixed}:127.0.0.1:{echo.port}")
+            time.sleep(0.2)
+            assert ask(("127.0.0.1", fixed)) is None, "it still listens"
+            c.tell("-O", "forward", "-R", f"{fixed}:127.0.0.1:{echo.port}")
+            same(ask(("127.0.0.1", fixed)), b"HELLO")
+            c.tell("-O", "forward", "-R", f"22:127.0.0.1:{echo.port}", ok=255)  # the user's right, not root's
+        time.sleep(0.3)
+        assert ask(("127.0.0.1", given)) is None, "it still listens after the connection"
+    for setting, asked, other in (("yes", "", True), ("clientspecified", "127.0.0.2:", True), ("clientspecified", "", False), ("no", "0.0.0.0:", False)):
+        with Server(bed, f"GatewayPorts {setting}") as s, Echo() as echo, Client(s) as c:
+            fixed = free()
+            c.tell("-O", "forward", "-R", f"{asked}{fixed}:127.0.0.1:{echo.port}")
+            same(ask(("127.0.0.2", fixed)), b"HELLO" if other else None)
+
+
+@check
+def forwards_unix_sockets(bed):
+    with tempfile.TemporaryDirectory() as folder, Server(bed, "") as s, Echo(folder + "/echo") as echo, Server(
+            bed, "StreamLocalBindUnlink yes\nStreamLocalBindMask 0111") as other:
+        os.chmod(folder, 0o777)
+        with Client(s, "-L", f"{folder}/near:{folder}/echo") as c:
+            same(ask(folder + "/near", wait=5), b"HELLO")
+            c.tell("-O", "forward", "-R", f"{folder}/far:{folder}/echo")
+            same(ask(folder + "/far"), b"HELLO")
+            same(os.stat(folder + "/far").st_mode & 0o777, 0o600)
+            same(os.stat(folder + "/far").st_uid, pwd.getpwnam(bed.user).pw_uid)
+            c.tell("-O", "forward", "-R", f"{folder}/far:{folder}/nothing", ok=255)
+            c.tell("-O", "forward", "-R", f"{folder}/gone:{folder}/echo")
+            c.tell("-O", "cancel", "-R", f"{folder}/gone:{folder}/echo")
+            time.sleep(0.2)
+            assert not os.path.exists(folder + "/gone")
+            with Client(other, "-R", f"{folder}/far:{folder}/echo"):
+                time.sleep(0.3)
+                same(ask(folder + "/far"), b"HELLO")
+                same(os.stat(folder + "/far").st_mode & 0o777, 0o666)
+
+
+@check
+def forwarding_is_limited(bed):
+    with Echo() as echo, Echo() as second:
+        def goes(s, port, key="key"):
+            r = s.ssh(more=["-W", f"127.0.0.1:{port}"], key=key, input=b"a", ok=None)
+            if r.returncode: holds(s.text(), f"refused to connect {bed.user} to 127.0.0.1 port {port}")
+            return r.stdout == b"A"
+        def back(s, key="key", port=0):
+            with Client(s, key=key) as c: return c.tell("-O", "forward", "-R", f"{port}:127.0.0.1:{echo.port}", ok=None).returncode == 0
+        for config, there, here in (("AllowTcpForwarding no", False, False), ("AllowTcpForwarding local", True, False), ("AllowTcpForwarding remote", False, True),
+                                    ("DisableForwarding yes", False, False), (f"PermitOpen 127.0.0.1:{second.port}\nPermitListen none", False, False),
+                                    (f"PermitOpen 127.0.0.1:{second.port} 127.0.0.1:{echo.port}\nPermitListen *:0", True, True), ("PermitOpen none", False, True),
+                                    ("PermitOpen *:*", True, True), ("PermitListen 5", True, False)):
+            with Server(bed, config) as s:
+                same((config, goes(s, echo.port), back(s)), (config, there, here))
+        port = free()
+        keys = "\n".join((f'permitopen="127.0.0.1:{echo.port}",permitlisten="{port}" ' + bed.pub("key"), "no-port-forwarding " + bed.pub("other"),
+                          "restrict,port-forwarding " + bed.pub("rsa")))
+        with Server(bed, "", keys=keys) as s:
+            same([goes(s, echo.port), goes(s, second.port), back(s, port=port), back(s)], [True, False, True, False])
+            same([goes(s, echo.port, "other"), back(s, "other"), goes(s, second.port, "rsa"), back(s, "rsa")], [False, False, True, True])
+        with tempfile.TemporaryDirectory() as folder, Echo(folder + "/echo"), Server(bed, "AllowStreamLocalForwarding remote") as s:
+            os.chmod(folder, 0o777)
+            assert s.ssh(more=["-W", folder + "/echo"], ok=None, input=b"a").stdout == b""
+            with Client(s) as c: c.tell("-O", "forward", "-R", f"{folder}/far:{folder}/echo")
+
+
+@check
+def forwards_the_agent(bed):
+    agent = bed.path("agent")
+    p = subprocess.Popen(["ssh-agent", "-D", "-a", str(agent)], stdout=subprocess.DEVNULL)
+    try:
+        while not agent.exists(): time.sleep(0.02)
+        env = {**os.environ, "SSH_AUTH_SOCK": str(agent)}
+        run(["ssh-add", "-q", bed.dir / "other"], env=env)
+        want = bed.pub("other").split()[1]
+        with Server(bed, "", keys=bed.pub("key") + "\nno-agent-forwarding " + bed.pub("rsa")) as s, Server(bed, "AllowAgentForwarding no") as no:
+            r = s.ssh("ssh-add -L; stat -c '%a %U' $SSH_AUTH_SOCK $(dirname $SSH_AUTH_SOCK); echo $SSH_AUTH_SOCK", more=["-A"], env=env)
+            lines = r.stdout.decode().splitlines()
+            holds(lines[0], want)
+            same(lines[1:3], [f"600 {bed.user}", f"700 {bed.user}"])
+            time.sleep(0.3)
+            assert not os.path.exists(os.path.dirname(lines[3])), "the socket's folder is still there"
+            for r in (s.ssh("echo [$SSH_AUTH_SOCK]", env=env), s.ssh("echo [$SSH_AUTH_SOCK]", more=["-A"], key="rsa", env=env),
+                      no.ssh("echo [$SSH_AUTH_SOCK]", more=["-A"], env=env)):
+                same(r.stdout, b"[]\n")
+    finally: p.terminate()
+
+
+X_CLIENT = """
+import os, socket, struct, subprocess
+d = os.environ["DISPLAY"]; host, n = d.split(":"); n = int(n.split(".")[0])
+cookie = bytes.fromhex(subprocess.run(["xauth", "list", d], capture_output=True, text=True).stdout.split()[2])
+for c in (cookie, bytes(16)):
+    s = socket.create_connection((host, 6000 + n)); name = b"MIT-MAGIC-COOKIE-1"
+    s.sendall(struct.pack("<BxHHHHxx", 0x6c, 11, 0, len(name), 16) + name + b"\\0" * 2 + c)
+    try: got = s.recv(1)
+    except OSError: got = b""
+    print(d.split(":")[0], got)
+"""
+
+
+@check
+def forwards_x11(bed):
+    n = 77
+    x = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "64x64x8", "-nolisten", "tcp"], stderr=subprocess.DEVNULL)
+    try:
+        while not os.path.exists(f"/tmp/.X11-unix/X{n}"): time.sleep(0.05)
+        env = {**os.environ, "DISPLAY": f":{n}", "XAUTHORITY": str(bed.path("xauthority"))}
+        script = bed.write(X_CLIENT, "x.py")
+        with Server(bed, "X11Forwarding yes") as s, Server(bed, "") as no, Server(bed, "X11Forwarding yes\nX11UseLocalhost no\nX11DisplayOffset 30") as wide:
+            want = lambda host: f"{host} b'\\x01'\n{host} b''\n".encode()
+            same(s.ssh(f"python3 {script}", more=["-Y"], env=env).stdout, want("localhost"))
+            holds(wide.ssh(f"python3 {script}; echo $DISPLAY", more=["-Y"], env=env).stdout, ":30.0")
+            same(no.ssh("echo [$DISPLAY]", more=["-Y"], env=env).stdout, b"[]\n")
+            same(s.ssh("xauth list $DISPLAY | wc -l", more=["-Y"], env=env).stdout, b"1\n")
+            with ThreadPoolExecutor(3) as pool:
+                got = {r.stdout for r in pool.map(lambda i: s.ssh("echo $DISPLAY; sleep 1", more=["-Y"], env=env), range(3))}
+            same(len(got), 3)
+    finally:
+        x.terminate()
+        x.wait()
+
+
+@check
+def idle_channels(bed):
+    def lasts(s, command, **kw):
+        start = time.time()
+        s.ssh(command, ok=None, **kw)
+        return round(time.time() - start)
+    with Server(bed, "ChannelTimeout session:command=1 direct-tcpip=1s") as s, Echo() as echo:
+        same(lasts(s, "sleep 4"), 1)
+        same(lasts(s, "for i in 1 2 3 4 5; do sleep 0.6; echo; done"), 3)
+        port = free()
+        with Client(s, "-L", f"127.0.0.1:{port}:127.0.0.1:{echo.port}"):
+            with socket.create_connection(("127.0.0.1", port)) as c:
+                start = time.time()
+                same(c.recv(1), b"")
+                same(round(time.time() - start), 1)
+            same(ask(("127.0.0.1", port)), b"HELLO")
+    with Server(bed, "ChannelTimeout global=1") as s: same(lasts(s, "sleep 4"), 1)
+    with Server(bed, "ChannelTimeout session:shell=1 x11*=1") as s: same(lasts(s, "sleep 2"), 2)
+    with Server(bed, "UnusedConnectionTimeout 1") as s:
+        same(lasts(s, "sleep 2"), 2)
+        with Client(s) as c:
+            start = time.time()
+            c.process.wait(10)
+            same(round(time.time() - start), 1)
+
+
+@check
+def short_commands(bed):
+    """Many at once: that a program has ended may arrive together with the answer that it has started."""
+    with Server(bed, "MaxStartups 100") as s, ThreadPoolExecutor(12) as pool:
+        for r in pool.map(lambda i: s.ssh("echo hi", timeout=60), range(600)): same(r.stdout, b"hi\n")
+
+
+@check
+def traffic_classes(bed):
+    """Reads the class off the network process's own socket."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    def class_of(s, *more):
+        p = subprocess.Popen(["ssh", *s.options(), *more, "-p", str(s.port), f"{bed.user}@127.0.0.1", "echo in; sleep 2"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE)
+        p.stdout.readline()
+        found = []
+        for d in Path("/proc").iterdir():
+            try:
+                words = (d / "cmdline").read_bytes().split(b"\0")
+                if words[1:2] != [b"-N"] or str(s.config).encode() not in words: continue
+            except OSError: continue
+            pid = libc.syscall(434, int(d.name), 0)    # pidfd_open
+            with socket.socket(fileno=libc.syscall(438, pid, 0, 0)) as c:  # pidfd_getfd
+                found.append(c.getsockopt(socket.IPPROTO_IP, socket.IP_TOS))
+            os.close(pid)
+        p.terminate()
+        p.wait()
+        return found
+    with Server(bed, "IPQoS af21 cs1") as s:
+        same(class_of(s, "-tt"), [0x48])
+        same(class_of(s, "-T"), [0x20])
+    with Server(bed, "") as s: same(class_of(s, "-tt"), [0xB8])
+    with Server(bed, "IPQoS none") as s: same(class_of(s, "-tt"), [0])
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))
     p.add_argument("--user", default="ceesshtest")
     p.add_argument("--only")
+    p.add_argument("--jobs", type=int, default=6)
     a = p.parse_args()
     if os.geteuid() != 0: sys.exit("run this as root")
     bed = Bed(a.server, a.user, tempfile.mkdtemp(prefix="ceessh-settings-"))
-    alone = {environments_and_messages}  # these change the system's files
+    alone = {environments_and_messages, short_commands}  # the first changes the system's files
     chosen = [c for c in CHECKS if not a.only or a.only in c.__name__]
     failed = 0
 
@@ -521,7 +814,7 @@ def main():
         except Exception as e:
             return f"FAILED   {c.__name__}: {type(e).__name__}: {e}", 1
 
-    with ThreadPoolExecutor(6) as pool:
+    with ThreadPoolExecutor(a.jobs) as pool:
         for text, bad in pool.map(one, [c for c in chosen if c not in alone]):
             print(text, flush=True)
             failed += bad

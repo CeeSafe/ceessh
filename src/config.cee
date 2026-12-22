@@ -37,11 +37,11 @@ const KEYWORDS: [StringView; 101] = [
     "RefuseConnection flag all no", "Banner word all none", "ForceCommand line all none", "ChrootDirectory word all none",
     "PermitTTY flag all yes", "PermitUserRC flag all yes", "AcceptEnv more all", "SetEnv words all",
     "ExposeAuthInfo flag all no", "ClientAliveInterval time all 0", "ClientAliveCountMax number all 3",
-    "ChannelTimeout only:none all none", "UnusedConnectionTimeout only:none all none", "RekeyLimit words all default none",
-    "IPQoS words all ef cs0", "AllowTcpForwarding only:no all no", "AllowStreamLocalForwarding only:no all no",
-    "AllowAgentForwarding only:no all no", "DisableForwarding flag all no", "PermitOpen words all any",
-    "PermitListen words all any", "GatewayPorts only:no all no", "StreamLocalBindMask word all 0177",
-    "StreamLocalBindUnlink flag all no", "PermitTunnel only:no all no", "X11Forwarding only:no all no",
+    "ChannelTimeout words all none", "UnusedConnectionTimeout time all 0", "RekeyLimit words all default none",
+    "IPQoS words all ef cs0", "AllowTcpForwarding yes|no|all|local|remote all yes", "AllowStreamLocalForwarding yes|no|all|local|remote all yes",
+    "AllowAgentForwarding flag all yes", "DisableForwarding flag all no", "PermitOpen words all any",
+    "PermitListen words all any", "GatewayPorts yes|no|clientspecified all no", "StreamLocalBindMask word all 0177",
+    "StreamLocalBindUnlink flag all no", "PermitTunnel only:no all no", "X11Forwarding flag all no",
     "X11DisplayOffset number all 10", "X11UseLocalhost flag all yes", "RDomain only:none all none",
 ];
 
@@ -503,6 +503,10 @@ impl Config {
                 out.push(String.from(first));
             }
             "time" => {
+                if (first == "none") {
+                    out.push(String.from("0"));
+                    return Ok(out);
+                }
                 let n = seconds(first) ?? { return Err(line.error("is not a time")); };
                 var text = String.create();
                 text.appendNumber(n);
@@ -575,6 +579,23 @@ impl Config {
                 if ((size != "default" && size != "none" && bytesOf(size).isNull()) || words.length > 2 ||
                     (words.length == 2 && words[1].view() != "none" && seconds(words[1].view()).isNull())) {
                     return Err(line.error("is not a size and a time"));
+                }
+            }
+            "ChannelTimeout" => {
+                if (words.length == 1 && words[0].view() == "none") { return Ok(); }
+                for (w in words.view()) {
+                    let p = w.view().splitOnce("=") ?? { return Err(line.error("is not type=time")); };
+                    if (p.left.length == 0 || (p.right != "none" && seconds(p.right).isNull())) {
+                        return Err(line.error("is not type=time"));
+                    }
+                }
+            }
+            "IPQoS" => {
+                if (words.length > 2) { return Err(line.error("has more than two values")); }
+                for (w in words.view()) {
+                    if (w.view() != "none" && trafficClass(w.view()).isNull()) {
+                        return Err(line.error("names an unknown class"));
+                    }
                 }
             }
             "SetEnv" => {
@@ -888,6 +909,33 @@ public fn startups(text: StringView) -> Startups? {
         full: b.right.parseInt<u32>()?,
     };
     return if (out.start == 0 || out.rate == 0 || out.rate > 100 || out.start > out.full) null else Some(out);
+}
+
+/// The byte that asks the network for a class of treatment, `IPQoS`'s names for it or a number; null for `none`.
+public fn trafficClass(name: StringView) -> u32? {
+    let small = lowered(name);
+    let n = small.view();
+    match (n) {
+        "ef" => { return Some(0xB8); }
+        "va" => { return Some(0xB0); }
+        "le" => { return Some(0x04); }
+        "lowdelay" => { return Some(0x10); }
+        "throughput" => { return Some(0x08); }
+        "reliability" => { return Some(0x04); }
+        _ => {}
+    }
+    if (n.startsWith("cs") && n.length == 3) {
+        let k = n[2..].parseInt<u32>()?;
+        return if (k < 8) Some(k << 5) else null;
+    }
+    if (n.startsWith("af") && n.length == 4) {
+        let k = n[2..].parseInt<u32>()?;
+        let class = k / 10;
+        let drop = k % 10;
+        return if (class >= 1 && class <= 4 && drop >= 1 && drop <= 3) Some((class * 8 + drop * 2) << 2) else null;
+    }
+    let k = if (n.startsWith("0x")) n[2..].parseIntRadix<u32>(16)? else n.parseInt<u32>()?;
+    return if (k < 256) Some(k) else null;
 }
 
 /// How much `LogLevel` lets into the log: 0 for nothing, 3 for the usual, 4 and up for more.
