@@ -193,6 +193,7 @@ fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Mess
     let userKeys = takeTexts(mut r)?;
     let ciphers = takeTexts(mut r)?;
     let macs = takeTexts(mut r)?;
+    let compression = r.boolean()?;
     var software = String.from(SOFTWARE);
     let addendum = r.text()?;
     if (addendum.length > 0) {
@@ -210,6 +211,7 @@ fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Mess
         userKeys: userKeys,
         ciphers: ciphers,
         macs: macs,
+        compression: compression,
     };
     let limits = keeping.limits;
     let now = monotonicMillis();
@@ -765,6 +767,16 @@ impl Connection {
 
     fn handle(borrow mut this, event: Event) -> Result<void, SshError> {
         match (event) {
+            Event.NumberGroup(least, best, most) => {
+                var ask = Vector<u8>.create();
+                for (n in [least, best, most]) { ask.pushBE(n); }
+                let g = this.askMonitor(ASK_GROUP, ask.view())?;
+                var r = Reader.of(g.body.view());
+                if (g.body.length == 0) {
+                    return Err(SshError.KeyExchange);
+                }
+                return this.server.giveGroup(r.string()?, r.string()?);
+            }
             Event.HostKey(algorithm) => {
                 let blob = this.shownKey(algorithm.view()) ?? { return Err(SshError.KeyExchange); };
                 let hash = this.server.exchangeHash(blob.view());

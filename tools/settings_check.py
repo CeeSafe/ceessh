@@ -17,6 +17,9 @@ def check(f):
     return f
 
 
+class Skip(Exception): pass
+
+
 def run(command, ok=0, timeout=30, **kw):
     r = subprocess.run([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw)
     if ok is not None and r.returncode != ok:
@@ -877,6 +880,34 @@ def passwords(bed):
         run(["chage", "-d", old[2] or "-1", "-M", old[4] or "-1", bed.user])
 
 
+@check
+def security_keys(bed):
+    """With OpenSSH's own stand-in for a security key, `make regress/misc/sk-dummy/sk-dummy.so` in its source."""
+    provider = os.environ.get("CEESSH_SK_PROVIDER")
+    if not provider: raise Skip("CEESSH_SK_PROVIDER does not name one")
+    env = {**os.environ, "SSH_SK_PROVIDER": provider}
+    keys = []
+    for kind in ("ed25519-sk", "ecdsa-sk"):
+        for option in ((), ("-O", "no-touch-required")):
+            keys.append(bed.path(kind))
+            run(["ssh-keygen", "-q", "-t", kind, *option, "-N", "", "-f", keys[-1]], env=env)
+    pub = lambda k: Path(str(k) + ".pub").read_text().strip()
+    ca = bed.write(bed.pub("ca"), "cas")
+    for config, option, want in (("", "", "yes no yes no"), ("", "no-touch-required ", "yes yes yes yes"),
+                                 ("PubkeyAuthOptions touch-required", "no-touch-required ", "yes no yes no"),
+                                 ("PubkeyAuthOptions verify-required", "", "no no no no"), ("", "verify-required ", "no no no no")):
+        with Server(bed, config, keys="\n".join(option + pub(k) for k in keys)) as s:
+            got = " ".join("no" if s.ssh("true", key=k, ok=None, env=env).returncode else "yes" for k in keys)
+            same((config, option, got), (config, option, want))
+    with Server(bed, f"TrustedUserCAKeys {ca}") as s:
+        for k in keys:
+            for option in ((), ("-O", "no-touch-required")):
+                c = bed.path("sk-cert")
+                for ending in ("", ".pub"): shutil.copy(str(k) + ending, str(c) + ending)
+                run(["ssh-keygen", "-q", "-s", bed.dir / "ca", "-I", "x", "-n", bed.user, *option, str(c) + ".pub"])
+                s.ssh("true", key=c, env=env, ok=0 if option or k in keys[::2] else 255)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))
@@ -895,6 +926,8 @@ def main():
         try:
             c(bed)
             return f"ok       {c.__name__} ({time.time() - start:.1f} s)", 0
+        except Skip as e:
+            return f"skipped  {c.__name__}: {e}", 0
         except Exception as e:
             return f"FAILED   {c.__name__}: {type(e).__name__}: {e}", 1
 

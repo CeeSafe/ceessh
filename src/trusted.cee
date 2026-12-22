@@ -109,23 +109,6 @@ fn namesHost(field: StringView, host: StringView) -> bool {
     let p = field[3..].splitOnce("|") ?? { return false; };
     let salt = Base64.decode(p.left.bytes()) ?? { return false; };
     let want = Base64.decode(p.right.bytes()) ?? { return false; };
-    let got = hmacSha1(salt.view(), lowered(host).view().bytes());
+    let got = hmacSha1(salt.view(), [lowered(host).view().bytes()][..]);
     return ConstantTime.equal(got[..], want.view());
-}
-
-/// HMAC (RFC 2104) with SHA-1.
-fn hmacSha1(key: Slice<u8>, text: Slice<u8>) -> [u8; 20] {
-    var block = [0u8; 64];
-    let short = Sha1.of(key);
-    let used = if (key.length > 64) short[..] else key;
-    for (i in 0..used.length) { block[i] = used[i]; }
-    var inner = Sha1.create();
-    var outer = Sha1.create();
-    for (i in 0usize..64) { block[i] ^= 0x36; }
-    inner.update(block[..]);
-    inner.update(text);
-    for (i in 0usize..64) { block[i] ^= 0x36 ^ 0x5C; }
-    outer.update(block[..]);
-    outer.update(inner.finish()[..]);
-    return outer.finish();
 }

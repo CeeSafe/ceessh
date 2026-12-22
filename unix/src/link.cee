@@ -8,6 +8,7 @@ import ceessh;
 const ASK_SIGN: u8 = 1;
 const ASK_PROOF: u8 = 2;
 const ASK_LOGIN: u8 = 3;
+const ASK_GROUP: u8 = 4;
 /// From the network process to the user's process.
 const ASK_TERMINAL: u8 = 20;
 const ASK_ENVIRONMENT: u8 = 21;

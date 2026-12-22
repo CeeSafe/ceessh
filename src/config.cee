@@ -14,7 +14,7 @@ const KEYWORDS: [StringView; 101] = [
     "LoginGraceTime time main 120", "MaxStartups word main 10:30:100", "PerSourceMaxStartups word main none",
     "PerSourceNetBlockSize word main 32:128", "PerSourcePenalties words main", "PerSourcePenaltyExemptList word main none",
     "StrictModes flag main yes", "TCPKeepAlive flag main yes", "UseDNS flag main no", "PidFile word main none",
-    "Ciphers cipher main", "MACs mac main", "KexAlgorithms kex main", "Compression only:no main no",
+    "Ciphers cipher main", "MACs mac main", "KexAlgorithms kex main", "Compression yes|no|delayed main yes",
     "FingerprintHash sha256|md5 main sha256", "VersionAddendum line main none", "Subsystem more all",
     "SyslogFacility word main AUTH", "LogLevel word all INFO", "PrintMotd flag main no", "PrintLastLog only:no main no",
     "ModuliFile word main none", "XAuthLocation word main /usr/bin/xauth", "SshdSessionPath word main none",
@@ -22,7 +22,7 @@ const KEYWORDS: [StringView; 101] = [
     "PermitUserEnvironment word main no", "WarnWeakCrypto flag main yes", "UsePrivilegeSeparation word main sandbox",
     "GSSAPIAuthentication only:no all no", "GSSAPICleanupCredentials flag main yes", "GSSAPIStrictAcceptorCheck flag main yes",
     "KerberosAuthentication only:no all no", "KerberosOrLocalPasswd flag main yes", "KerberosTicketCleanup flag main yes",
-    "PubkeyAuthentication flag all yes", "PubkeyAcceptedAlgorithms key all", "PubkeyAuthOptions only:none all none",
+    "PubkeyAuthentication flag all yes", "PubkeyAcceptedAlgorithms key all", "PubkeyAuthOptions words all none",
     "CASignatureAlgorithms ca all", "RequiredRSASize number all 2048",
     "AuthorizedKeysFile words all .ssh/authorized_keys .ssh/authorized_keys2", "AuthorizedKeysCommand line all none",
     "AuthorizedKeysCommandUser word all none", "AuthorizedPrincipalsFile word all none",
@@ -357,7 +357,7 @@ impl Config {
             for (w in k.initial.split(" ")) {
                 if (w.length > 0) { words.push(String.from(w)); }
             }
-            let all = algorithmsOf(k.form);
+            let all = algorithmsOf(k.form, false);
             if (all.length > 0) {
                 words = all;
             }
@@ -482,7 +482,7 @@ impl Config {
                 return Ok(out);
             }
             "kex" | "cipher" | "mac" | "key" | "ca" => {
-                match (chooseAlgorithms(algorithmsOf(k.form).view(), first)) {
+                match (chooseAlgorithms(algorithmsOf(k.form, false).view(), algorithmsOf(k.form, true).view(), first)) {
                     Ok(list) => { return Ok(list); }
                     Err(unknown) => {
                         var why = String.from("names an algorithm this server does not have: ");
@@ -609,6 +609,13 @@ impl Config {
                     }
                 }
             }
+            "PubkeyAuthOptions" => {
+                for (w in words.view()) {
+                    if (w.view() != "none" && w.view() != "touch-required" && w.view() != "verify-required") {
+                        return Err(line.error("has an option that is not known"));
+                    }
+                }
+            }
             "SetEnv" => {
                 for (w in words.view()) {
                     if ((w.view().indexOf("=") ?? 0) == 0) { return Err(line.error("is not name=value")); }
@@ -695,6 +702,7 @@ impl Config {
         userKeys: copied(this.words("pubkeyacceptedalgorithms")),
         ciphers: copied(this.words("ciphers")),
         macs: copied(this.words("macs")),
+        compression: this.text("compression") != Some("no"),
     };
 
     /// Whether a method of logging in is on.
@@ -766,7 +774,7 @@ impl Config {
         for (i in 0..KEYWORDS.length) {
             let k = keywordOf(KEYWORDS[i]);
             let s = borrow this.settings[i];
-            let list = algorithmsOf(k.form).length > 0;
+            let list = algorithmsOf(k.form, false).length > 0;
             if (k.form == "more") {
                 for (w in s.words.view()) { out.format($"{s.name} {w}\n"); }
             } else {
@@ -790,9 +798,9 @@ fn userMatches(pattern: StringView, peer: borrow Peer) -> bool {
         matchAddress(pattern[at + 1..], Some(peer.host.view()), peer.address.view()) == Listed.Yes;
 }
 
-/// All the algorithms of a form of keyword, in this server's order; empty for other forms.
-fn algorithmsOf(form: StringView) -> Vector<String> {
-    let all = Algorithms.defaults();
+/// The algorithms of a form of keyword, all that are `known` or those offered by default, in this server's order; empty for other forms.
+fn algorithmsOf(form: StringView, known: bool) -> Vector<String> {
+    let all = if (known) Algorithms.known() else Algorithms.defaults();
     return match (form) {
         "kex" => all.kex,
         "cipher" => all.ciphers,
@@ -809,9 +817,9 @@ fn splitNames(list: StringView) -> Vector<String> {
     return out;
 }
 
-/// The list that `value` makes of `all`: names to use, `+` names to add, `-` patterns to take away, or `^` names to put
-/// first. The error is a name that is not known. What is added is in the list already, since all are.
-fn chooseAlgorithms(all: Slice<String>, value: StringView) -> Result<Vector<String>, String> {
+/// The list that `value` makes of `all`, with names from `every`: names to use, `+` names to add, `-` patterns to take away, or `^` names to put
+/// first. The error is a name that is not known.
+fn chooseAlgorithms(all: Slice<String>, every: Slice<String>, value: StringView) -> Result<Vector<String>, String> {
     let sign = if (value.length > 0) value[0] else 0;
     let names = if (sign == '+' || sign == '-' || sign == '^') value[1..] else value;
     var out = Vector<String>.create();
@@ -823,7 +831,7 @@ fn chooseAlgorithms(all: Slice<String>, value: StringView) -> Result<Vector<Stri
     }
     for (n in names.split(",")) {
         var known = false;
-        for (a in all) {
+        for (a in every) {
             if (matches(n, a.view())) {
                 known = true;
                 if (!holdsName(out.view(), a.view())) { out.push(a.clone()); }
@@ -834,7 +842,11 @@ fn chooseAlgorithms(all: Slice<String>, value: StringView) -> Result<Vector<Stri
         }
     }
     if (sign == '+') {
-        return Ok(copied(all));
+        var both = copied(all);
+        for (a in out.view()) {
+            if (!holdsName(both.view(), a.view())) { both.push(a.clone()); }
+        }
+        return Ok(both);
     }
     if (sign == '^') {
         for (a in all) {

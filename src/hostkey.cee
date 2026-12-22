@@ -25,6 +25,7 @@ public enum HostKey {
     Ed25519(Ed25519PrivateKey),
     P256(P256PrivateKey),
     P384(P384PrivateKey),
+    P521(P521PrivateKey),
     /// With its public key's blob.
     Rsa(RsaPrivateKey, Vector<u8>),
 }
@@ -46,6 +47,7 @@ impl HostKey {
         HostKey.Ed25519(_) => "ssh-ed25519",
         HostKey.P256(_) => "ecdsa-sha2-nistp256",
         HostKey.P384(_) => "ecdsa-sha2-nistp384",
+        HostKey.P521(_) => "ecdsa-sha2-nistp521",
     };
 
     /// The public key's blob.
@@ -70,6 +72,10 @@ impl HostKey {
                 let p = k.publicKey().toBytes();
                 Wire.string(mut out, "nistp384".bytes());
                 Wire.string(mut out, p[..]);
+            }
+            HostKey.P521(k) => {
+                Wire.string(mut out, "nistp521".bytes());
+                Wire.string(mut out, k.publicKey().toBytes());
             }
             HostKey.Rsa(_, _) => {}
         }
@@ -112,6 +118,11 @@ impl HostKey {
                 let s = k.signSha384(Sha384.of(data));
                 Wire.mpint(mut inner, s[..48]);
                 Wire.mpint(mut inner, s[48..]);
+            }
+            HostKey.P521(k) => {
+                let s = k.sign(Sha512.of(data)[..]) ?? { return Vector<u8>.create(); };
+                Wire.mpint(mut inner, s.view()[..66]);
+                Wire.mpint(mut inner, s.view()[66..]);
             }
             HostKey.Rsa(_, _) => {}
         }
@@ -178,6 +189,11 @@ impl HostKey {
                 let d = HostKey.scalar(mut s, 48)?;
                 let k = P384PrivateKey.fromBytes(d.view()) ?? { return Err(SshError.Malformed); };
                 HostKey.P384(k)
+            }
+            "ecdsa-sha2-nistp521" => {
+                let d = HostKey.scalar(mut s, 66)?;
+                let k = P521PrivateKey.fromBytes(d.view()) ?? { return Err(SshError.Malformed); };
+                HostKey.P521(k)
             }
             "ssh-rsa" => {
                 let n = s.mpint()?;

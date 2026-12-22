@@ -32,3 +32,21 @@ impl HashKind {
         return out;
     }
 }
+
+/// HMAC (RFC 2104) with SHA-1, of parts one after another.
+fn hmacSha1(key: Slice<u8>, parts: Slice<Slice<u8>>) -> [u8; 20] {
+    var block = [0u8; 64];
+    let short = Sha1.of(key);
+    let used = if (key.length > 64) short[..] else key;
+    block[..used.length].copyFrom(used);
+    var inner = Sha1.create();
+    var outer = Sha1.create();
+    for (i in 0usize..64) { block[i] ^= 0x36; }
+    inner.update(block[..]);
+    for (p in parts) { inner.update(p); }
+    for (i in 0usize..64) { block[i] ^= 0x36 ^ 0x5C; }
+    outer.update(block[..]);
+    outer.update(inner.finish()[..]);
+    Secret.wipe(mut block);
+    return outer.finish();
+}

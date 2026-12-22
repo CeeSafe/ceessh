@@ -97,6 +97,14 @@ impl Login {
         return if (this.suits(g)) Some(g) else null;
     }
 
+    /// Whether a security key's signature says of the user what the configuration and the key's line ask.
+    fn present(borrow this, signature: Slice<u8>, grant: borrow Grant) -> bool {
+        let p = presence(signature) ?? { return true; };
+        let options = this.config.words("pubkeyauthoptions");
+        return (p.touched || (grant.untouched && !holdsText(options, "touch-required"))) &&
+            (p.verified || !(grant.verified || holdsText(options, "verify-required")));
+    }
+
     /// What a password lets this user do; null if it does not.
     fn byPassword(borrow this, password: StringView, why: borrow mut String) -> Grant? {
         // The work first, so that how long it takes says nothing.

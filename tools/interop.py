@@ -46,16 +46,19 @@ class Bed:
         run([server, "-K", str(self.dir / "host_ed25519")])
         run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f", str(self.dir / "host_p256")])
         run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-f", str(self.dir / "host_p384")])
+        run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "521", "-N", "", "-f", str(self.dir / "host_p521")])
         run(["ssh-keygen", "-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", str(self.dir / "host_rsa")])
-        for name, kind in (("ed25519", ["ed25519"]), ("p256", ["ecdsa", "-b", "256"]), ("p384", ["ecdsa", "-b", "384"]),
+        for name, kind in (("ed25519", ["ed25519"]), ("p256", ["ecdsa", "-b", "256"]), ("p384", ["ecdsa", "-b", "384"]), ("p521", ["ecdsa", "-b", "521"]),
                            ("rsa", ["rsa", "-b", "3072"]), ("other", ["ed25519"]), ("forced", ["ed25519"])):
             run(["ssh-keygen", "-q", "-t", *kind, "-N", "", "-C", name, "-f", str(self.dir / name)])
         lines = ["# keys of interop.py", ""]
-        lines += [(self.dir / f"{n}.pub").read_text().strip() for n in ("ed25519", "p256", "p384", "rsa")]
+        lines += [(self.dir / f"{n}.pub").read_text().strip() for n in ("ed25519", "p256", "p384", "p521", "rsa")]
         lines.append('command="echo \\"forced\\": $SSH_ORIGINAL_COMMAND",no-pty ' + (self.dir / "forced.pub").read_text())
         (self.dir / "keys").write_text("\n".join(lines))
         os.chmod(self.dir, 0o755)
         self.port = free_port()
+        moduli = Path("/etc/ssh/moduli")
+        (self.dir / "moduli").write_text(moduli.read_text() if moduli.exists() else "")
         self.config = self.dir / "config"
         self.config.write_text(f"""
 Port {self.port}
@@ -63,7 +66,11 @@ ListenAddress 127.0.0.1
 HostKey {self.dir}/host_ed25519
 HostKey {self.dir}/host_p256
 HostKey {self.dir}/host_p384
+HostKey {self.dir}/host_p521
 HostKey {self.dir}/host_rsa
+KexAlgorithms +diffie-hellman*
+MACs +umac*,hmac-sha1*
+ModuliFile {self.dir}/moduli
 PerSourcePenalties no
 AuthorizedKeysFile {self.dir}/keys
 StrictModes no
@@ -128,20 +135,23 @@ def same(got, want):
 @check
 def kex_algorithms(bed):
     has = run(["ssh", "-Q", "kex"]).stdout.decode().split()
-    for a in ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384",
-              *["mlkem768x25519-sha256", "mlkem768nistp256-sha256"] * 10):
+    for a in ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+              "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
+              *["mlkem768x25519-sha256", "mlkem768nistp256-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com",
+                "diffie-hellman-group-exchange-sha256"] * 5):
         if a not in has: continue # ssh before 9.9
         same(bed.ssh("echo", a, more=["-o", f"KexAlgorithms={a}"]).stdout.decode().strip(), a)
 
 
 @check
 def host_key_algorithms(bed):
-    for a in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "rsa-sha2-512", "rsa-sha2-256"):
+    for a in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-512", "rsa-sha2-256"):
         same(bed.ssh("echo", a, more=["-o", f"HostKeyAlgorithms={a}"]).stdout.decode().strip(), a)
 
 
-CIPHERS = ("chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr")
-MACS = ("hmac-sha2-256", "hmac-sha2-512", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com")
+CIPHERS = ("chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr")
+MACS = ("hmac-sha2-256", "hmac-sha2-512", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "umac-64@openssh.com", "umac-128@openssh.com",
+        "umac-64-etm@openssh.com", "umac-128-etm@openssh.com", "hmac-sha1", "hmac-sha1-etm@openssh.com")
 
 
 @check
@@ -153,8 +163,17 @@ def ciphers_and_macs(bed):
 
 
 @check
+def compression(bed):
+    data = b"".join(b"line %d of a text that says much the same\n" % i for i in range(60000)) + os.urandom(200_000)
+    r = bed.ssh("cat", more=["-C", "-v", "-o", "RekeyLimit=1M"], input=data)
+    same(r.stdout, data)
+    sent = int(r.stderr.split(b"compress outgoing: raw data ")[-1].split(b"compressed ")[1].split(b",")[0]) if b"compress outgoing" in r.stderr else 0
+    assert sent < len(data), r.stderr[-600:]
+
+
+@check
 def user_keys(bed):
-    for k in ("ed25519", "p256", "p384", "rsa"):
+    for k in ("ed25519", "p256", "p384", "p521", "rsa"):
         same(bed.ssh("echo", k, key=k).stdout, k.encode() + b"\n")
     for a in ("rsa-sha2-256", "rsa-sha2-512"):
         bed.ssh("true", key="rsa", more=["-o", f"PubkeyAcceptedAlgorithms={a}"])

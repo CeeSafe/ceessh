@@ -474,3 +474,27 @@ fn trustedHosts() -> Result<void, TestFailure> {
     known.format($"@revoked * {key}\n");
     return Check.isTrue(knowsHost(known.view(), offer, "a.net", 0) == Some(false), "a revoked key");
 }
+
+/// UMAC-64 against RFC 4418's vectors, and AES-192 against FIPS 197's.
+@test
+fn umacAndAes192() -> Result<void, TestFailure> {
+    let u = Umac.create("abcdefghijklmnop".bytes(), 2);
+    let nonce = "bcdefghi".bytes().readBE<u64>(0);
+    let sizes = [0usize, 3, 1024, 32768, 1048576];
+    let tags = [0x6E155FAD26900BE1u64, 0x44B5CB542F220104, 0x26BF2F5D60118BD9, 0x27F8EF643B0D118D, 0xA4477E87E9F55853];
+    for (i in 0usize..5) {
+        var text = Vector<u8>.create();
+        text.resize(sizes[i], 'a');
+        Check.equalU64(tags[i], u.of(nonce, text.view())[..].readBE<u64>(0))?;
+    }
+    var key = Vector<u8>.create();
+    for (i in 0u8..24) { key.push(i); }
+    let a = Aes192.create(key.view())!;
+    var blocks = [0u8; 64];
+    for (i in 0usize..64) { blocks[i] = truncate<u8>(i % 16) * 0x11; }
+    a.encrypt(mut blocks[..]);
+    for (i in 0usize..4) {
+        Check.equalBytes(hexBytes("dda97ca4864cdfe06eaf70a0ec0d7191").view(), blocks[16 * i..16 * i + 16])?;
+    }
+    return Ok();
+}

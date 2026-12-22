@@ -1,0 +1,157 @@
+// AES with a 192-bit key, which lib/std does not have, for `aes192-ctr`. Four blocks at a time, their bits in eight words:
+// no table is read, so the time says nothing of the key or the data.
+
+/// 52 words of expanded key, as 13 round keys of 8 words of bits.
+struct Aes192 {
+    keys: [u64; 104];
+
+    drop { Secret.wipe(mut this.keys); }
+}
+
+/// 64 bytes as eight words: bit n of word k is bit k of byte n.
+fn slice64(bytes: Slice<u8>) -> [u64; 8] {
+    var out = [0u64; 8];
+    for (i in 0usize..8) {
+        // The 8 by 8 bits of eight bytes, turned over their diagonal.
+        var x = bytes.readLE<u64>(8 * i);
+        var t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AA;
+        x ^= t ^ (t << 7);
+        t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCC;
+        x ^= t ^ (t << 14);
+        t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0;
+        x ^= t ^ (t << 28);
+        for (k in 0usize..8) { out[k] |= ((x >> truncate<u32>(8 * k)) & 0xFF) << truncate<u32>(8 * i); }
+    }
+    return out;
+}
+
+fn unslice64(words: borrow [u64; 8], out: SliceMut<u8>) {
+    for (n in 0usize..64) {
+        var b: u8 = 0;
+        for (k in 0usize..8) { b |= (truncate<u8>(words[k] >> truncate<u32>(n)) & 1) << truncate<u32>(k); }
+        out[n] = b;
+    }
+}
+
+/// Products in AES's field, 64 at once.
+fn fieldTimes(a: borrow [u64; 8], b: borrow [u64; 8]) -> [u64; 8] {
+    var c = [0u64; 15];
+    for (i in 0usize..8) {
+        for (k in 0usize..8) { c[i + k] ^= a[i] & b[k]; }
+    }
+    for (i in 0usize..7) {
+        let k = 14 - i; // x^8 is x^4 + x^3 + x + 1
+        for (d in [8usize, 7, 5, 4]) { c[k - d] ^= c[k]; }
+    }
+    var out = [0u64; 8];
+    for (i in 0usize..8) { out[i] = c[i]; }
+    return out;
+}
+
+fn fieldSquare(a: borrow [u64; 8]) -> [u64; 8] => [
+    a[0] ^ a[4] ^ a[6], a[4] ^ a[6] ^ a[7], a[1] ^ a[5], a[4] ^ a[5] ^ a[6] ^ a[7], a[2] ^ a[4] ^ a[7], a[5] ^ a[6],
+    a[3] ^ a[5], a[6] ^ a[7],
+];
+
+/// SubBytes: each byte's inverse, which is its power of 254, and an affine map.
+fn substitute(x: borrow [u64; 8]) -> [u64; 8] {
+    let x2 = fieldSquare(x);
+    let x3 = fieldTimes(x2, x);
+    let x12 = fieldSquare(fieldSquare(x3));
+    let x15 = fieldTimes(x12, x3);
+    let x240 = fieldSquare(fieldSquare(fieldSquare(fieldSquare(x15))));
+    let i = fieldTimes(fieldTimes(x240, x12), x2);
+    var out = [0u64; 8];
+    for (k in 0usize..8) {
+        out[k] = i[k] ^ i[(k + 4) % 8] ^ i[(k + 5) % 8] ^ i[(k + 6) % 8] ^ i[(k + 7) % 8];
+        if ((0x63u32 >> truncate<u32>(k)) & 1 == 1) { out[k] = ~out[k]; }
+    }
+    return out;
+}
+
+/// Row r of each block moved r columns on.
+fn shiftRows(x: u64) -> u64 =>
+    (x & 0x1111111111111111) |
+        ((x >> 4) & 0x0222022202220222) | ((x << 12) & 0x2000200020002000) |
+        ((x >> 8) & 0x0044004400440044) | ((x << 8) & 0x4400440044004400) |
+        ((x >> 12) & 0x0008000800080008) | ((x << 4) & 0x8880888088808880);
+
+/// Each column turned by a row, or two.
+fn turnOne(x: u64) -> u64 => ((x >> 1) & 0x7777777777777777) | ((x & 0x1111111111111111) << 3);
+
+fn turnTwo(x: u64) -> u64 => ((x >> 2) & 0x3333333333333333) | ((x & 0x3333333333333333) << 2);
+
+impl Aes192 {
+    /// Null for a key that is not 24 bytes.
+    fn create(key: Slice<u8>) -> Aes192? {
+        if (key.length != 24) {
+            return null;
+        }
+        var words = [0u32; 52];
+        for (i in 0usize..6) { words[i] = key.readLE<u32>(4 * i); }
+        var round: u32 = 1;
+        for (i in 6usize..52) {
+            var t = words[i - 1];
+            if (i % 6 == 0) {
+                var block = [0u8; 64];
+                block[..].writeLE(0, t.rotateRight(8));
+                unslice64(substitute(slice64(block[..])), mut block[..]);
+                t = block[..].readLE<u32>(0) ^ round;
+                round <<= 1;
+                Secret.wipe(mut block);
+            }
+            words[i] = words[i - 6] ^ t;
+        }
+        var a = Aes192 { keys: [0u64; 104] };
+        for (r in 0usize..13) {
+            var block = [0u8; 64];
+            for (i in 0usize..16) { block[..].writeLE(4 * i, words[4 * r + i % 4]); }
+            let bits = slice64(block[..]);
+            for (k in 0usize..8) { a.keys[8 * r + k] = bits[k]; }
+            Secret.wipe(mut block);
+        }
+        Secret.wipe(mut words);
+        return a;
+    }
+
+    /// Encrypts four blocks in place.
+    fn encrypt(borrow this, blocks: SliceMut<u8>) {
+        var x = slice64(blocks);
+        for (k in 0usize..8) { x[k] ^= this.keys[k]; }
+        for (r in 1usize..13) {
+            x = substitute(x);
+            for (k in 0usize..8) { x[k] = shiftRows(x[k]); }
+            if (r < 12) {
+                // MixColumns: twice what each byte and the one below it make, and the three below it.
+                var both = [0u64; 8];
+                for (k in 0usize..8) { both[k] = x[k] ^ turnOne(x[k]); }
+                var y = [0u64; 8];
+                for (k in 0usize..8) {
+                    let twice =
+                        (if (k > 0) both[k - 1] else 0) ^ (if (k == 0 || k == 1 || k == 3 || k == 4) both[7] else 0);
+                    y[k] = twice ^ turnOne(x[k]) ^ turnTwo(both[k]);
+                }
+                x = y;
+            }
+            for (k in 0usize..8) { x[k] ^= this.keys[8 * r + k]; }
+        }
+        unslice64(x, blocks);
+    }
+
+    /// As lib/std's `Aes128.counterMode`: a big-endian counter of 128 bits.
+    fn counterMode(borrow this, counter: [u8; 16], data: SliceMut<u8>) {
+        var iv = counter;
+        var at: usize = 0;
+        while (at < data.length) {
+            var stream = [0u8; 64];
+            for (i in 0usize..4) {
+                stream[16 * i..16 * i + 16].copyFrom(iv[..]);
+                counterAdvance(mut iv, 1);
+            }
+            this.encrypt(mut stream[..]);
+            let count = if (data.length - at < 64) data.length - at else 64;
+            for (i in 0..count) { data[at + i] ^= stream[i]; }
+            at += count;
+        }
+    }
+}

@@ -14,20 +14,32 @@ public enum PublicKey {
     Rsa(RsaPublicKey),
     P256(P256PublicKey),
     P384(P384PublicKey),
+    P521(P521PublicKey),
+    /// Keys in a security key (FIDO), each with the application that it is for.
+    HardEd25519([u8; 32], String),
+    HardP256(P256PublicKey, String),
+}
+
+/// What a security key says of its signature: that somebody touched it, and that it knew who.
+public struct Presence {
+    public touched: bool;
+    public verified: bool;
 }
 
 /// The signature algorithms a user's key may log in with, for the `server-sig-algs` extension (RFC 8308 §3.1).
 public fn signatureAlgorithms() -> StringView =>
-    "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256";
+    "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256";
 
 /// Every algorithm a user or a host may show a key with: those, and a certificate's first.
 public fn keyAlgorithms() -> StringView =>
-    "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256";
+    "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256";
 
 /// The key type that signature algorithm `name` is for: RSA's algorithms name a hash, its keys do not.
 public fn keyTypeOf(name: StringView) -> StringView => match (name) {
     "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
     "rsa-sha2-256-cert-v01@openssh.com" | "rsa-sha2-512-cert-v01@openssh.com" => "ssh-rsa-cert-v01@openssh.com",
+    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com" => "sk-ecdsa-sha2-nistp256@openssh.com",
+    "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
     other => other,
 };
 
@@ -107,6 +119,35 @@ impl PublicKey {
                 let key = P384PublicKey.fromBytes(q) ?? { return Err(SshError.Malformed); };
                 return Ok(PublicKey.P384(key));
             }
+            "ecdsa-sha2-nistp521" => {
+                if (r.text()? != "nistp521") {
+                    return Err(SshError.Malformed);
+                }
+                let q = r.string()?;
+                r.end()?;
+                return Ok(PublicKey.P521(P521PublicKey.fromBytes(q) ?? { return Err(SshError.Malformed); }));
+            }
+            "sk-ssh-ed25519@openssh.com" => {
+                let k = r.string()?;
+                let application = String.from(r.text()?);
+                r.end()?;
+                if (k.length != 32) {
+                    return Err(SshError.Malformed);
+                }
+                var key = [0u8; 32];
+                key[..].copyFrom(k);
+                return Ok(PublicKey.HardEd25519(key, application));
+            }
+            "sk-ecdsa-sha2-nistp256@openssh.com" => {
+                if (r.text()? != "nistp256") {
+                    return Err(SshError.Malformed);
+                }
+                let q = r.string()?;
+                let application = String.from(r.text()?);
+                r.end()?;
+                let key = P256PublicKey.fromBytes(q) ?? { return Err(SshError.Malformed); };
+                return Ok(PublicKey.HardP256(key, application));
+            }
             _ => { return Err(SshError.Malformed); }
         }
     }
@@ -131,6 +172,26 @@ impl PublicKey {
             return Ok(false);
         }
         let s = r.string()?;
+        match (this) {
+            PublicKey.HardEd25519(k, application) => {
+                if (algorithm != "sk-ssh-ed25519@openssh.com" || s.length != 64) {
+                    return Ok(false);
+                }
+                let text = hardText(application.view(), mut r, Sha256.of(data))?;
+                return Ok(Ed25519.verify(k[..], text.view(), s));
+            }
+            PublicKey.HardP256(k, application) => {
+                var raw = [0u8; 64];
+                ecdsaRaw(s, mut raw[..])?;
+                let text = match (algorithm) {
+                    "sk-ecdsa-sha2-nistp256@openssh.com" => hardText(application.view(), mut r, Sha256.of(data))?,
+                    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com" => webText(application.view(), mut r, data)?,
+                    _ => { return Ok(false); }
+                };
+                return Ok(k.verify(Sha256.of(text.view())[..], raw[..]));
+            }
+            _ => {}
+        }
         r.end()?;
         match (this) {
             PublicKey.Ed25519(k) => {
@@ -165,8 +226,76 @@ impl PublicKey {
                 let d = Sha384.of(data);
                 return Ok(k.verify(d[..], raw[..]));
             }
+            PublicKey.P521(k) => {
+                if (algorithm != "ecdsa-sha2-nistp521") {
+                    return Ok(false);
+                }
+                var raw = [0u8; 132];
+                ecdsaRaw(s, mut raw[..])?;
+                let d = Sha512.of(data);
+                return Ok(k.verify(d[..], raw[..]));
+            }
+            _ => { return Ok(false); }
         }
     }
+}
+
+/// What a security key signs for `application` (OpenSSH's PROTOCOL.u2f): the flags and the counter are read from the end
+/// of the signature, which must end there.
+fn hardText(
+    application: StringView,
+    r: borrow mut Reader,
+    digest: [u8; 32],
+) -> Result<Vector<u8>, SshError> {
+    var out = Vector<u8>.create();
+    out.extend(Sha256.of(application.bytes())[..]);
+    out.push(r.byte()?);
+    out.pushBE(r.u32()?);
+    r.end()?;
+    out.extend(digest[..]);
+    return Ok(out);
+}
+
+/// What a security key signs that a browser has asked: the hash of a text of the browser's, which must hold ours, and name
+/// the page as the signature does (PROTOCOL.u2f, "webauthn signatures").
+fn webText(application: StringView, r: borrow mut Reader, data: Slice<u8>) -> Result<Vector<u8>, SshError> {
+    let flags = r.byte()?;
+    let counter = r.u32()?;
+    let origin = r.text()?;
+    let client = r.string()?;
+    let extensions = r.string()?;
+    r.end()?;
+    var start = String.from("{\"type\":\"webauthn.get\",\"challenge\":\"");
+    for (c in Base64.encode(data, false).view().bytes()) {
+        start.appendAscii(match (c) { '+' => '-', '/' => '_', _ => c });
+    }
+    start.append("\",\"origin\":\"");
+    start.append(origin);
+    start.append("\"");
+    // No attested key; and the flag for extensions exactly when there are some.
+    if (origin.contains("\"") || !client.startsWith(start.view().bytes()) || (flags & 0x40) != 0 ||
+        ((flags & 0x80) != 0) != (extensions.length > 0)) {
+        return Err(SshError.Malformed);
+    }
+    var out = Vector<u8>.create();
+    out.extend(Sha256.of(application.bytes())[..]);
+    out.push(flags);
+    out.pushBE(counter);
+    out.extend(extensions);
+    out.extend(Sha256.of(client)[..]);
+    return Ok(out);
+}
+
+/// What a security key's signature says, once `verify` has taken it; null for a signature by another key.
+public fn presence(signature: Slice<u8>) -> Presence? {
+    var r = Reader.of(signature);
+    let Ok(name) = r.text() else { return null; };
+    if (!name.startsWith("sk-") && !name.startsWith("webauthn-")) {
+        return null;
+    }
+    let _ = r.string();
+    let Ok(flags) = r.byte() else { return null; };
+    return Some(Presence { touched: (flags & 1) != 0, verified: (flags & 4) != 0 });
 }
 
 /// An ECDSA signature's r and s (RFC 5656 §3.1.2) side by side in `out`, each filling half.

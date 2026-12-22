@@ -36,8 +36,12 @@ struct CertificateOption {
 public fn isCertificate(name: StringView) -> bool => name.endsWith(CERTIFICATE);
 
 /// The name without what makes it a certificate's: the algorithm that signs, or the type of the key inside.
-public fn plainName(name: StringView) -> StringView =>
-    if (isCertificate(name)) name[..name.length - CERTIFICATE.length] else name;
+public fn plainName(name: StringView) -> StringView => match (name) {
+    "sk-ssh-ed25519-cert-v01@openssh.com" => "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => "sk-ecdsa-sha2-nistp256@openssh.com",
+    "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
+    _ => if (isCertificate(name)) name[..name.length - CERTIFICATE.length] else name,
+};
 
 impl Certificate {
     /// The certificate of a key blob; an error unless it is one, whole, with its authority's good signature.
@@ -50,10 +54,12 @@ impl Certificate {
         let _ = r.string()?; // the nonce
         var key = Vector<u8>.create();
         Wire.string(mut key, plainName(kind).bytes());
-        // The key's own fields, one or two strings.
+        // The key's own fields, up to three strings.
         let fields: usize = match (plainName(kind)) {
             "ssh-ed25519" => 1,
-            "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => 2,
+            "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" | "sk-ssh-ed25519@openssh.com" =>
+                2,
+            "sk-ecdsa-sha2-nistp256@openssh.com" => 3,
             _ => { return Err(SshError.Malformed); }
         };
         for (i in 0..fields) { Wire.string(mut key, r.string()?); }
@@ -126,6 +132,7 @@ impl Certificate {
                 return null;
             };
             match (o.name.view()) {
+                "verify-required" => { g.verified = true; }
                 "force-command" => { g.command = String.from(value); }
                 "source-address" => {
                     if (matchAddress(value, null, peer.address.view()) != Listed.Yes) {
@@ -142,6 +149,7 @@ impl Certificate {
         }
         for (o in this.extensions.view()) {
             match (o.name.view()) {
+                "no-touch-required" => { g.untouched = true; }
                 "permit-pty" => { g.terminal = true; }
                 "permit-port-forwarding" => { g.ports = true; }
                 "permit-agent-forwarding" => { g.agent = true; }

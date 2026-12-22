@@ -1,0 +1,147 @@
+// UMAC (RFC 4418) with AES-128, for `umac-64@openssh.com` and `umac-128@openssh.com`.
+
+struct Umac {
+    /// Two passes make 64 bits, four make 128.
+    passes: usize;
+    /// The keys of the first hash as words, 256 for a pass and 4 more for each after the first.
+    first: Vector<u32>;
+    second: Vector<u64>;
+    third: Vector<u64>;
+    last: Vector<u32>;
+    pad: Aes128;
+
+    drop {
+        for (i in 0..this.first.length) { this.first[i] = 0; }
+        wipeWords(this.second.viewMut());
+        wipeWords(this.third.viewMut());
+    }
+}
+
+/// `length` bytes from the key, for one of its uses.
+fn umacKey(key: borrow Aes128, use: u64, length: usize) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    var n: u64 = 1;
+    while (out.length < length) {
+        var block = [0u8; 16];
+        block[..].writeBE(0, use);
+        block[..].writeBE(8, n);
+        key.encryptBlock(mut block);
+        out.extend(block[..]);
+        n += 1;
+    }
+    out.truncate(length);
+    return out;
+}
+
+impl Umac {
+    fn create(key: Slice<u8>, passes: usize) -> Umac {
+        let k = Aes128.create(key)!;
+        var u = Umac {
+            passes: passes,
+            first: Vector<u32>.create(),
+            second: Vector<u64>.create(),
+            third: Vector<u64>.create(),
+            last: Vector<u32>.create(),
+            pad: Aes128.create(umacKey(k, 0, 16).view())!,
+        };
+        var one = umacKey(k, 1, 1024 + (passes - 1) * 16);
+        for (i in 0..one.length / 4) { u.first.push(one.readBE<u32>(4 * i)); }
+        var two = umacKey(k, 2, passes * 24);
+        for (i in 0..passes) { u.second.push(two.readBE<u64>(24 * i) & 0x01FFFFFF01FFFFFF); }
+        var three = umacKey(k, 3, passes * 64);
+        for (i in 0..passes * 8) { u.third.push(three.readBE<u64>(8 * i) % 0xFFFFFFFFB); }
+        let four = umacKey(k, 4, passes * 4);
+        for (i in 0..passes) { u.last.push(four.readBE<u32>(4 * i)); }
+        wipeBytes(one.viewMut());
+        wipeBytes(two.viewMut());
+        wipeBytes(three.viewMut());
+        return u;
+    }
+
+    /// The tag of `text`, with `nonce`: its first 8 or 16 bytes.
+    fn of(borrow this, nonce: u64, text: Slice<u8>) -> [u8; 16] {
+        var pad = [0u8; 16];
+        pad[..].writeBE(0, if (this.passes == 2) nonce & ~1u64 else nonce);
+        this.pad.encryptBlock(mut pad);
+        var out = [0u8; 16];
+        let from: usize = if (this.passes == 2 && (nonce & 1) == 1) 8 else 0;
+        for (p in 0..this.passes) {
+            let word = this.pass(p, text);
+            out[4 * p..4 * p + 4].writeBE(0, word);
+            for (i in 4 * p..4 * p + 4) { out[i] ^= pad[from + i]; }
+        }
+        return out;
+    }
+
+    fn pass(borrow this, p: usize, text: Slice<u8>) -> u32 {
+        // Whole pieces of 1024 bytes, and the rest.
+        let long = text.length > 1024;
+        var y: u64 = 1;
+        var at: usize = 0;
+        loop {
+            let left = text.length - at;
+            let count = if (left > 1024) 1024 else left;
+            let h = this.piece(p, text[at..at + count]).wrappingAdd(8 * count as u64);
+            at += count;
+            if (!long) {
+                y = h;
+                break;
+            }
+            // A polynomial modulo 2^64 - 59.
+            let k = this.second[p];
+            if (h >= 0xFFFFFFFF00000000) {
+                y = umacStep(k, y, 0xFFFFFFFFFFFFFFC4);
+                y = umacStep(k, y, h - 59);
+            } else {
+                y = umacStep(k, y, h);
+            }
+            if (at == text.length) {
+                break;
+            }
+        }
+        // y has 128 bits, of which the upper 64 are zeros here: only longer texts than a packet fill them.
+        var sum: u64 = 0;
+        for (i in 0u32..4) { sum += ((y >> (48 - 16 * i)) & 0xFFFF) * this.third[8 * p + 4 + i as usize]; }
+        return truncate<u32>(sum % 0xFFFFFFFFB) ^ this.last[p];
+    }
+
+    /// NH: products of sums of words and keys. The text's words are little-endian.
+    fn piece(borrow this, p: usize, text: Slice<u8>) -> u64 {
+        var sum: u64 = 0;
+        let keys = this.first.view()[4 * p..];
+        var end = [0u8; 32];
+        var at: usize = 0;
+        loop {
+            let whole = at + 32 <= text.length;
+            if (!whole) {
+                if (at == text.length && at > 0) {
+                    return sum;
+                }
+                end[..text.length - at].copyFrom(text[at..]);
+            }
+            let block = if (whole) text[at..at + 32] else end[..];
+            let k = keys[at / 4..at / 4 + 8];
+            for (i in 0usize..4) {
+                let a = block.readLE<u32>(4 * i).wrappingAdd(k[i]);
+                let b = block.readLE<u32>(4 * i + 16).wrappingAdd(k[i + 4]);
+                sum = sum.wrappingAdd(a as u64 * b as u64);
+            }
+            if (!whole) {
+                return sum;
+            }
+            at += 32;
+        }
+    }
+}
+
+/// k·y + m modulo 2^64 - 59, for k below 2^57.
+fn umacStep(k: u64, y: u64, m: u64) -> u64 {
+    let (low, high) = k.carryingMulAdd(y, m, 0);
+    let (sum, carry) = low.carryingAdd(high * 59, 0);
+    // What overflows counts 59 for each; and once more the modulus, if it is still there.
+    let (twice, more) = sum.carryingAdd(59 * carry, 0);
+    let x = twice.wrappingAdd(59 * more);
+    let (less, below) = x.borrowingSub(0xFFFFFFFFFFFFFFC5, 0);
+    let mask = 0u64.wrappingSub(below);
+    return (x & mask) | (less & ~mask);
+}

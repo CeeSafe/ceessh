@@ -5,6 +5,7 @@ import ceetls.P256PrivateKey;
 import ceetls.P256PublicKey;
 import ceetls.P384PrivateKey;
 import ceetls.P384PublicKey;
+import ceetls.Sha512;
 import ceetls.X25519PrivateKey;
 
 const MSG_DISCONNECT: u8 = 1;
@@ -18,6 +19,10 @@ const MSG_KEXINIT: u8 = 20;
 const MSG_NEWKEYS: u8 = 21;
 const MSG_KEX_ECDH_INIT: u8 = 30;
 const MSG_KEX_ECDH_REPLY: u8 = 31;
+const MSG_KEX_DH_GEX_GROUP: u8 = 31;
+const MSG_KEX_DH_GEX_INIT: u8 = 32;
+const MSG_KEX_DH_GEX_REPLY: u8 = 33;
+const MSG_KEX_DH_GEX_REQUEST: u8 = 34;
 
 /// Keys are changed after this many bytes or packets in either direction (RFC 4253 §9 asks for a gigabyte).
 const REKEY_BYTES: u64 = 1 << 30;
@@ -32,6 +37,8 @@ enum KexPhase {
     Offered,
     /// Both offers are here; the client's public value has not come.
     Chosen,
+    /// The client has asked for a group of numbers, which the caller must give.
+    Asking,
     /// The exchange hash is waiting for the host key's signature.
     Signing,
     /// Our new keys are in use for sending; the client's SSH_MSG_NEWKEYS has not come.
@@ -48,6 +55,8 @@ struct Choice {
     macOut: MacKind?;
     /// The client sent a guessed key exchange packet that must be thrown away.
     skipGuess: bool;
+    zipIn: bool;
+    zipOut: bool;
 }
 
 /// The keys the client's SSH_MSG_NEWKEYS will put in use.
@@ -69,6 +78,9 @@ enum TransportEvent {
     Idle,
     /// The host key of this type must sign the exchange hash: answer with `hashWith` and `signed`.
     Sign(String),
+    /// A group for Diffie-Hellman whose prime has bits between the first and the last, best the second: answer with
+    /// `giveGroup`.
+    Group(u32, u32, u32),
     /// A message for the layers above, whole.
     Message(Vector<u8>),
 }
@@ -93,6 +105,11 @@ struct Transport {
     exchangeHash: Vector<u8>;
     reply: Vector<u8>;
     next: NextKeys?;
+    /// The group that the caller gave, and what it adds to the exchange hash.
+    group: NumberGroup?;
+    groupText: Vector<u8>;
+    /// The user has logged in: what was agreed about compression holds from now on.
+    zipNow: bool;
     /// Messages of the layers above that wait for a key exchange to end.
     held: Vector<Vector<u8>>;
     strict: bool;
@@ -125,6 +142,9 @@ struct Transport {
             exchangeHash: Vector<u8>.create(),
             reply: Vector<u8>.create(),
             next: null,
+            group: null,
+            groupText: Vector<u8>.create(),
+            zipNow: false,
             held: Vector<Vector<u8>>.create(),
             strict: false,
             clientTakesExtensions: false,
@@ -166,7 +186,8 @@ struct Transport {
         let macs = joinNames(this.algorithms.macs.view());
         Wire.string(mut m, kex.view().bytes());
         Wire.string(mut m, joinNames(this.algorithms.hostKeys.view()).view().bytes());
-        for (list in [ciphers.view(), ciphers.view(), macs.view(), macs.view(), "none", "none", "", ""]) {
+        let zip = if (this.algorithms.compression) "none,zlib@openssh.com" else "none";
+        for (list in [ciphers.view(), ciphers.view(), macs.view(), macs.view(), zip, zip, "", ""]) {
             Wire.string(mut m, list.bytes());
         }
         Wire.boolean(mut m, false);
@@ -180,14 +201,14 @@ struct Transport {
     /// Sends a message of the layers above, or holds it while keys are being exchanged (RFC 4253 §9).
     fn send(borrow mut this, message: Vector<u8>) -> Result<void, SshError> {
         let waits = match (this.phase) {
-            KexPhase.Offered | KexPhase.Chosen | KexPhase.Signing => true,
+            KexPhase.Offered | KexPhase.Chosen | KexPhase.Asking | KexPhase.Signing => true,
             _ => false,
         };
         if (waits && message[0] > MSG_DEBUG) {
             this.held.push(message);
             return Ok();
         }
-        this.outgoing.seal(message.view(), mut this.output)?;
+        this.pass(message.view())?;
         return this.rekeyIfDue();
     }
 
@@ -237,8 +258,8 @@ struct Transport {
 
     /// Goes through what has arrived up to the next thing the caller must see. Call it until it is `Idle`.
     fn advance(borrow mut this) -> Result<TransportEvent, SshError> {
-        if (this.phase == KexPhase.Signing) {
-            return Err(SshError.Unexpected); // the caller has not answered `Sign`
+        if (this.phase == KexPhase.Signing || this.phase == KexPhase.Asking) {
+            return Err(SshError.Unexpected); // the caller has not answered
         }
         if (this.clientLine.length == 0) {
             if (!this.readLine()?) {
@@ -342,9 +363,10 @@ struct Transport {
         if (!authenticates(outKind)) {
             outMac = macOf(chooseName(macOut, this.algorithms.macs.view())?.view());
         }
-        if (!listHas(zipIn, "none") || !listHas(zipOut, "none")) {
-            return Err(SshError.NoCommonAlgorithm);
-        }
+        var zips = splitNames("none");
+        if (this.algorithms.compression) { zips.push(String.from("zlib@openssh.com")); }
+        let inZip = chooseName(zipIn, zips.view())?.view() != "none";
+        let outZip = chooseName(zipOut, zips.view())?.view() != "none";
         // A guess is right when both sides' first choices were the same (RFC 4253 §7.1).
         let right = firstName(kexes) == this.algorithms.kex[0].view() &&
             firstName(hostKeys) == this.algorithms.hostKeys[0].view();
@@ -356,6 +378,8 @@ struct Transport {
             macIn: inMac,
             macOut: outMac,
             skipGuess: guessed && !right,
+            zipIn: inZip,
+            zipOut: outZip,
         });
     }
 
@@ -371,11 +395,56 @@ struct Transport {
             return Ok(null);
         }
         var r = Reader.of(message);
-        if (r.byte()? != MSG_KEX_ECDH_INIT) {
+        let kind = r.byte()?;
+        let exchange = choice.kex == KexMethod.GroupExchange;
+        if (exchange && kind == MSG_KEX_DH_GEX_REQUEST && this.group.isNull()) {
+            let least = r.u32()?;
+            let best = r.u32()?;
+            let most = r.u32()?;
+            r.end()?;
+            if (least > most || best < least || best > most || most < 2048) {
+                return Err(SshError.KeyExchange);
+            }
+            this.groupText.clear();
+            for (n in [least, best, most]) { this.groupText.pushBE(n); }
+            this.phase = KexPhase.Asking;
+            return Ok(Some(TransportEvent.Group(if (least < 2048) 2048 else least, best, most)));
+        }
+        if (kind != (if (exchange) MSG_KEX_DH_GEX_INIT else MSG_KEX_ECDH_INIT) ||
+            (exchange && this.group.isNull())) {
             return Err(SshError.Unexpected);
         }
+        // A number's encoding is that of a string of bytes too.
         let theirs = r.string()?;
         r.end()?;
+        let fixed = match (choice.kex) {
+            KexMethod.Group14 => Some(fixedGroup(2048)),
+            KexMethod.Group16 => Some(fixedGroup(4096)),
+            KexMethod.Group18 => Some(fixedGroup(8192)),
+            _ => this.group.take(),
+        };
+        match (fixed) {
+            Some(g) => {
+                var public = Vector<u8>.create();
+                if (theirs.length == 0 || theirs[0] >= 0x80) {
+                    return Err(SshError.KeyExchange);
+                }
+                var shared = g.agree(theirs, mut public)?;
+                this.secret.clear();
+                Wire.mpint(mut this.secret, shared.view());
+                wipeBytes(shared.viewMut());
+                var number = Vector<u8>.create();
+                Wire.mpint(mut number, public.view());
+                this.reply.clear();
+                this.reply.extend(theirs);
+                this.exchangeHash.clear();
+                this.exchangeHash.extend(number.view()[4..]);
+                this.phase = KexPhase.Signing;
+                return Ok(Some(TransportEvent.Sign(String.from(choice.hostKey.view()))));
+            }
+            null => {}
+        }
+        this.groupText.clear();
         var ours = Vector<u8>.create();
         this.secret.clear();
         agree(choice.kex, theirs, mut ours, mut this.secret)?;
@@ -384,6 +453,24 @@ struct Transport {
         this.exchangeHash = ours;
         this.phase = KexPhase.Signing;
         return Ok(Some(TransportEvent.Sign(String.from(choice.hostKey.view()))));
+    }
+
+    /// Answers `Group` with a prime and a generator, big-endian (RFC 4419 §3).
+    fn giveGroup(borrow mut this, prime: Slice<u8>, generator: Slice<u8>) -> Result<void, SshError> {
+        if (this.phase != KexPhase.Asking) {
+            return Err(SshError.Unexpected);
+        }
+        this.group = NumberGroup.create(prime, generator);
+        if (this.group.isNull()) {
+            return Err(SshError.KeyExchange);
+        }
+        var m = Vector<u8>.create();
+        m.push(MSG_KEX_DH_GEX_GROUP);
+        Wire.mpint(mut m, prime);
+        Wire.mpint(mut m, generator);
+        this.groupText.extend(m.view()[1..]);
+        this.phase = KexPhase.Chosen;
+        return this.outgoing.seal(m.view(), mut this.output);
     }
 
     /// The exchange hash (RFC 4253 §8), once the caller has said which host key blob it answers with.
@@ -395,6 +482,7 @@ struct Transport {
         Wire.string(mut h, this.clientOffer.view());
         Wire.string(mut h, this.serverOffer.view());
         Wire.string(mut h, hostKeyBlob);
+        h.extend(this.groupText.view());
         Wire.string(mut h, this.reply.view());        // the client's public value
         Wire.string(mut h, this.exchangeHash.view()); // and ours
         h.extend(this.secret.view());
@@ -414,7 +502,8 @@ struct Transport {
             return Err(SshError.Unexpected);
         }
         var m = Vector<u8>.create();
-        m.push(MSG_KEX_ECDH_REPLY);
+        let exchange = this.choice.asBorrow()!.kex == KexMethod.GroupExchange;
+        m.push(if (exchange) MSG_KEX_DH_GEX_REPLY else MSG_KEX_ECDH_REPLY);
         Wire.string(mut m, hostKeyBlob);
         Wire.string(mut m, this.exchangeHash.view());
         Wire.string(mut m, signature);
@@ -435,15 +524,16 @@ struct Transport {
         let keyIn = this.derive(kind, 'C', sizesIn.key);
         var keyOut = this.derive(kind, 'D', sizesOut.key);
         let macIn = match (choice.macIn) {
-            Some(k) => Some(Mac { kind: k, key: this.derive(kind, 'E', macLength(k)) }),
+            Some(k) => Some(Mac.create(k, this.derive(kind, 'E', macKeyLength(k)))),
             null => null,
         };
         let macOut = match (choice.macOut) {
-            Some(k) => Some(Mac { kind: k, key: this.derive(kind, 'F', macLength(k)) }),
+            Some(k) => Some(Mac.create(k, this.derive(kind, 'F', macKeyLength(k)))),
             null => null,
         };
         this.next = Some(NextKeys { kind: choice.cipherIn, key: keyIn, iv: ivIn, mac: macIn });
         this.outgoing.rekey(choice.cipherOut, keyOut.view(), ivOut.view(), macOut);
+        this.outgoing.zipping = this.zipNow && choice.zipOut;
         wipeBytes(keyOut.viewMut());
         wipeBytes(ivOut.viewMut());
         wipeBytes(this.secret.viewMut());
@@ -457,7 +547,21 @@ struct Transport {
         }
         var held = replace(mut this.held, Vector<Vector<u8>>.create());
         for (message in held.drain()) {
-            this.outgoing.seal(message.view(), mut this.output)?;
+            this.pass(message.view())?;
+        }
+        return Ok();
+    }
+
+    /// A message of the layers above goes out. What follows the one that says that the user has logged in may be
+    /// compressed.
+    fn pass(borrow mut this, message: Slice<u8>) -> Result<void, SshError> {
+        this.outgoing.seal(message, mut this.output)?;
+        if (message[0] == MSG_USERAUTH_SUCCESS) {
+            this.zipNow = true;
+            let c = this.choice.asBorrow()!;
+            this.outgoing.zipping = c.zipOut;
+            // The client's new keys bring its own.
+            if (this.phase != KexPhase.Finishing) { this.incoming.zipping = c.zipIn; }
         }
         return Ok();
     }
@@ -487,6 +591,7 @@ struct Transport {
         }
         var next = this.next.take()!;
         this.incoming.rekey(next.kind, next.key.view(), next.iv.view(), next.mac.take());
+        this.incoming.zipping = this.zipNow && this.choice.asBorrow()!.zipIn;
         if (this.strict) {
             this.incoming.sequence = 0;
         }
@@ -546,6 +651,29 @@ fn agree(
             Wire.string(secret, digest[..]);
             Secret.wipe(mut both);
             Secret.wipe(mut digest);
+        }
+        // The same with the other scheme, whose secrets are hashed with SHA-512.
+        KexMethod.Sntrup761X25519 => {
+            if (theirs.length != PRIME_KEY + 32) {
+                return Err(SshError.KeyExchange);
+            }
+            var both = [0u8; 64];
+            if (!primeEncapsulate(theirs[..PRIME_KEY], ours, mut both[..32])) {
+                return Err(SshError.Random);
+            }
+            classic(KexMethod.Curve25519, theirs[PRIME_KEY..], ours, mut both[32..])?;
+            var digest = Sha512.of(both[..]);
+            Wire.string(secret, digest[..]);
+            Secret.wipe(mut both);
+            Secret.wipe(mut digest);
+        }
+        KexMethod.P521 => {
+            let peer = P521PublicKey.fromBytes(theirs) ?? { return Err(SshError.KeyExchange); };
+            let k = P521PrivateKey.generate() ?? { return Err(SshError.Random); };
+            ours.extend(k.publicKey().toBytes());
+            var s = k.sharedSecret(peer);
+            Wire.mpint(secret, s.view());
+            wipeBytes(s.viewMut());
         }
         KexMethod.P384 => {
             var s = [0u8; 48];

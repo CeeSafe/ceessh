@@ -6,9 +6,17 @@ public enum KexMethod {
     /// ML-KEM-768 and Curve25519 together: safe while either is.
     MlKem768X25519,
     MlKem768P256,
+    /// Streamlined NTRU Prime and Curve25519 together.
+    Sntrup761X25519,
     Curve25519,
     P256,
     P384,
+    P521,
+    /// Numbers modulo a fixed prime (RFC 3526), or one that the client asks for by its size (RFC 4419).
+    Group14,
+    Group16,
+    Group18,
+    GroupExchange,
 }
 
 /// How packets are encrypted. The first three authenticate them too.
@@ -18,6 +26,7 @@ public enum CipherKind {
     Aes128Gcm,
     Aes256Gcm,
     Aes128Ctr,
+    Aes192Ctr,
     Aes256Ctr,
 }
 
@@ -28,6 +37,12 @@ public enum MacKind {
     HmacSha512,
     HmacSha256Etm,
     HmacSha512Etm,
+    HmacSha1,
+    HmacSha1Etm,
+    Umac64,
+    Umac64Etm,
+    Umac128,
+    Umac128Etm,
 }
 
 /// The algorithms a server offers, in its order of preference.
@@ -38,6 +53,8 @@ public struct Algorithms {
     public userKeys: Vector<String>;
     public ciphers: Vector<String>;
     public macs: Vector<String>;
+    /// Whether data may be compressed once the user has logged in.
+    public compression: bool;
 
     fn list(names: Slice<StringView>) -> Vector<String> {
         var out = Vector<String>.create();
@@ -47,15 +64,16 @@ public struct Algorithms {
         return out;
     }
 
-    /// Everything this package has, safest first. `hostKeys` is filled from the host keys that were loaded.
+    /// What a server offers unless it is told otherwise, safest first. `hostKeys` is filled from the host keys that were loaded.
     public fn defaults() -> Algorithms {
         let kex = [
-            "mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org", "mlkem768nistp256-sha256",
-            "ecdh-sha2-nistp256", "ecdh-sha2-nistp384",
+            "mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com",
+            "curve25519-sha256", "curve25519-sha256@libssh.org", "mlkem768nistp256-sha256", "ecdh-sha2-nistp256",
+            "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
         ];
         let ciphers = [
             "chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr",
-            "aes256-ctr",
+            "aes256-ctr", "aes192-ctr",
         ];
         let macs = [
             "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512",
@@ -66,7 +84,26 @@ public struct Algorithms {
             userKeys: splitNames(keyAlgorithms()),
             ciphers: Algorithms.list(ciphers[..]),
             macs: Algorithms.list(macs[..]),
+            compression: true,
         };
+    }
+
+    /// Everything this package has: what `defaults` gives, then what a server offers only when it is told to.
+    public fn known() -> Algorithms {
+        var a = Algorithms.defaults();
+        for (n in [
+            "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
+            "diffie-hellman-group-exchange-sha256",
+        ]) {
+            a.kex.push(String.from(n));
+        }
+        for (n in [
+            "umac-128-etm@openssh.com", "umac-64-etm@openssh.com", "umac-128@openssh.com",
+            "umac-64@openssh.com", "hmac-sha1-etm@openssh.com", "hmac-sha1",
+        ]) {
+            a.macs.push(String.from(n));
+        }
+        return a;
     }
 }
 
@@ -76,11 +113,18 @@ fn kexMethodOf(name: StringView) -> KexMethod? => match (name) {
     "curve25519-sha256" | "curve25519-sha256@libssh.org" => Some(KexMethod.Curve25519),
     "ecdh-sha2-nistp256" => Some(KexMethod.P256),
     "ecdh-sha2-nistp384" => Some(KexMethod.P384),
+    "ecdh-sha2-nistp521" => Some(KexMethod.P521),
+    "sntrup761x25519-sha512" | "sntrup761x25519-sha512@openssh.com" => Some(KexMethod.Sntrup761X25519),
+    "diffie-hellman-group14-sha256" => Some(KexMethod.Group14),
+    "diffie-hellman-group16-sha512" => Some(KexMethod.Group16),
+    "diffie-hellman-group18-sha512" => Some(KexMethod.Group18),
+    "diffie-hellman-group-exchange-sha256" => Some(KexMethod.GroupExchange),
     _ => null,
 };
 
 fn kexHashOf(method: KexMethod) -> HashKind => match (method) {
     KexMethod.P384 => HashKind.Sha384,
+    KexMethod.P521 | KexMethod.Sntrup761X25519 | KexMethod.Group16 | KexMethod.Group18 => HashKind.Sha512,
     _ => HashKind.Sha256,
 };
 
@@ -89,12 +133,13 @@ fn cipherOf(name: StringView) -> CipherKind? => match (name) {
     "aes128-gcm@openssh.com" => Some(CipherKind.Aes128Gcm),
     "aes256-gcm@openssh.com" => Some(CipherKind.Aes256Gcm),
     "aes128-ctr" => Some(CipherKind.Aes128Ctr),
+    "aes192-ctr" => Some(CipherKind.Aes192Ctr),
     "aes256-ctr" => Some(CipherKind.Aes256Ctr),
     _ => null,
 };
 
 fn authenticates(kind: CipherKind) -> bool => match (kind) {
-    CipherKind.Aes128Ctr | CipherKind.Aes256Ctr => false,
+    CipherKind.Aes128Ctr | CipherKind.Aes192Ctr | CipherKind.Aes256Ctr => false,
     _ => true,
 };
 
@@ -103,6 +148,12 @@ fn macOf(name: StringView) -> MacKind? => match (name) {
     "hmac-sha2-512" => Some(MacKind.HmacSha512),
     "hmac-sha2-256-etm@openssh.com" => Some(MacKind.HmacSha256Etm),
     "hmac-sha2-512-etm@openssh.com" => Some(MacKind.HmacSha512Etm),
+    "hmac-sha1" => Some(MacKind.HmacSha1),
+    "hmac-sha1-etm@openssh.com" => Some(MacKind.HmacSha1Etm),
+    "umac-64@openssh.com" => Some(MacKind.Umac64),
+    "umac-64-etm@openssh.com" => Some(MacKind.Umac64Etm),
+    "umac-128@openssh.com" => Some(MacKind.Umac128),
+    "umac-128-etm@openssh.com" => Some(MacKind.Umac128Etm),
     _ => null,
 };
 

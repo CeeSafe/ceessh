@@ -1,0 +1,343 @@
+// The curve P-521 (FIPS 186-5, SP 800-186): key exchange (RFC 5656 §4) and ECDSA.
+
+import ceetls.HmacSha512;
+
+const P521_PRIME: [u64; 9] = [
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff,
+];
+
+const P521_ORDER: StringView =
+    "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409";
+const P521_B: StringView =
+    "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00";
+const P521_X: StringView =
+    "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66";
+const P521_Y: StringView =
+    "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650";
+
+/// Bytes of a coordinate, and of a scalar.
+const P521_SIZE: usize = 66;
+
+fn hexOf(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    for (i in 0..text.length / 2) { out.push(text[2 * i..2 * i + 2].parseIntRadix<u8>(16)!); }
+    return out;
+}
+
+/// A number modulo the curve's prime 2^521 - 1, in Montgomery's form.
+struct F521 {
+    w: [u64; 9];
+
+    fn zero() -> F521 => F521 { w: [0u64; 9] };
+
+    /// The prime is -1 modulo 2^64.
+    fn times(borrow this, b: borrow F521) -> F521 {
+        var r = F521.zero();
+        Montgomery.multiply(mut r.w[..], this.w[..], b.w[..], P521_PRIME[..], 1);
+        return r;
+    }
+
+    fn plus(borrow this, b: borrow F521) -> F521 {
+        var r = F521 { w: this.w };
+        addModulo(mut r.w[..], b.w[..], P521_PRIME[..]);
+        return r;
+    }
+
+    fn minus(borrow this, b: borrow F521) -> F521 {
+        var r = F521 { w: this.w };
+        subtractModulo(mut r.w[..], b.w[..], P521_PRIME[..]);
+        return r;
+    }
+
+    /// Of big-endian bytes; null for a number that is not below the prime.
+    fn fromBytes(bytes: Slice<u8>) -> F521? {
+        let words = wordsOf(bytes, 9);
+        var a = F521.zero();
+        for (i in 0usize..9) { a.w[i] = words[i]; }
+        var out: u64 = 0;
+        for (i in 0usize..9) {
+            let (_, b) = a.w[i].borrowingSub(P521_PRIME[i], out);
+            out = b;
+        }
+        if (bytes.length > 72 || out == 0) {
+            return null;
+        }
+        // 2^576 is 2^55 modulo the prime, so its square is 2^110.
+        var square = F521.zero();
+        square.w[1] = 1 << 46;
+        return Some(a.times(square));
+    }
+
+    fn toBytes(borrow this) -> Vector<u8> {
+        var unit = F521.zero();
+        unit.w[0] = 1;
+        let plain = this.times(unit);
+        return bytesOfWords(plain.w[..], P521_SIZE);
+    }
+
+    fn isZero(borrow this) -> bool {
+        var all: u64 = 0;
+        for (i in 0usize..9) { all |= this.w[i]; }
+        return all == 0;
+    }
+
+    /// 1/this: its power with the prime less 2, whose bits are all ones but the second lowest.
+    fn inverse(borrow this) -> F521 {
+        var x = F521 { w: this.w };
+        for (i in 0..520) {
+            x = x.times(x);
+            if (i != 518) { x = x.times(this); }
+        }
+        return x;
+    }
+}
+
+/// A point as X/Z and Y/Z; the neutral one has 0 for Z.
+struct Point521 {
+    x: F521;
+    y: F521;
+    z: F521;
+
+    fn neutral() -> Point521 {
+        var y = F521.zero();
+        y.w[0] = 1 << 55; // one, in Montgomery's form
+        return Point521 { x: F521.zero(), y: y, z: F521.zero() };
+    }
+
+    /// The sum of any two points, equal ones too: Renes, Costello and Batina, "Complete addition formulas for prime order
+    /// elliptic curves", algorithm 4.
+    fn plus(borrow this, q: borrow Point521, b: borrow F521) -> Point521 {
+        var t0 = this.x.times(q.x);
+        var t1 = this.y.times(q.y);
+        var t2 = this.z.times(q.z);
+        var t3 = this.x.plus(this.y).times(q.x.plus(q.y)).minus(t0.plus(t1));
+        var t4 = this.y.plus(this.z).times(q.y.plus(q.z)).minus(t1.plus(t2));
+        var y3 = this.x.plus(this.z).times(q.x.plus(q.z)).minus(t0.plus(t2));
+        var z3 = b.times(t2);
+        var x3 = y3.minus(z3);
+        z3 = x3.plus(x3);
+        x3 = x3.plus(z3);
+        z3 = t1.minus(x3);
+        x3 = t1.plus(x3);
+        y3 = b.times(y3);
+        t1 = t2.plus(t2);
+        t2 = t1.plus(t2);
+        y3 = y3.minus(t2).minus(t0);
+        t1 = y3.plus(y3);
+        y3 = t1.plus(y3);
+        t1 = t0.plus(t0);
+        t0 = t1.plus(t0).minus(t2);
+        t1 = t4.times(y3);
+        t2 = t0.times(y3);
+        y3 = x3.times(z3).plus(t2);
+        x3 = t3.times(x3).minus(t1);
+        z3 = t4.times(z3);
+        t1 = t3.times(t0);
+        z3 = z3.plus(t1);
+        return Point521 { x: x3, y: y3, z: z3 };
+    }
+
+    /// This point, `scalar` times, whatever that is modulo the order: four bits at a time, each looked up by reading the
+    /// whole table.
+    fn multiply(borrow this, scalar: Slice<u8>) -> Point521 {
+        let b = F521.fromBytes(hexOf(P521_B).view())!;
+        var table = Vector<Point521>.create();
+        table.push(Point521.neutral());
+        for (i in 1usize..16) {
+            let next = table[i - 1].plus(this, b);
+            table.push(next);
+        }
+        var sum = Point521.neutral();
+        for (byte in scalar) {
+            for (half in [byte >> 4, byte & 15]) {
+                for (k in 0..4) { sum = sum.plus(sum, b); }
+                var pick = Point521 { x: F521.zero(), y: F521.zero(), z: F521.zero() };
+                for (i in 0usize..16) {
+                    let mask = 0u64.wrappingSub(ConstantTime.isZero(i as u64 ^ half as u64));
+                    let row = borrow table[i];
+                    for (k in 0usize..9) {
+                        pick.x.w[k] |= row.x.w[k] & mask;
+                        pick.y.w[k] |= row.y.w[k] & mask;
+                        pick.z.w[k] |= row.z.w[k] & mask;
+                    }
+                }
+                sum = sum.plus(pick, b);
+            }
+        }
+        return sum;
+    }
+
+    fn base() -> Point521 => Point521 {
+        x: F521.fromBytes(hexOf(P521_X).view())!,
+        y: F521.fromBytes(hexOf(P521_Y).view())!,
+        z: F521 { w: Point521.neutral().y.w },
+    };
+
+    /// The affine x, or null for the neutral point.
+    fn affineX(borrow this) -> Vector<u8>? =>
+        if (this.z.isZero()) null else Some(this.x.times(this.z.inverse()).toBytes());
+}
+
+public struct P521PublicKey {
+    /// The point's own form: 4, and both coordinates.
+    bytes: Vector<u8>;
+    point: Point521;
+
+    /// Null for bytes that are not an uncompressed point of the curve.
+    public fn fromBytes(bytes: Slice<u8>) -> P521PublicKey? {
+        if (bytes.length != 1 + 2 * P521_SIZE || bytes[0] != 4) {
+            return null;
+        }
+        let x = F521.fromBytes(bytes[1..1 + P521_SIZE])?;
+        let y = F521.fromBytes(bytes[1 + P521_SIZE..])?;
+        // y² = x³ - 3x + b
+        let b = F521.fromBytes(hexOf(P521_B).view())!;
+        let right = x.times(x).times(x).minus(x.plus(x).plus(x)).plus(b);
+        if (!y.times(y).minus(right).isZero()) {
+            return null;
+        }
+        var own = Vector<u8>.create();
+        own.extend(bytes);
+        let one = F521 { w: Point521.neutral().y.w };
+        return Some(P521PublicKey { bytes: own, point: Point521 { x: x, y: y, z: one } });
+    }
+
+    public fn toBytes(borrow this) -> Slice<u8> => this.bytes.view();
+
+    /// Whether `signature`, both its numbers in 66 bytes each, is this key's of what `digest` (SHA-512) is of.
+    public fn verify(borrow this, digest: Slice<u8>, signature: Slice<u8>) -> bool {
+        if (signature.length != 2 * P521_SIZE) {
+            return false;
+        }
+        let n = Modulus.create(hexOf(P521_ORDER).view())!;
+        let r = wordsOf(signature[..P521_SIZE], 9);
+        let s = wordsOf(signature[P521_SIZE..], 9);
+        if (!n.holds(r.view()) || !n.holds(s.view()) || zeroWords(r.view()) || zeroWords(s.view())) {
+            return false;
+        }
+        let w = inverse521(n, s.view());
+        let e = wordsOf(digest, 9);
+        let u = n.multiply(e.view(), w.view());
+        let v = n.multiply(r.view(), w.view());
+        let b = F521.fromBytes(hexOf(P521_B).view())!;
+        let one = Point521.base().multiply(bytesOfWords(u.view(), P521_SIZE).view());
+        let two = this.point.multiply(bytesOfWords(v.view(), P521_SIZE).view());
+        let x = one.plus(two, b).affineX() ?? { return false; };
+        var got = wordsOf(x.view(), 9);
+        reduceOnce(got.viewMut(), 0, n.n.view()); // the prime is less than twice the order
+        return got.view() == r.view();
+    }
+}
+
+fn zeroWords(a: Slice<u64>) -> bool {
+    var all: u64 = 0;
+    for (w in a) { all |= w; }
+    return all == 0;
+}
+
+/// 1/a modulo the order, in Montgomery's form.
+fn inverse521(n: borrow Modulus, a: Slice<u64>) -> Vector<u64> {
+    var less = hexOf(P521_ORDER);
+    less[P521_SIZE - 1] -= 2;
+    return n.power(n.into(a).view(), less.view());
+}
+
+public struct P521PrivateKey {
+    d: Vector<u8>;
+
+    drop { wipeBytes(this.d.viewMut()); }
+
+    /// Null when the system has no random bytes.
+    public fn generate() -> P521PrivateKey? {
+        loop {
+            var d = Vector<u8>.create();
+            d.resize(P521_SIZE, 0);
+            if (Random.fill(d.viewMut()).isErr()) {
+                return null;
+            }
+            d[0] &= 1;
+            let k = P521PrivateKey.fromBytes(d.view());
+            wipeBytes(d.viewMut());
+            if (k.isSome()) {
+                return k;
+            }
+        }
+    }
+
+    /// Of 66 bytes; null for zero, or a number that is not below the order.
+    public fn fromBytes(bytes: Slice<u8>) -> P521PrivateKey? {
+        let n = Modulus.create(hexOf(P521_ORDER).view())!;
+        var words = wordsOf(bytes, 9);
+        let good = bytes.length == P521_SIZE && n.holds(words.view()) && !zeroWords(words.view());
+        wipeWords(words.viewMut());
+        if (!good) {
+            return null;
+        }
+        var d = Vector<u8>.create();
+        d.extend(bytes);
+        return Some(P521PrivateKey { d: d });
+    }
+
+    public fn publicKey(borrow this) -> P521PublicKey {
+        let p = Point521.base().multiply(this.d.view());
+        let i = p.z.inverse();
+        var bytes = Vector<u8>.create();
+        bytes.push(4);
+        bytes.extend(p.x.times(i).toBytes().view());
+        bytes.extend(p.y.times(i).toBytes().view());
+        return P521PublicKey.fromBytes(bytes.view())!;
+    }
+
+    public fn sharedSecret(borrow this, peer: borrow P521PublicKey) -> Vector<u8> =>
+        peer.point.multiply(this.d.view()).affineX()!; // the order is prime, so it is never the neutral point
+
+    /// The signature of what `digest` (SHA-512) is of: both numbers in 66 bytes each. Null when the system has no random
+    /// bytes. The digest and the key go into the one-time number, so that bad random bytes alone do not give the key away.
+    public fn sign(borrow this, digest: Slice<u8>) -> Vector<u8>? {
+        let n = Modulus.create(hexOf(P521_ORDER).view())!;
+        loop {
+            var seed = [0u8; 64];
+            if (Random.fill(mut seed[..]).isErr()) {
+                return null;
+            }
+            var k = Vector<u8>.create();
+            for (part in [1u8, 2]) {
+                var h = HmacSha512.create(this.d.view());
+                h.update([part][..]);
+                h.update(seed[..]);
+                h.update(digest);
+                var block = h.finish();
+                k.extend(block[..if (part == 1) 64 else 2]);
+                Secret.wipe(mut block);
+            }
+            Secret.wipe(mut seed);
+            k[0] &= 1;
+            var words = wordsOf(k.view(), 9);
+            if (!n.holds(words.view()) || zeroWords(words.view())) {
+                continue;
+            }
+            let x = Point521.base().multiply(k.view()).affineX()!;
+            wipeBytes(k.viewMut());
+            var r = wordsOf(x.view(), 9);
+            reduceOnce(r.viewMut(), 0, n.n.view());
+            // s = (e + r·d)/k
+            var d = wordsOf(this.d.view(), 9);
+            let e = wordsOf(digest, 9);
+            var sum = n.multiply(n.into(r.view()).view(), d.view());
+            addModulo(sum.viewMut(), e.view(), n.n.view());
+            var i = inverse521(n, words.view());
+            let s = n.multiply(sum.view(), i.view());
+            wipeWords(words.viewMut());
+            wipeWords(d.viewMut());
+            wipeWords(sum.viewMut());
+            wipeWords(i.viewMut());
+            if (zeroWords(r.view()) || zeroWords(s.view())) {
+                continue;
+            }
+            var out = bytesOfWords(r.view(), P521_SIZE);
+            out.extend(bytesOfWords(s.view(), P521_SIZE).view());
+            return out;
+        }
+    }
+}

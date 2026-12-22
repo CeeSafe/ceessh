@@ -1,0 +1,225 @@
+// Arithmetic modulo an odd number, for Diffie-Hellman in groups of numbers and for the curve P-521. The time it takes
+// depends on the sizes of the numbers and not on their values.
+
+struct Modulus {
+    /// The least significant 64 bits first, here and in every number below.
+    n: Vector<u64>;
+    n0: u64;
+    /// 2^(64·size), and its square, modulo n.
+    one: Vector<u64>;
+    square: Vector<u64>;
+    /// The bytes that a number modulo n takes.
+    length: usize;
+}
+
+fn wipeWords(words: SliceMut<u64>) {
+    for (i in 0..words.length) { words[i] = Secret.barrier(0u64); }
+}
+
+/// Big-endian bytes as `size` words; what does not fit must be zeros.
+fn wordsOf(bytes: Slice<u8>, size: usize) -> Vector<u64> {
+    var out = Vector<u64>.create();
+    out.resize(size, 0);
+    for (i in 0..bytes.length) {
+        let place = bytes.length - 1 - i;
+        if (place / 8 < size) { out[place / 8] |= (bytes[i] as u64) << truncate<u32>(8 * (place % 8)); }
+    }
+    return out;
+}
+
+fn bytesOfWords(words: Slice<u64>, length: usize) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    for (i in 0..length) {
+        let place = length - 1 - i;
+        out.push(if (place / 8 < words.length) truncate<u8>(words[place / 8] >> truncate<u32>(8 * (place % 8))) else 0);
+    }
+    return out;
+}
+
+/// `a` modulo `n` in place, for `a` + 2^(64·size)·`carry` below twice `n`.
+fn reduceOnce(a: SliceMut<u64>, carry: u64, n: Slice<u64>) {
+    var out: u64 = 0;
+    for (i in 0..n.length) {
+        let (_, b) = a[i].borrowingSub(n[i], out);
+        out = b;
+    }
+    // Less the modulus when the sum overflowed, or nothing was borrowed.
+    let mask = Secret.barrier(0u64.wrappingSub(carry | (1 - out)));
+    out = 0;
+    for (i in 0..n.length) {
+        let (d, b) = a[i].borrowingSub(n[i] & mask, out);
+        a[i] = d;
+        out = b;
+    }
+}
+
+fn addModulo(a: SliceMut<u64>, b: Slice<u64>, n: Slice<u64>) {
+    var carry: u64 = 0;
+    for (i in 0..n.length) {
+        let (s, c) = a[i].carryingAdd(b[i], carry);
+        a[i] = s;
+        carry = c;
+    }
+    reduceOnce(a, carry, n);
+}
+
+fn subtractModulo(a: SliceMut<u64>, b: Slice<u64>, n: Slice<u64>) {
+    var out: u64 = 0;
+    for (i in 0..n.length) {
+        let (d, c) = a[i].borrowingSub(b[i], out);
+        a[i] = d;
+        out = c;
+    }
+    let mask = Secret.barrier(0u64.wrappingSub(out));
+    var carry: u64 = 0;
+    for (i in 0..n.length) {
+        let (s, c) = a[i].carryingAdd(n[i] & mask, carry);
+        a[i] = s;
+        carry = c;
+    }
+}
+
+impl Modulus {
+    /// Null for a number that is even or below 3.
+    fn create(bytes: Slice<u8>) -> Modulus? {
+        var from: usize = 0;
+        while (from < bytes.length && bytes[from] == 0) { from += 1; }
+        let number = bytes[from..];
+        if (number.length == 0 || (number[number.length - 1] & 1) == 0 || (number.length == 1 && number[0] < 3)) {
+            return null;
+        }
+        let size = (number.length + 7) / 8;
+        let n = wordsOf(number, size);
+        // -1/n modulo 2^64, by Newton's steps: each doubles the bits that are right.
+        var inverse: u64 = 1;
+        for (i in 0..6) { inverse = inverse.wrappingMul(2u64.wrappingSub(n[0].wrappingMul(inverse))); }
+        var x = Vector<u64>.create();
+        x.resize(size, 0);
+        x[0] = 1;
+        var one = Vector<u64>.create();
+        for (i in 0..128 * size) {
+            if (i == 64 * size) { one = x.clone(); }
+            let twice = x.clone();
+            addModulo(x.viewMut(), twice.view(), n.view());
+        }
+        return Modulus { n: n, n0: 0u64.wrappingSub(inverse), one: one, square: x, length: number.length };
+    }
+
+    /// a·b/2^(64·size).
+    fn multiply(borrow this, a: Slice<u64>, b: Slice<u64>) -> Vector<u64> {
+        var r = Vector<u64>.create();
+        r.resize(this.n.length, 0);
+        Montgomery.multiply(r.viewMut(), a, b, this.n.view(), this.n0);
+        return r;
+    }
+
+    fn into(borrow this, a: Slice<u64>) -> Vector<u64> => this.multiply(a, this.square.view());
+
+    fn outOf(borrow this, a: Slice<u64>) -> Vector<u64> {
+        var unit = Vector<u64>.create();
+        unit.resize(this.n.length, 0);
+        unit[0] = 1;
+        return this.multiply(a, unit.view());
+    }
+
+    /// Whether a number is below n.
+    fn holds(borrow this, a: Slice<u64>) -> bool {
+        var out: u64 = 0;
+        for (i in 0..this.n.length) {
+            let (_, b) = a[i].borrowingSub(this.n[i], out);
+            out = b;
+        }
+        return out == 1;
+    }
+
+    /// `base`, in Montgomery's form as the result is, to the power of big-endian bytes: four bits at a time, each looked up
+    /// by reading the whole table.
+    fn power(borrow this, base: Slice<u64>, exponent: Slice<u8>) -> Vector<u64> {
+        let size = this.n.length;
+        var table = Vector<u64>.create();
+        table.extend(this.one.view());
+        for (i in 1usize..16) {
+            let next = this.multiply(table.view()[(i - 1) * size..i * size], base);
+            table.extend(next.view());
+        }
+        var x = this.one.clone();
+        var pick = this.one.clone();
+        for (byte in exponent) {
+            for (half in [byte >> 4, byte & 15]) {
+                for (k in 0..4) { x = this.multiply(x.view(), x.view()); }
+                wipeWords(pick.viewMut());
+                for (i in 0u64..16) {
+                    let mask = 0u64.wrappingSub(ConstantTime.isZero(i ^ half as u64));
+                    let row = table.view()[(i as usize) * size..(i as usize + 1) * size];
+                    for (k in 0..size) { pick[k] |= row[k] & mask; }
+                }
+                x = this.multiply(x.view(), pick.view());
+            }
+        }
+        wipeWords(table.viewMut());
+        wipeWords(pick.viewMut());
+        return x;
+    }
+}
+
+/// A group for Diffie-Hellman: a prime, and a number whose powers are exchanged.
+struct NumberGroup {
+    prime: Modulus;
+    generator: Vector<u64>;
+}
+
+/// The groups with fixed numbers, by the bits of their primes.
+fn fixedGroup(bits: usize) -> NumberGroup {
+    var bytes = Vector<u8>.create();
+    for (i in 0..bits / 64) {
+        bytes.pushBE(match (bits) { 2048 => GROUP_14[i], 4096 => GROUP_16[i], _ => GROUP_18[i] });
+    }
+    return NumberGroup.create(bytes.view(), [2u8][..])!;
+}
+
+impl NumberGroup {
+    fn create(prime: Slice<u8>, generator: Slice<u8>) -> NumberGroup? {
+        let p = Modulus.create(prime)?;
+        if (generator.length > p.length) {
+            return null;
+        }
+        let g = wordsOf(generator, p.n.length);
+        return if (p.holds(g.view())) Some(NumberGroup { prime: p, generator: g }) else null;
+    }
+
+    /// Our public number into `ours`, and the shared one, without leading zeros where it has them; null for a public
+    /// number of theirs that is not between 1 and the prime less 1.
+    fn agree(borrow this, theirs: Slice<u8>, ours: borrow mut Vector<u8>) -> Result<Vector<u8>, SshError> {
+        let p = borrow this.prime;
+        var from: usize = 0;
+        while (from < theirs.length && theirs[from] == 0) { from += 1; }
+        if (theirs.length - from > p.length) {
+            return Err(SshError.KeyExchange);
+        }
+        let peer = wordsOf(theirs[from..], p.n.length);
+        var least = wordsOf([1u8][..], p.n.length);
+        var next = peer.clone();
+        addModulo(next.viewMut(), least.view(), p.n.view()); // zero for the prime less 1
+        var sum: u64 = 0;
+        for (w in next.view()) { sum |= w; }
+        var high: u64 = 0;
+        for (i in 1..peer.length) { high |= peer[i]; }
+        if (!p.holds(peer.view()) || sum == 0 || (high == 0 && peer[0] < 2)) {
+            return Err(SshError.KeyExchange);
+        }
+        // Twice the bits of the strongest cipher are enough of an exponent (RFC 4253 §8, RFC 8268).
+        var secret = [0u8; 64];
+        if (Random.fill(mut secret[..]).isErr()) {
+            return Err(SshError.Random);
+        }
+        secret[0] |= 0x80;
+        let g = p.into(this.generator.view());
+        let mine = p.outOf(p.power(g.view(), secret[..]).view());
+        ours.extend(bytesOfWords(mine.view(), p.length).view());
+        var shared = p.outOf(p.power(p.into(peer.view()).view(), secret[..]).view());
+        Secret.wipe(mut secret);
+        let out = bytesOfWords(shared.view(), p.length);
+        wipeWords(shared.viewMut());
+        return Ok(out);
+    }
+}

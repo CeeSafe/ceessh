@@ -19,6 +19,9 @@ public struct Grant {
     public listens: Vector<String>;
     /// The password is too old: the session is for changing it, and for nothing else.
     public newPassword: bool;
+    /// For a security key: that nobody need touch it, and that it must know who does.
+    public untouched: bool;
+    public verified: bool;
 
     public fn everything() -> Grant => Grant {
         command: String.create(),
@@ -31,6 +34,8 @@ public struct Grant {
         opens: Vector<String>.create(),
         listens: Vector<String>.create(),
         newPassword: false,
+        untouched: false,
+        verified: false,
     };
 
     fn nothing() -> Grant {
@@ -64,6 +69,8 @@ public struct Grant {
         if (g.opens.length == 0) { g.opens = copied(this.opens.view()); }
         if (g.listens.length == 0) { g.listens = copied(this.listens.view()); }
         g.newPassword = g.newPassword || this.newPassword;
+        g.untouched = g.untouched && this.untouched;
+        g.verified = g.verified || this.verified;
         return g;
     }
 }
@@ -207,7 +214,8 @@ fn firstWord(line: StringView) -> usize {
 }
 
 fn isKeyType(word: StringView) -> bool => match (word) {
-    "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => true,
+    "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" | "sk-ssh-ed25519@openssh.com" | "sk-ecdsa-sha2-nistp256@openssh.com" =>
+        true,
     _ => false,
 };
 
@@ -341,6 +349,8 @@ struct Line {
             "agent-forwarding" => { this.grant.agent = on; }
             "x11-forwarding" => { this.grant.x11 = on; }
             "user-rc" => { this.grant.userRc = on; }
+            "touch-required" => { this.grant.untouched = !on; }
+            "verify-required" => { this.grant.verified = on; }
             "restrict" => {
                 if (!on) { return false; }
                 this.grant.restrict();
@@ -350,7 +360,6 @@ struct Line {
                 this.authority = true;
             }
             // For the keys of security devices, which are not taken yet: neither gives nor takes anything here.
-            "touch-required" => { return !on; }
             _ => { return false; }
         }
         return true;

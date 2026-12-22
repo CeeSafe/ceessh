@@ -1,0 +1,229 @@
+// Streamlined NTRU Prime with p = 761 and q = 4591 (sntrup761), encapsulation only: the server's half of
+// `sntrup761x25519-sha512`. After the NTRU Prime submission to NIST's competition, round 3.
+
+import ceetls.Sha512;
+
+const PRIME_P: usize = 761;
+const PRIME_Q: i32 = 4591;
+const PRIME_HALF: i32 = 2295;
+/// How many coefficients of a secret are not zero.
+const PRIME_WEIGHT: usize = 286;
+/// Bytes of a public key, of a ciphertext with its confirmation, and of an encoded secret polynomial.
+const PRIME_KEY: usize = 1158;
+const PRIME_CIPHERTEXT: usize = 1039;
+
+/// The first half of SHA-512 of a byte and `text`.
+fn primeHash(first: u8, text: Slice<u8>) -> [u8; 32] {
+    var h = Sha512.create();
+    h.update([first][..]);
+    h.update(text);
+    var whole = h.finish();
+    var out = [0u8; 32];
+    out[..].copyFrom(whole[..32]);
+    Secret.wipe(mut whole);
+    return out;
+}
+
+/// Sorts by a network of comparisons, the same for all values (Batcher's odd-even merge exchange).
+fn sortSecret(x: SliceMut<u32>) {
+    let n = x.length;
+    var top: usize = 1;
+    while (top < n - top) { top += top; }
+    var p = top;
+    while (p > 0) {
+        var i: usize = 0;
+        while (i + p < n) {
+            if ((i & p) == 0) { orderPair(x, i, i + p); }
+            i += 1;
+        }
+        var q = top;
+        while (q > p) {
+            i = 0;
+            while (i + q < n) {
+                if ((i & p) == 0) { orderPair(x, i + p, i + q); }
+                i += 1;
+            }
+            q >>= 1;
+        }
+        p >>= 1;
+    }
+}
+
+fn orderPair(x: SliceMut<u32>, i: usize, j: usize) {
+    let a = x[i] as u64;
+    let b = x[j] as u64;
+    // All ones when b is below a.
+    let mask = truncate<u32>(Secret.barrier(0u64.wrappingSub(b.wrappingSub(a) >> 63)));
+    let change = (x[i] ^ x[j]) & mask;
+    x[i] ^= change;
+    x[j] ^= change;
+}
+
+/// A random polynomial of 286 coefficients that are 1 or -1, and zeros. Null when the system has no random bytes.
+fn shortRandom() -> Vector<i32>? {
+    var bytes = [0u8; 4 * PRIME_P];
+    if (Random.fill(mut bytes[..]).isErr()) {
+        return null;
+    }
+    var list = Vector<u32>.create();
+    for (i in 0..PRIME_P) {
+        let n = bytes[..].readLE<u32>(4 * i);
+        list.push(if (i < PRIME_WEIGHT) n & ~1u32 else (n & ~3u32) | 1);
+    }
+    sortSecret(list.viewMut());
+    var out = Vector<i32>.create();
+    for (n in list.view()) { out.push(truncate<i32>(n & 3) - 1); }
+    for (i in 0..list.length) { list[i] = 0; }
+    Secret.wipe(mut bytes);
+    return out;
+}
+
+/// 2295 more than what of x's residues modulo q is between -2295 and 2295, for |x| below 2^23, without a division.
+fn primeReduce(x: i32) -> u32 {
+    // A multiple of q makes it positive.
+    let n = truncate<u32>(x + PRIME_HALF + 2000 * PRIME_Q);
+    let quotient = truncate<u32>(((n as u64) * 239492840) >> 40); // by 2^40/q: at most one too small
+    let r = n.wrappingSub(quotient.wrappingMul(4591)).wrappingSub(4591);
+    return r.wrappingAdd(4591 & 0u32.wrappingSub(r >> 31));
+}
+
+/// Numbers, each below its own bound, as bytes: pairs are made one number until one is left.
+fn primeEncode(numbers: Slice<u32>, bounds: Slice<u32>, out: borrow mut Vector<u8>) {
+    if (numbers.length == 1) {
+        var r = numbers[0];
+        var m = bounds[0];
+        while (m > 1) {
+            out.push(truncate<u8>(r));
+            r >>= 8;
+            m = (m + 255) >> 8;
+        }
+        return;
+    }
+    var next = Vector<u32>.create();
+    var nextBounds = Vector<u32>.create();
+    var i: usize = 0;
+    while (i + 1 < numbers.length) {
+        var r = numbers[i] + numbers[i + 1] * bounds[i];
+        var m = bounds[i + 1] * bounds[i];
+        while (m >= 16384) {
+            out.push(truncate<u8>(r));
+            r >>= 8;
+            m = (m + 255) >> 8;
+        }
+        next.push(r);
+        nextBounds.push(m);
+        i += 2;
+    }
+    if (i < numbers.length) {
+        next.push(numbers[i]);
+        nextBounds.push(bounds[i]);
+    }
+    primeEncode(next.view(), nextBounds.view(), out);
+}
+
+/// The other way; what is decoded is public. The bytes are as many as `primeEncode` makes.
+fn primeDecode(bytes: Slice<u8>, bounds: Slice<u32>) -> Vector<u32> {
+    var out = Vector<u32>.create();
+    if (bounds.length == 1) {
+        let m = bounds[0];
+        out.push(
+            if (m == 1) 0 else if (m <= 256) bytes[0] as u32 % m else (bytes[0] as u32 + 256 * bytes[1] as u32) % m,
+        );
+        return out;
+    }
+    var low = Vector<u32>.create();
+    var unit = Vector<u32>.create();
+    var nextBounds = Vector<u32>.create();
+    var at: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < bounds.length) {
+        var m = bounds[i] * bounds[i + 1];
+        var r: u32 = 0;
+        var t: u32 = 1;
+        while (m >= 16384) {
+            r += t * bytes[at] as u32;
+            t *= 256;
+            at += 1;
+            m = (m + 255) >> 8;
+        }
+        low.push(r);
+        unit.push(t);
+        nextBounds.push(m);
+        i += 2;
+    }
+    if (i < bounds.length) { nextBounds.push(bounds[i]); }
+    let high = primeDecode(bytes[at..], nextBounds.view());
+    for (k in 0..low.length) {
+        let r = low[k] + unit[k] * high[k];
+        out.push(r % bounds[2 * k]);
+        out.push(r / bounds[2 * k] % bounds[2 * k + 1]);
+    }
+    if (i < bounds.length) { out.push(high[low.length]); }
+    return out;
+}
+
+/// A secret for the public key `key`: what the key's owner needs to find it goes to the end of `out`. False when the system
+/// has no random bytes.
+fn primeEncapsulate(key: Slice<u8>, out: borrow mut Vector<u8>, secret: SliceMut<u8>) -> bool {
+    var r = shortRandom() ?? { return false; };
+    primeEncapsulateWith(key, mut r, out, secret);
+    return true;
+}
+
+fn primeEncapsulateWith(
+    key: Slice<u8>,
+    r: borrow mut Vector<i32>,
+    out: borrow mut Vector<u8>,
+    secret: SliceMut<u8>,
+) {
+    var bounds = Vector<u32>.create();
+    bounds.resize(PRIME_P, 4591);
+    let h = primeDecode(key, bounds.view());
+    // The product, and then x^761 = x + 1.
+    var product = Vector<i32>.create();
+    product.resize(2 * PRIME_P - 1, 0);
+    let p = product.viewMut();
+    for (i in 0..PRIME_P) {
+        let c = r[i];
+        for (k in 0..PRIME_P) { p[i + k] += c * (truncate<i32>(h[k]) - PRIME_HALF); }
+    }
+    var i = 2 * PRIME_P - 2;
+    while (i >= PRIME_P) {
+        p[i - PRIME_P] += p[i];
+        p[i - PRIME_P + 1] += p[i];
+        i -= 1;
+    }
+    var rounded = Vector<u32>.create();
+    for (k in 0..PRIME_P) {
+        // To the nearest multiple of 3: what is encoded is a third of it, from 0 on.
+        rounded.push(((primeReduce(p[k]) + 1) * 10923) >> 15);
+        bounds[k] = 1531;
+    }
+    let start = out.length;
+    primeEncode(rounded.view(), bounds.view(), out);
+    // The secret polynomial, four coefficients to a byte.
+    var small = Vector<u8>.create();
+    var at: usize = 0;
+    while (at < PRIME_P) {
+        var b: u8 = 0;
+        for (k in 0usize..4) {
+            if (at + k < PRIME_P) { b |= truncate<u8>(truncate<u32>(r[at + k] + 1)) << truncate<u32>(2 * k); }
+        }
+        small.push(b);
+        at += 4;
+    }
+    var inner = primeHash(3, small.view());
+    var text = Vector<u8>.create();
+    text.extend(inner[..]);
+    text.extend(primeHash(4, key)[..]);
+    out.extend(primeHash(2, text.view())[..]);
+    text.clear();
+    text.extend(inner[..]);
+    text.extend(out.view()[start..]);
+    secret.copyFrom(primeHash(1, text.view())[..]);
+    Secret.wipe(mut inner);
+    wipeBytes(small.viewMut());
+    wipeBytes(text.viewMut());
+    for (k in 0..r.length) { r[k] = 0; }
+    for (k in 0..product.length) { product[k] = 0; }
+}

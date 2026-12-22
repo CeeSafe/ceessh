@@ -196,6 +196,7 @@ impl Monitor {
         putTexts(mut m, a.userKeys.view());
         putTexts(mut m, a.ciphers.view());
         putTexts(mut m, a.macs.view());
+        Wire.boolean(mut m, a.compression);
         Wire.string(mut m, (this.config.text("versionaddendum") ?? "").bytes());
         m.pushBE(this.config.number("logingracetime"));
         putLimits(mut m, this.config);
@@ -273,6 +274,26 @@ impl Monitor {
                 return Ok(this.link.send(REPLY, out.view(), []));
             }
             ASK_LOGIN => { return this.logIn(r); }
+            ASK_GROUP => {
+                let least = r.u32()?;
+                let best = r.u32()?;
+                let most = r.u32()?;
+                r.end()?;
+                var random = [0u8; 4];
+                if (Random.fill(mut random[..]).isErr()) {
+                    return Ok(false);
+                }
+                let text = readText(this.config.text("modulifile") ?? "/etc/ssh/moduli") ?? String.create();
+                var out = Vector<u8>.create();
+                match (pickGroup(text.view(), least, best, most, random[..].readLE<u32>(0))) {
+                    Some(g) => {
+                        Wire.string(mut out, g.prime.view());
+                        Wire.string(mut out, g.generator.view());
+                    }
+                    null => {}
+                }
+                return Ok(this.link.send(REPLY, out.view(), []));
+            }
             _ => { return Ok(false); }
         }
     }
@@ -478,6 +499,9 @@ impl Monitor {
             if (!good) {
                 tried.grant = null;
                 tried.why = String.from("its signature is wrong");
+            } else if (!login.present(signature, tried.grant.asBorrow()!)) {
+                tried.grant = null;
+                tried.why = String.from("the security key was not touched, or did not check who touched it");
             }
         }
         tried.proof.format($"publickey {algorithm} ");
@@ -569,7 +593,16 @@ fn putLimits(out: borrow mut Vector<u8>, config: borrow Config) {
 
 fn putGrant(out: borrow mut Vector<u8>, g: borrow Grant) {
     Wire.string(out, g.command.view().bytes());
-    for (b in [g.terminal, g.ports, g.agent, g.x11, g.userRc, g.newPassword]) { Wire.boolean(out, b); }
+    for (b in [
+        g.terminal,
+        g.ports,
+        g.agent,
+        g.x11,
+        g.userRc,
+        g.newPassword,
+        g.untouched,
+        g.verified,
+    ]) { Wire.boolean(out, b); }
     putTexts(out, g.environment.view());
     putTexts(out, g.opens.view());
     putTexts(out, g.listens.view());
@@ -583,6 +616,8 @@ fn takeGrant(r: borrow mut Reader) -> Result<Grant, SshError> => Ok(Grant {
     x11: r.boolean()?,
     userRc: r.boolean()?,
     newPassword: r.boolean()?,
+    untouched: r.boolean()?,
+    verified: r.boolean()?,
     environment: takeTexts(r)?,
     opens: takeTexts(r)?,
     listens: takeTexts(r)?,

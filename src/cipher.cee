@@ -67,22 +67,41 @@ enum CipherState {
     Gcm128(Aes128Gcm, [u8; 12]),
     Gcm256(Aes256Gcm, [u8; 12]),
     Ctr128(Aes128, [u8; 16]),
+    Ctr192(Aes192, [u8; 16]),
     Ctr256(Aes256, [u8; 16]),
 }
 
-/// A packet MAC (RFC 4253 §6.4): over the sequence number and the packet.
+/// A packet MAC (RFC 4253 §6.4): over the sequence number and the packet, or under the number for UMAC.
 struct Mac {
     kind: MacKind;
     key: Vector<u8>;
+    umac: Umac?;
 
     drop { wipeBytes(this.key.viewMut()); }
 
+    fn create(kind: MacKind, key: Vector<u8>) -> Mac {
+        let umac = match (kind) {
+            MacKind.Umac64 | MacKind.Umac64Etm => Some(Umac.create(key.view(), 2)),
+            MacKind.Umac128 | MacKind.Umac128Etm => Some(Umac.create(key.view(), 4)),
+            _ => null,
+        };
+        return Mac { kind: kind, key: key, umac: umac };
+    }
+
     fn etm(borrow this) -> bool => match (this.kind) {
-        MacKind.HmacSha256Etm | MacKind.HmacSha512Etm => true,
+        MacKind.HmacSha256Etm | MacKind.HmacSha512Etm | MacKind.HmacSha1Etm | MacKind.Umac64Etm | MacKind.Umac128Etm =>
+            true,
         _ => false,
     };
 
-    fn length(borrow this) -> usize => macLength(this.kind);
+    /// The bytes of a tag.
+    fn length(borrow this) -> usize => match (this.kind) {
+        MacKind.HmacSha256 | MacKind.HmacSha256Etm => 32,
+        MacKind.HmacSha512 | MacKind.HmacSha512Etm => 64,
+        MacKind.HmacSha1 | MacKind.HmacSha1Etm => 20,
+        MacKind.Umac64 | MacKind.Umac64Etm => 8,
+        MacKind.Umac128 | MacKind.Umac128Etm => 16,
+    };
 
     fn of(borrow this, sequence: u32, packet: Slice<u8>) -> [u8; 64] {
         var out = [0u8; 64];
@@ -103,14 +122,24 @@ struct Mac {
                 let d = h.finish();
                 out[..].copyFrom(d[..]);
             }
+            MacKind.HmacSha1 | MacKind.HmacSha1Etm => {
+                let d = hmacSha1(this.key.view(), [head[..], packet][..]);
+                out[..20].copyFrom(d[..]);
+            }
+            _ => {
+                let d = this.umac.asBorrow()!.of(sequence as u64, packet);
+                out[..16].copyFrom(d[..]);
+            }
         }
         return out;
     }
 }
 
-fn macLength(kind: MacKind) -> usize => match (kind) {
+fn macKeyLength(kind: MacKind) -> usize => match (kind) {
     MacKind.HmacSha256 | MacKind.HmacSha256Etm => 32,
     MacKind.HmacSha512 | MacKind.HmacSha512Etm => 64,
+    MacKind.HmacSha1 | MacKind.HmacSha1Etm => 20,
+    _ => 16,
 };
 
 /// One direction of a connection: its cipher, MAC and sequence number.
@@ -120,6 +149,10 @@ struct PacketCipher {
     sequence: u32;
     /// The length of the packet being received, once it is known; 0 before.
     pending: u32;
+    /// Compression, once the user has logged in: a stream for each set of keys.
+    zipping: bool;
+    deflater: Deflater?;
+    inflater: Inflater?;
     /// Bytes under the present key, for the decision to rekey.
     bytes: u64;
     packets: u64;
@@ -129,6 +162,9 @@ struct PacketCipher {
         mac: null,
         sequence: 0,
         pending: 0,
+        zipping: false,
+        deflater: null,
+        inflater: null,
         bytes: 0,
         packets: 0,
     };
@@ -139,6 +175,7 @@ struct PacketCipher {
         CipherKind.Aes128Gcm => KeySizes { key: 16, iv: 12 },
         CipherKind.Aes256Gcm => KeySizes { key: 32, iv: 12 },
         CipherKind.Aes128Ctr => KeySizes { key: 16, iv: 16 },
+        CipherKind.Aes192Ctr => KeySizes { key: 24, iv: 16 },
         CipherKind.Aes256Ctr => KeySizes { key: 32, iv: 16 },
     };
 
@@ -153,9 +190,12 @@ struct PacketCipher {
             CipherKind.Aes128Gcm => CipherState.Gcm128(Aes128Gcm.create(key)!, iv12(iv)),
             CipherKind.Aes256Gcm => CipherState.Gcm256(Aes256Gcm.create(key)!, iv12(iv)),
             CipherKind.Aes128Ctr => CipherState.Ctr128(Aes128.create(key)!, iv16(iv)),
+            CipherKind.Aes192Ctr => CipherState.Ctr192(Aes192.create(key)!, iv16(iv)),
             CipherKind.Aes256Ctr => CipherState.Ctr256(Aes256.create(key)!, iv16(iv)),
         };
         this.mac = mac;
+        this.deflater = null;
+        this.inflater = null;
         this.bytes = 0;
         this.packets = 0;
     }
@@ -169,7 +209,7 @@ struct PacketCipher {
     /// Whether the length field is outside what is padded: it is encrypted apart, or not at all.
     fn lengthApart(borrow this) -> bool => match (borrow this.state) {
         CipherState.None => false,
-        CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => match (borrow this.mac) {
+        CipherState.Ctr128(_, _) | CipherState.Ctr192(_, _) | CipherState.Ctr256(_, _) => match (borrow this.mac) {
             Some(m) => m.etm(),
             null => false,
         },
@@ -178,7 +218,7 @@ struct PacketCipher {
 
     fn tagLength(borrow this) -> usize => match (borrow this.state) {
         CipherState.None => 0,
-        CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => match (borrow this.mac) {
+        CipherState.Ctr128(_, _) | CipherState.Ctr192(_, _) | CipherState.Ctr256(_, _) => match (borrow this.mac) {
             Some(m) => m.length(),
             null => 0,
         },
@@ -187,6 +227,40 @@ struct PacketCipher {
 
     /// Appends the packet that carries `payload` to `out`.
     fn seal(borrow mut this, payload: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, SshError> {
+        if (!this.zipping) {
+            return this.sealPlain(payload, out);
+        }
+        if (this.deflater.isNull()) { this.deflater = Some(Deflater.create(DeflateFormat.Zlib, 6)!); }
+        var small = Vector<u8>.create();
+        let z = this.deflater.asBorrowMut()!;
+        z.update(payload, mut small)!;
+        z.flush(mut small)!;
+        return this.sealPlain(small.view(), out);
+    }
+
+    /// `payload` decompressed in place.
+    fn unzip(borrow mut this, payload: borrow mut Vector<u8>) -> Result<void, SshError> {
+        if (this.inflater.isNull()) { this.inflater = Some(Inflater.create(DeflateFormat.Zlib, 1 << 62)!); }
+        let z = this.inflater.asBorrowMut()!;
+        let small = replace(mut payload, Vector<u8>.create());
+        var chunk = [0u8; 8192];
+        var at: usize = 0;
+        loop {
+            let Ok(p) = z.step(small.view()[at..], mut chunk[..]) else { return Err(SshError.Malformed); };
+            at += p.read;
+            payload.extend(chunk[..p.written]);
+            // A small packet may hold a great deal: no more than a plain one could.
+            if (payload.length > MAX_PACKET as usize) {
+                return Err(SshError.PacketTooLarge);
+            }
+            if (p.done || (p.written < chunk.length && at == small.length)) {
+                break;
+            }
+        }
+        return if (payload.length == 0) Err(SshError.Malformed) else Ok();
+    }
+
+    fn sealPlain(borrow mut this, payload: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, SshError> {
         let block = this.blockSize();
         let counted = payload.length + 1 + (if (this.lengthApart()) 0 else 4);
         var padding = block - counted % block;
@@ -226,7 +300,7 @@ struct PacketCipher {
                 gcmAdvance(mut iv);
                 out.extend(tag[..]);
             }
-            CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => {
+            CipherState.Ctr128(_, _) | CipherState.Ctr192(_, _) | CipherState.Ctr256(_, _) => {
                 let etm = this.lengthApart();
                 let mac = this.mac.asBorrow()!;
                 if (etm) {
@@ -268,6 +342,9 @@ struct PacketCipher {
                 CipherState.Ctr128(k, iv) => {
                     if (!this.mac.asBorrow()!.etm()) { k.counterMode(iv, mut first[..]); }
                 }
+                CipherState.Ctr192(k, iv) => {
+                    if (!this.mac.asBorrow()!.etm()) { k.counterMode(iv, mut first[..]); }
+                }
                 CipherState.Ctr256(k, iv) => {
                     if (!this.mac.asBorrow()!.etm()) { k.counterMode(iv, mut first[..]); }
                 }
@@ -307,7 +384,7 @@ struct PacketCipher {
                 good = k.open(iv, head[..], mut input[4..end], tag);
                 gcmAdvance(mut iv);
             }
-            CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => {
+            CipherState.Ctr128(_, _) | CipherState.Ctr192(_, _) | CipherState.Ctr256(_, _) => {
                 let mac = this.mac.asBorrow()!;
                 if (mac.etm()) {
                     let tag = mac.of(sequence, input[..end]);
@@ -335,6 +412,7 @@ struct PacketCipher {
         this.bytes += end as u64;
         this.packets += 1;
         this.pending = 0;
+        if (this.zipping) { this.unzip(payload)?; }
         return Ok(Some(end + tagLength));
     }
 }
@@ -349,6 +427,10 @@ fn counterMode(state: borrow mut CipherState, data: SliceMut<u8>) {
     let blocks = data.length / 16;
     match (state) {
         CipherState.Ctr128(k, iv) => {
+            k.counterMode(iv, data);
+            counterAdvance(mut iv, blocks);
+        }
+        CipherState.Ctr192(k, iv) => {
             k.counterMode(iv, data);
             counterAdvance(mut iv, blocks);
         }

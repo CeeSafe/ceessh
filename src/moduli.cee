@@ -1,0 +1,70 @@
+// The file of primes for Diffie-Hellman with a group of the client's choosing (moduli(5)).
+
+public struct PrimeGroup {
+    public prime: Vector<u8>;
+    public generator: Vector<u8>;
+}
+
+/// A group whose prime has bits between `least` and `most`, best `best`, from the lines of a file of moduli; one of
+/// RFC 3526's when the file has none. `random` picks among those of the same size.
+public fn pickGroup(text: StringView, least: u32, best: u32, most: u32, random: u32) -> PrimeGroup? {
+    var size: u32 = 0;
+    var count: u32 = 0;
+    for (turn in 0..2) {
+        var seen: u32 = 0;
+        for (line in text.split("\n")) {
+            var f = Vector<StringView>.create();
+            if (line.length < 400 || line[0] == '#') {
+                continue;
+            }
+            for (part in line.split(" ")) {
+                if (part.length > 0) { f.push(part.trim()); }
+            }
+            // The time, the type (2: a safe prime), the tests, their number, the size less one, the generator, the prime.
+            if (f.length != 7 || f[1] != "2" || ((f[2].parseInt<u32>() ?? 0) & ~1u32) == 0) {
+                continue;
+            }
+            let bits = (f[4].parseInt<u32>() ?? 0) + 1;
+            if (bits < least || bits > most || f[6].length as u64 != (bits as u64 + 3) / 4) {
+                continue;
+            }
+            if (turn == 0) {
+                if ((bits >= best && (size < best || bits < size)) || (bits < best && bits > size)) {
+                    size = bits;
+                    count = 0;
+                }
+                if (bits == size) { count += 1; }
+            } else if (bits == size) {
+                if (seen == random % count) {
+                    return Some(PrimeGroup { prime: hexNumber(f[6])?, generator: hexNumber(f[5])? });
+                }
+                seen += 1;
+            }
+        }
+        if (count == 0) {
+            break;
+        }
+    }
+    let bits: u32 = if (most >= 8192 && best > 4096) 8192 else if (most >= 4096 && best > 2048) 4096 else 2048;
+    if (bits < least || bits > most) {
+        return null;
+    }
+    let g = fixedGroup(bits as usize);
+    var two = Vector<u8>.create();
+    two.push(2);
+    return Some(PrimeGroup { prime: bytesOfWords(g.prime.n.view(), g.prime.length), generator: two });
+}
+
+fn hexNumber(text: StringView) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    var at: usize = 0;
+    if (text.length % 2 == 1) {
+        out.push(text[..1].parseIntRadix<u8>(16)?);
+        at = 1;
+    }
+    while (at < text.length) {
+        out.push(text[at..at + 2].parseIntRadix<u8>(16)?);
+        at += 2;
+    }
+    return out;
+}

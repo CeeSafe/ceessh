@@ -145,6 +145,9 @@ public enum SessionRequest {
 public enum Event {
     /// Sign the key exchange with the host key that has this algorithm: `signExchange`.
     HostKey(String),
+    /// The client wants a group of numbers for Diffie-Hellman, whose prime has bits between the first and the last, best
+    /// the second: answer with `giveGroup`.
+    NumberGroup(u32, u32, u32),
     /// The client wants proof that the server has these keys, given as blobs: `answerProof`.
     ProveKeys(Vector<Vector<u8>>),
     /// The user of this name asks to log in: `answerAuth`.
@@ -280,6 +283,7 @@ impl Server {
             match (this.transport.advance()?) {
                 TransportEvent.Idle => { return Ok(null); }
                 TransportEvent.Sign(kind) => { return Ok(Some(Event.HostKey(kind))); }
+                TransportEvent.Group(least, best, most) => { return Ok(Some(Event.NumberGroup(least, best, most))); }
                 TransportEvent.Message(m) => {
                     match (this.message(m.view())?) {
                         Some(e) => { return Ok(Some(e)); }
@@ -524,6 +528,10 @@ impl Server {
         this.methods = methods;
         this.limits.authTries = authTries;
     }
+
+    /// Answers `NumberGroup`: a prime of a size that was asked for, and its generator, big-endian.
+    public fn giveGroup(borrow mut this, prime: Slice<u8>, generator: Slice<u8>) -> Result<void, SshError> =>
+        this.transport.giveGroup(prime, generator);
 
     /// The identifier of the session, which logins sign: the first key exchange's hash.
     public fn session(borrow this) -> Slice<u8> => this.transport.session.view();
