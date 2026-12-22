@@ -49,6 +49,8 @@ struct Forward {
     shut: bool;
     /// The other side sends no more, and we have said so to the client.
     outputDone: bool;
+    /// A tunnel's packets keep their bounds: 1 for IP packets, each after its family, and 2 for Ethernet frames.
+    tunnel: u8;
 
     fn create() -> Forward => Forward {
         socket: Fd { n: -1 },
@@ -57,6 +59,7 @@ struct Forward {
         inputDone: false,
         shut: false,
         outputDone: false,
+        tunnel: 0,
     };
 }
 
@@ -75,6 +78,9 @@ impl Forward {
         }
     }
 }
+
+/// Bytes that a tunnel's channel must have room for before a packet is read: a larger one is cut to the room, and so lost.
+const LEAST_ROOM: usize = 4096;
 
 /// What a listening socket that the user's process opened is for.
 enum DoorKind {
@@ -288,7 +294,10 @@ impl Connection {
                 this.watch(i, room, mut polls);
             }
             for (i in 0..this.forwards.length) {
-                let room = !congested && this.server.room(truncate<u32>(i)) > 0;
+                // A tunnel waits for room for its largest packet.
+                let packets = match (this.forwards[i].asBorrow()) { Some(f) => f.tunnel != 0, null => false };
+                let least: usize = if (packets) LEAST_ROOM else 1;
+                let room = !congested && this.server.room(truncate<u32>(i)) >= least;
                 this.watchForward(i, room, mut polls);
             }
             for (f in this.leaving.view()) {
@@ -621,6 +630,33 @@ impl Connection {
             unsafe { shutdown(f.socket.n, SHUT_WR); }
             f.shut = true;
         }
+        if (f.tunnel != 0) {
+            for (turn in 0..16) {
+                if (f.inputDone || this.server.room(id) < LEAST_ROOM || this.server.output().length > MAX_OUTPUT) {
+                    break;
+                }
+                let most = this.server.room(id);
+                match (f.socket.read(borrow mut chunk[4..if (most > 32000) 32000 else most])) {
+                    Transfer.Moved(0) | Transfer.Failed => { f.inputDone = true; }
+                    Transfer.Moved(n) => {
+                        if (f.tunnel == 2) {
+                            this.server.send(id, chunk[4..4 + n], false)?;
+                        } else {
+                            // The family's number as OpenBSD has it, which every side uses.
+                            chunk.writeBE(0, if (chunk[4] >> 4 == 6) 24u32 else 2);
+                            this.server.send(id, chunk[..4 + n], false)?;
+                        }
+                    }
+                    Transfer.Later => { break; }
+                }
+            }
+            if (f.inputDone) {
+                f.socket.shut();
+                this.server.eof(id)?;
+                this.server.close(id)?;
+            }
+            return Ok();
+        }
         if (!f.outputDone && relay(mut this.server, id, mut f.socket, false, mut chunk)?) {
             f.outputDone = true;
             this.server.eof(id)?;
@@ -656,6 +692,7 @@ impl Connection {
                 DoorKind.Forward(place) => match (place) {
                     Place.Tcp(host, asked) => Incoming.Tcp(host.clone(), asked, from.host, port),
                     Place.Unix(path) => Incoming.Unix(path.clone()),
+                    Place.Tunnel(_, _) => { return Ok(); }
                 },
                 DoorKind.Agent => Incoming.Agent,
                 DoorKind.X11(_) => Incoming.X11(from.host, port),
@@ -814,8 +851,11 @@ impl Connection {
                 this.touch(id, match (borrow place) {
                     Place.Tcp(_, _) => "direct-tcpip",
                     Place.Unix(_) => "direct-streamlocal@openssh.com",
+                    Place.Tunnel(_, _) => "tun-connection",
                 });
-                this.setForward(id, Forward.create());
+                var f = Forward.create();
+                f.tunnel = match (borrow place) { Place.Tunnel(e, _) => if (e) 2 else 1, _ => 0 };
+                this.setForward(id, f);
                 var ask = Vector<u8>.create();
                 ask.pushBE(id);
                 putPlace(mut ask, place);
@@ -866,8 +906,14 @@ impl Connection {
                 if ((id as usize) < this.forwards.length) {
                     match (this.forwards[id as usize].asBorrowMut()) {
                         Some(f) => {
-                            f.pending.extend(bytes.view());
-                            return Ok();
+                            if (f.tunnel == 0) {
+                                f.pending.extend(bytes.view());
+                                return Ok();
+                            }
+                            // A packet goes in whole or is lost, as on any network.
+                            let skip: usize = if (f.tunnel == 1) 4 else 0;
+                            if (f.open && bytes.length > skip) { let _ = f.socket.write(bytes.view()[skip..]); }
+                            return this.server.consumed(id, bytes.length);
                         }
                         null => {}
                     }
@@ -931,11 +977,12 @@ impl Connection {
         var r = Reader.of(m.body.view());
         let port = truncate<u16>(r.u32()?);
         // A port that the client left to the server is from now on the one it was given.
-        let free = match (borrow place) { Place.Tcp(_, p) => p == 0, Place.Unix(_) => false };
+        let free = match (borrow place) { Place.Tcp(_, p) => p == 0, _ => false };
         for (fd in m.fds.drain()) {
             let its = match (borrow place) {
                 Place.Tcp(host, _) => Place.Tcp(host.clone(), port),
                 Place.Unix(path) => Place.Unix(path.clone()),
+                Place.Tunnel(e, unit) => Place.Tunnel(e, unit),
             };
             this.doors.push(Door { socket: fd, kind: DoorKind.Forward(its), single: false });
         }
@@ -1189,10 +1236,11 @@ fn askKey(
 fn samePlace(a: borrow Place, b: borrow Place) -> bool => match (a) {
     Place.Tcp(host, port) => match (b) {
         Place.Tcp(other, number) => host.view() == other.view() && port == number,
-        Place.Unix(_) => false,
+        _ => false,
     },
     Place.Unix(path) => match (b) {
         Place.Unix(other) => path.view() == other.view(),
-        Place.Tcp(_, _) => false,
+        _ => false,
     },
+    Place.Tunnel(_, _) => false,
 };

@@ -43,14 +43,24 @@ fn putPlace(out: borrow mut Vector<u8>, place: borrow Place) {
             Wire.string(out, path.view().bytes());
             out.pushBE(0u32);
         }
+        Place.Tunnel(ethernet, unit) => {
+            out.push(if (ethernet) 3 else 2);
+            Wire.string(out, []);
+            let n: u32 = match (unit) { Some(k) => k, null => NO_UNIT };
+            out.pushBE(n);
+        }
     }
 }
 
 fn takePlace(r: borrow mut Reader) -> Result<Place, SshError> {
     let kind = r.byte()?;
     let name = String.from(r.text()?);
-    let port = truncate<u16>(r.u32()?);
-    return Ok(if (kind == 0) Place.Tcp(name, port) else Place.Unix(name));
+    let number = r.u32()?;
+    return Ok(match (kind) {
+        0 => Place.Tcp(name, truncate<u16>(number)),
+        1 => Place.Unix(name),
+        _ => Place.Tunnel(kind == 3, if (number == NO_UNIT) null else Some(number)),
+    });
 }
 
 /// Whether `rules`, each `host:port` with `*` for any, or `any` or `none`, take a place; no rules take all.
@@ -92,6 +102,8 @@ impl UserSide {
                 rulesTake(this.config.words("permitopen"), host.view(), port) &&
                 rulesTake(this.grant.opens.view(), host.view(), port),
             Place.Unix(_) => this.mayForward("allowstreamlocalforwarding", "local"),
+            Place.Tunnel(ethernet, _) =>
+                this.mayForward("permittunnel", if (ethernet) "ethernet" else "point-to-point"),
         };
         if (!allowed) {
             var line = String.create();
@@ -99,10 +111,26 @@ impl UserSide {
                 Place.Tcp(host, port) => {
                     line.format($"refused to connect {this.account.name} to {host} port {port}");
                 }
+                Place.Tunnel(_, _) => { line.format($"refused a tunnel to {this.account.name}"); }
                 Place.Unix(path) => { line.format($"refused to connect {this.account.name} to {path}"); }
             }
             logLine(line.view());
             return this.tellConnected(id, FORBIDDEN, -1);
+        }
+        match (borrow place) {
+            Place.Tunnel(ethernet, unit) => {
+                let only = this.grant.tunnel;
+                if (only.isSome() && unit.isSome() && only != unit) {
+                    return this.tellConnected(id, FORBIDDEN, -1);
+                }
+                var name = String.create();
+                let fd = openTunnel(ethernet, if (only.isSome()) only else unit, mut name) ??
+                    { return this.tellConnected(id, UNREACHABLE, -1); };
+                if (this.tunnels.length > 0) { this.tunnels.append(","); }
+                this.tunnels.append(name.view());
+                return this.tellConnected(id, CONNECTED, fd.n);
+            }
+            _ => {}
         }
         var pair = makeLink() ?? { return this.tellConnected(id, UNREACHABLE, -1); };
         let family = familyOf(this.config);
@@ -116,6 +144,7 @@ impl UserSide {
             let n = match (place) {
                 Place.Tcp(host, port) => reachHost(host.view(), port, family),
                 Place.Unix(path) => reachPath(path.view()),
+                Place.Tunnel(_, _) => -1,
             };
             if (n >= 0) { mine.send(REPLY, [], [n][..]); }
             unsafe { leave(0); }
@@ -191,6 +220,7 @@ impl UserSide {
                 for (i in 0..doors.length) { fds[i] = doors[i].n; }
                 return this.link.send(REPLY, body.view(), fds[..doors.length]);
             }
+            Place.Tunnel(_, _) => { return this.link.send(REPLY, [], []); }
             Place.Unix(path) => {
                 if (!this.mayForward("allowstreamlocalforwarding", "remote")) {
                     return this.link.send(REPLY, [], []);
@@ -409,6 +439,37 @@ fn openDoors(host: StringView?, port: u16, family: i32) -> Vector<Fd> {
         freeaddrinfo(found);
     }
     return out;
+}
+
+/// A tunnel interface, `tun` or `tap` and its number, whose name goes into `name`; null if this user may not have it. What
+/// its addresses are, and that it is up, is the administrator's to say.
+/// Safety: the request is a live array of the size of `struct ifreq`, which the system reads and writes.
+fn openTunnel(ethernet: bool, unit: u32?, name: borrow mut String) -> Fd? {
+    if (cfg("target.linux")) {} else {
+        return null;
+    }
+    let path = CText.of("/dev/net/tun");
+    let n = unsafe { open(path.ptr(), O_RDWR) };
+    if (n < 0) {
+        return null;
+    }
+    let fd = Fd.own(n);
+    var request = [0u8; 40];
+    var asked = String.from(if (ethernet) "tap" else "tun");
+    match (unit) {
+        Some(k) => { asked.appendNumber(k); }
+        null => { asked.append("%d"); }
+    }
+    request[..asked.length].copyFrom(asked.view().bytes());
+    // `ifr_flags`: IFF_TAP or IFF_TUN, and IFF_NO_PI: nothing in front of a packet.
+    request[16] = if (ethernet) 2 else 1;
+    request[17] = 0x10;
+    if (unsafe { control(n, 0x400454CA, borrow mut request[0] as *mut u8 as *mut void) } != 0) {
+        return null;
+    }
+    let end = request[..16].indexOfByte(0) ?? 15;
+    name.append(StringView.fromUtf8(request[..end]) ?? "");
+    return fd;
 }
 
 /// A Unix socket that listens at `path`, made with `mask` as the umask.

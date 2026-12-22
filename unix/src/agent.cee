@@ -1,0 +1,65 @@
+// Host keys that an agent holds (`HostKeyAgent`): this server has only their public halves, and asks it to sign.
+
+import ceessh;
+
+const AGENT_SIGN_REQUEST: u8 = 13;
+const AGENT_SIGN_RESPONSE: u8 = 14;
+
+/// The signature of `data` by the agent's key `blob` under `algorithm`; null if the agent does not make one.
+fn agentSign(path: StringView, blob: Slice<u8>, algorithm: StringView, data: Slice<u8>) -> Vector<u8>? {
+    let where = if (path == "SSH_AUTH_SOCK") Environment.variable("SSH_AUTH_SOCK")? else path;
+    let n = reachPath(where);
+    if (n < 0) {
+        logFile(where, "the agent with the host keys cannot be reached");
+        return null;
+    }
+    let link = Fd.own(n);
+    var m = Vector<u8>.create();
+    m.push(AGENT_SIGN_REQUEST);
+    Wire.string(mut m, blob);
+    Wire.string(mut m, data);
+    m.pushBE(match (plainName(algorithm)) { "rsa-sha2-256" => 2u32, "rsa-sha2-512" => 4, _ => 0 });
+    var framed = Vector<u8>.create();
+    Wire.string(mut framed, m.view());
+    if (!writeAll(link, framed.view())) {
+        return null;
+    }
+    // The agent may ask somebody first; the client's patience, and `LoginGraceTime`, are the limit.
+    var answer = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    let deadline = monotonicMillis() + 30000;
+    loop {
+        if (answer.length >= 4) {
+            let length = answer.readBE<u32>(0) as usize;
+            if (length > 65536) {
+                return null;
+            }
+            if (answer.length >= 4 + length) {
+                break;
+            }
+        }
+        match (link.read(mut chunk[..])) {
+            Transfer.Moved(0) | Transfer.Failed => { return null; }
+            Transfer.Moved(k) => { answer.extend(chunk[..k]); }
+            Transfer.Later => {
+                let now = monotonicMillis();
+                if (now >= deadline) {
+                    return null;
+                }
+                var one = Vector<PollEntry>.create();
+                one.push(PollEntry { fd: link.n, events: truncate<i16>(POLLIN), ready: 0 });
+                waitFor(mut one, saturatingTruncate<i32>(deadline - now));
+            }
+        }
+    }
+    var r = Reader.of(answer.view()[4..]);
+    let Ok(kind) = r.byte() else { return null; };
+    let Ok(signature) = r.string() else { return null; };
+    if (kind != AGENT_SIGN_RESPONSE) {
+        logFile(where, "the agent does not sign with the host key");
+        return null;
+    }
+    var out = Vector<u8>.create();
+    out.extend(signature);
+    return out;
+}

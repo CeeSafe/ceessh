@@ -100,6 +100,9 @@ public enum Place {
     Tcp(String, u16),
     /// The path of a Unix socket.
     Unix(String),
+    /// A network interface of the server's own (`ssh -w`): whether it carries Ethernet frames, or else IP packets, each
+    /// after its family's number; and which one, or null for any.
+    Tunnel(bool, u32?),
 }
 
 /// A channel that the server opens (RFC 4254 §7.2, OpenSSH's PROTOCOL §2.4).
@@ -726,6 +729,16 @@ impl Server {
                 let _ = r.string()?;
                 let _ = r.u32()?;
                 r.end()?;
+            }
+            "tun@openssh.com" => {
+                let mode = r.u32()?;
+                let unit = r.u32()?;
+                r.end()?;
+                if ((mode != 1 && mode != 2) || unit > 0x7FFFFFFF) {
+                    this.refuseRemote(remote, 2)?;
+                    return Ok(null);
+                }
+                place = Some(Place.Tunnel(mode == 2, if (unit == 0x7FFFFFFF) null else Some(unit)));
             }
             _ => {
                 this.refuseRemote(remote, 3)?; // a kind that is not known

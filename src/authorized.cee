@@ -21,6 +21,8 @@ public struct Grant {
     public newPassword: bool;
     /// For a security key: that nobody need touch it, and that it must know who does.
     public untouched: bool;
+    /// The one tunnel interface it may ask for (`tunnel`).
+    public tunnel: u32?;
     public verified: bool;
 
     public fn everything() -> Grant => Grant {
@@ -35,6 +37,7 @@ public struct Grant {
         listens: Vector<String>.create(),
         newPassword: false,
         untouched: false,
+        tunnel: null,
         verified: false,
     };
 
@@ -69,6 +72,7 @@ public struct Grant {
         if (g.opens.length == 0) { g.opens = copied(this.opens.view()); }
         if (g.listens.length == 0) { g.listens = copied(this.listens.view()); }
         g.newPassword = g.newPassword || this.newPassword;
+        if (g.tunnel.isNull()) { g.tunnel = this.tunnel; }
         g.untouched = g.untouched && this.untouched;
         g.verified = g.verified || this.verified;
         return g;
@@ -389,6 +393,9 @@ struct Line {
             "principals" => {
                 if (this.principals.length > 0 || value.length == 0) { return false; }
                 this.principals = value;
+            }
+            "tunnel" => {
+                this.grant.tunnel = Some(value.view().parseInt<u32>() ?? { return false; });
             }
             "permitopen" => { this.grant.opens.push(value); }
             "permitlisten" => { this.grant.listens.push(value); }

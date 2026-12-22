@@ -58,7 +58,23 @@ fn loadKeys(config: borrow Config) -> HostKeys {
     var keys = HostKeys.create();
     let usual = !config.has("hostkey");
     let me = effectiveUser();
+    let agent = config.text("hostkeyagent").isSome();
     for (path in config.words("hostkey")) {
+        if (agent) {
+            // The file may be the public one, or that may stand beside it.
+            var public = path.clone();
+            public.append(".pub");
+            let text = readText(if (File.status(public.view()).isOk()) public.view() else path.view());
+            match (HostKey.fromPublic(match (borrow text) { Some(t) => t.view(), null => "" })) {
+                Some(k) => {
+                    if (HostKey.fromFile((readText(path.view()) ?? String.create()).view().bytes()).isErr()) {
+                        let _ = keys.add(k);
+                        continue;
+                    }
+                }
+                null => {}
+            }
+        }
         let Ok(status) = File.status(path.view()) else {
             if (!usual) { logFile(path.view(), "there is no such host key"); }
             continue;

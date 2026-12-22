@@ -29,6 +29,8 @@ const TELL_CONNECTED: u8 = 103;
 
 /// In place of a traffic class: the system's own.
 const NO_CLASS: u32 = 256;
+/// In place of a tunnel interface's number: any.
+const NO_UNIT: u32 = 0x7FFFFFFF;
 
 /// The longest message: a session's description, with room for its lists.
 const MAX_MESSAGE: usize = 1024 * 1024;

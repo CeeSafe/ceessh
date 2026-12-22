@@ -48,6 +48,8 @@ struct UserSide {
     link: Link;
     places: Vector<Room?>;
     connecting: Vector<Connecting>;
+    /// The names of its tunnel interfaces.
+    tunnels: String;
     /// The path of the agent's socket, once there is one.
     agent: String;
     /// Files, sockets and folders to remove at the end.
@@ -149,6 +151,7 @@ fn userSideOf(source: ConfigSource, m: Message, link: Link) -> Result<UserSide?,
         link: link,
         places: Vector<Room?>.create(),
         connecting: Vector<Connecting>.create(),
+        tunnels: String.create(),
         agent: String.create(),
         paths: Vector<String>.create(),
     }));
@@ -312,7 +315,7 @@ impl UserSide {
                             }
                         }
                     }
-                    Place.Tcp(_, _) => {}
+                    Place.Tcp(_, _) | Place.Tunnel(_, _) => {}
                 }
                 return Ok(true);
             }
@@ -395,6 +398,7 @@ impl UserSide {
             Some(d) => { out.set("DISPLAY", d.shown.view()); }
             null => {}
         }
+        if (this.tunnels.length > 0) { out.set("SSH_TUNNEL", this.tunnels.view()); }
         if (this.agent.length > 0) { out.set("SSH_AUTH_SOCK", this.agent.view()); }
         let c = borrow this.client;
         let h = borrow this.here;

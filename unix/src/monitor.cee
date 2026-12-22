@@ -251,7 +251,7 @@ impl Monitor {
                 if (hash.length != 32 && hash.length != 48 && hash.length != 64) {
                     return Ok(false);
                 }
-                let s = this.keys.sign(algorithm, hash) ?? { return Ok(false); };
+                let s = this.keys.sign(algorithm, hash) ?? this.agentSigns(algorithm, hash) ?? { return Ok(false); };
                 if (this.session.length == 0) {
                     this.session.extend(hash);
                     this.hostKey = this.keys.blob(algorithm) ?? Vector<u8>.create();
@@ -265,10 +265,12 @@ impl Monitor {
                 while (r.left() > 0) {
                     let blob = r.string()?;
                     let text = proofText(this.session.view(), blob);
-                    let s = this.keys.signWith(blob, rsa, text.view()) ?? {
-                        out.clear();
-                        break;
-                    };
+                    let known = this.holds(blob);
+                    let s = this.keys.signWith(blob, rsa, text.view()) ??
+                        (if (known) this.agentSignsWith(blob, rsa, text.view()) else null) ?? {
+                            out.clear();
+                            break;
+                        };
                     Wire.string(mut out, s.view());
                 }
                 return Ok(this.link.send(REPLY, out.view(), []));
@@ -296,6 +298,21 @@ impl Monitor {
             }
             _ => { return Ok(false); }
         }
+    }
+
+    /// The same by the agent with the host keys.
+    fn agentSigns(borrow this, algorithm: StringView, data: Slice<u8>) -> Vector<u8>? =>
+        this.agentSignsWith(this.keys.blob(plainName(algorithm))?.view(), algorithm, data);
+
+    fn agentSignsWith(borrow this, blob: Slice<u8>, algorithm: StringView, data: Slice<u8>) -> Vector<u8>? =>
+        agentSign(this.config.text("hostkeyagent")?, blob, algorithm, data);
+
+    /// Whether `blob` is one of the host keys.
+    fn holds(borrow this, blob: Slice<u8>) -> bool {
+        for (b in this.keys.blobs().view()) {
+            if (b.view() == blob) { return true; }
+        }
+        return false;
     }
 
     /// A login's answer: how it went, by the constants below; the banner before the first; and the methods that can go on,
@@ -606,6 +623,7 @@ fn putGrant(out: borrow mut Vector<u8>, g: borrow Grant) {
     putTexts(out, g.environment.view());
     putTexts(out, g.opens.view());
     putTexts(out, g.listens.view());
+    out.pushBE(g.tunnel ?? NO_UNIT);
 }
 
 fn takeGrant(r: borrow mut Reader) -> Result<Grant, SshError> => Ok(Grant {
@@ -621,4 +639,5 @@ fn takeGrant(r: borrow mut Reader) -> Result<Grant, SshError> => Ok(Grant {
     environment: takeTexts(r)?,
     opens: takeTexts(r)?,
     listens: takeTexts(r)?,
+    tunnel: match (r.u32()?) { NO_UNIT => null, n => Some(n) },
 });

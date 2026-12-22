@@ -10,7 +10,7 @@
 /// here, which may only be set to x; and `kex`, `cipher`, `mac`, `key`, `ca`, lists of algorithms.
 const KEYWORDS: [StringView; 101] = [
     "Port more main", "AddressFamily any|inet|inet6 main any", "ListenAddress more main", "HostKey more main",
-    "HostCertificate more main", "HostKeyAgent only:none main none", "HostKeyAlgorithms key main",
+    "HostCertificate more main", "HostKeyAgent word main none", "HostKeyAlgorithms key main",
     "LoginGraceTime time main 120", "MaxStartups word main 10:30:100", "PerSourceMaxStartups word main none",
     "PerSourceNetBlockSize word main 32:128", "PerSourcePenalties words main", "PerSourcePenaltyExemptList word main none",
     "StrictModes flag main yes", "TCPKeepAlive flag main yes", "UseDNS flag main no", "PidFile word main none",
@@ -41,7 +41,7 @@ const KEYWORDS: [StringView; 101] = [
     "IPQoS words all ef cs0", "AllowTcpForwarding yes|no|all|local|remote all yes", "AllowStreamLocalForwarding yes|no|all|local|remote all yes",
     "AllowAgentForwarding flag all yes", "DisableForwarding flag all no", "PermitOpen words all any",
     "PermitListen words all any", "GatewayPorts yes|no|clientspecified all no", "StreamLocalBindMask word all 0177",
-    "StreamLocalBindUnlink flag all no", "PermitTunnel only:no all no", "X11Forwarding flag all no",
+    "StreamLocalBindUnlink flag all no", "PermitTunnel yes|no|point-to-point|ethernet all no", "X11Forwarding flag all no",
     "X11DisplayOffset number all 10", "X11UseLocalhost flag all yes", "RDomain only:none all none",
 ];
 

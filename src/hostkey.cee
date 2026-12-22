@@ -28,6 +28,8 @@ public enum HostKey {
     P521(P521PrivateKey),
     /// With its public key's blob.
     Rsa(RsaPrivateKey, Vector<u8>),
+    /// A public key's blob, whose private half somebody else holds: the caller has them sign.
+    Elsewhere(Vector<u8>),
 }
 
 const BEGIN_KEY: StringView = "-----BEGIN OPENSSH PRIVATE KEY-----";
@@ -43,6 +45,13 @@ impl HostKey {
 
     /// The name of the key's type.
     public fn kind(borrow this) -> StringView<static> => match (this) {
+        HostKey.Elsewhere(b) => match (blobType(b.view()) ?? "") {
+            "ssh-ed25519" => "ssh-ed25519",
+            "ecdsa-sha2-nistp256" => "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384" => "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521" => "ecdsa-sha2-nistp521",
+            _ => "ssh-rsa",
+        },
         HostKey.Rsa(_, _) => "ssh-rsa",
         HostKey.Ed25519(_) => "ssh-ed25519",
         HostKey.P256(_) => "ecdsa-sha2-nistp256",
@@ -54,7 +63,7 @@ impl HostKey {
     public fn blob(borrow this) -> Vector<u8> {
         var out = Vector<u8>.create();
         match (this) {
-            HostKey.Rsa(_, b) => { return b.clone(); }
+            HostKey.Rsa(_, b) | HostKey.Elsewhere(b) => { return b.clone(); }
             _ => {}
         }
         Wire.string(mut out, this.kind().bytes());
@@ -77,7 +86,7 @@ impl HostKey {
                 Wire.string(mut out, "nistp521".bytes());
                 Wire.string(mut out, k.publicKey().toBytes());
             }
-            HostKey.Rsa(_, _) => {}
+            _ => {}
         }
         return out;
     }
@@ -100,6 +109,7 @@ impl HostKey {
                 }
                 return out;
             }
+            HostKey.Elsewhere(_) => { return out; }
             _ => {}
         }
         Wire.string(mut out, this.kind().bytes());
@@ -124,10 +134,22 @@ impl HostKey {
                 Wire.mpint(mut inner, s.view()[..66]);
                 Wire.mpint(mut inner, s.view()[66..]);
             }
-            HostKey.Rsa(_, _) => {}
+            _ => {}
         }
         Wire.string(mut out, inner.view());
         return out;
+    }
+
+    /// The key of a `.pub` file, for `Elsewhere`; null unless it is one that a server can show.
+    public fn fromPublic(text: StringView) -> HostKey? {
+        let words = text.trim().splitOnce(" ")?;
+        let data = match (words.right.trim().splitOnce(" ")) { Some(p) => p.left, null => words.right.trim() };
+        let blob = Base64.decode(data.bytes())?;
+        let kind = blobType(blob.view())?;
+        if (PublicKey.parse(blob.view()).isErr() || kind.startsWith("sk-")) {
+            return null;
+        }
+        return HostKey.Elsewhere(blob);
     }
 
     /// The key of an OpenSSH private key file without a passphrase.

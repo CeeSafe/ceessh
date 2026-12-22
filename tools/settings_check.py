@@ -4,7 +4,7 @@
 
 Run as root, with a user to log in as (--user, made with `useradd -m -p '*'`): much of this is about becoming a user."""
 
-import argparse, ctypes, os, pwd, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, ctypes, os, pwd, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -931,6 +931,67 @@ def sftp_limits_and_log(bed):
             sftp(s, f"ls {folder}\n", ok=1)
 
 
+def interface_up(name):
+    import fcntl
+    with socket.socket() as s:
+        flags = struct.unpack("16sH", fcntl.ioctl(s, 0x8913, struct.pack("16sH22x", name.encode(), 0))[:18])[1]
+        fcntl.ioctl(s, 0x8914, struct.pack("16sH22x", name.encode(), flags | 1))
+
+
+@check
+def tunnels(bed):
+    """Packets put on one side's interface come out of the other's. Needs root on both sides, for the interfaces."""
+    if not os.path.exists("/dev/net/tun"): raise Skip("this system has no tunnel interfaces")
+    def through(a, b, packet):
+        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as x, socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as y:
+            x.bind((a, 0x800)); y.bind((b, 3)); y.settimeout(5)
+            x.send(packet)
+            while (got := y.recv(65536)) != packet: pass
+    with Server(bed, "PermitTunnel yes\nPermitRootLogin yes") as s:
+        for mode, kind in (("point-to-point", "tun"), ("ethernet", "tap")):
+            with Client(s, "-o", f"Tunnel={mode}", "-w", "41:42", user="root") as c:
+                end = time.time() + 5
+                while not os.path.exists(f"/sys/class/net/{kind}42") and time.time() < end: time.sleep(0.05)
+                for n in (41, 42): interface_up(f"{kind}{n}")
+                for size in (40, 1400):
+                    ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, size, 1, 0, 64, 17, 0, bytes((10, 9, 9, 1)), bytes((10, 9, 9, 2))) + os.urandom(size - 20)
+                    packet = ip if kind == "tun" else b"\xff" * 6 + b"\x02\0\0\0\0\x01\x08\0" + ip
+                    through(f"{kind}41", f"{kind}42", packet)
+                    through(f"{kind}42", f"{kind}41", packet)
+                same(c.process.poll(), None)
+    def opens(s, asked="43:44", key="key", kind="tun"):
+        with Client(s, "-w", asked, key=key, user="root") as c:
+            time.sleep(0.5)
+            return sorted(n for n in os.listdir("/sys/class/net") if n.startswith(kind) and n != kind + asked.split(":")[0])
+    keys = "\n".join((bed.pub("key"), 'tunnel="47" ' + bed.pub("rsa"), "no-port-forwarding " + bed.pub("other")))
+    with Server(bed, "PermitTunnel point-to-point\nPermitRootLogin yes", keys=keys) as s:
+        same([opens(s), opens(s, "43:any", "rsa"), opens(s, "43:44", "rsa"), opens(s, key="other")], [["tun44"], ["tun47"], [], []])
+    for config in ("PermitTunnel no", "PermitTunnel ethernet", "PermitTunnel yes\nDisableForwarding yes"):
+        with Server(bed, config + "\nPermitRootLogin yes") as s: same((config, opens(s)), (config, []))
+
+
+@check
+def host_keys_in_an_agent(bed):
+    agent = bed.path("agent")
+    p = subprocess.Popen(["ssh-agent", "-D", "-a", str(agent)], stdout=subprocess.DEVNULL)
+    try:
+        while not agent.exists(): time.sleep(0.02)
+        names = ("host", "host_rsa", "ca_other")
+        run(["ssh-add", "-q", *(bed.dir / n for n in names)], env={**os.environ, "SSH_AUTH_SOCK": str(agent)})
+        only = bed.path("public")
+        only.mkdir()
+        for n in names: shutil.copy(bed.dir / (n + ".pub"), only)
+        lines = "".join(f"HostKey {only}/{n}{e}\n" for n, e in zip(names, ("", ".pub", "")))
+        with Server(bed, f"HostKeyAgent {agent}\n{lines}") as s:
+            for a in ("ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256"): s.ssh("true", more=["-o", f"HostKeyAlgorithms={a}"])
+            known = bed.write(f"[127.0.0.1]:{s.port} {bed.pub('host')}\n", "known")
+            o = s.options()
+            o[o.index("UserKnownHostsFile=/dev/null")] = f"UserKnownHostsFile={known}"
+            run(["ssh", *o, "-o", "UpdateHostKeys=yes", "-o", "HostKeyAlgorithms=ssh-ed25519,rsa-sha2-512", "-p", s.port, f"{bed.user}@127.0.0.1", "sleep 0.5"])
+            holds(known.read_text(), bed.pub("host_rsa").split()[1])
+    finally: p.terminate()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))
@@ -940,7 +1001,7 @@ def main():
     a = p.parse_args()
     if os.geteuid() != 0: sys.exit("run this as root")
     bed = Bed(a.server, a.user, tempfile.mkdtemp(prefix="ceessh-settings-"))
-    alone = {environments_and_messages, passwords, short_commands}  # the first two change the system's files
+    alone = {tunnels, environments_and_messages, passwords, short_commands}  # the first two change the system's files
     chosen = [c for c in CHECKS if not a.only or a.only in c.__name__]
     failed = 0
 
