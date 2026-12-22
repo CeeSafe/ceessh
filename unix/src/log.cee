@@ -23,7 +23,13 @@ static mut LOG_ERRORS: i32 = 2;
 static mut LOG_FACILITY: u32 = 4;
 static mut LOG_LEVEL: u32 = 3;
 
-/// `struct sockaddr_un`.
+/// The family as the struct has it: two bytes on Linux, and on macOS one, after a byte for the length, which the kernel
+/// fills in itself.
+fn unixFamily() -> u16 => if (onLinux()) 1 else 0x100;
+/// The room for a path, with the NUL that ends it.
+fn unixRoom() -> usize => if (onLinux()) 108 else 104;
+
+/// `struct sockaddr_un`; the path is shorter on macOS.
 @repr(C)
 struct UnixAddress {
     family: u16;
@@ -33,10 +39,10 @@ struct UnixAddress {
 impl UnixAddress {
     /// Null for a path that is too long.
     fn of(path: StringView) -> UnixAddress? {
-        if (path.length >= 108) {
+        if (path.length >= unixRoom()) {
             return null;
         }
-        var a = UnixAddress { family: truncate<u16>(AF_UNIX), path: [0u8; 108] };
+        var a = UnixAddress { family: unixFamily(), path: [0u8; 108] };
         a.path[..path.length].copyFrom(path.bytes());
         return a;
     }

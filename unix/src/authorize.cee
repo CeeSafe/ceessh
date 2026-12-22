@@ -8,13 +8,15 @@ struct Login {
     peer: Peer;
     account: Account?;
     secret: Secret?;
+    /// The system's own rules keep this account out (macOS).
+    shutOut: bool;
 }
 
 impl Login {
     /// Safety: as `Endpoint.of`.
     fn begin(source: borrow ConfigSource, user: StringView, client: borrow Endpoint, here: borrow Endpoint) -> Login? {
         let account = Account.named(user);
-        let Ok(before) = Config.from(source, null) else { return null; };
+        let Ok(before) = configFor(source, null) else { return null; };
         let peer = Peer {
             user: String.from(user),
             known: account.isSome(),
@@ -27,10 +29,12 @@ impl Login {
             localAddress: here.host.clone(),
             localPort: here.port.view().parseInt<u16>() ?? 0,
         };
-        match (Config.from(source, Some(borrow peer))) {
+        match (configFor(source, Some(borrow peer))) {
             Ok(c) => {
-                let secret = if (effectiveUser() == 0) Secret.named(user) else null;
-                return Login { config: c, peer: peer, account: account, secret: secret };
+                let root = effectiveUser() == 0;
+                let secret = if (root) Secret.named(user) else null;
+                let shutOut = root && !onLinux() && account.isSome() && !systemAdmits(user, client.host.view());
+                return Login { config: c, peer: peer, account: account, secret: secret, shutOut: shutOut };
             }
             Err(e) => {
                 logAt(LOG_ERROR, e.text().view());
@@ -53,6 +57,10 @@ impl Login {
                 }
             }
             null => {}
+        }
+        if (this.shutOut) {
+            why = String.from("the system does not let this account log in over SSH");
+            return false;
         }
         why = String.from("the configuration does not let this user in");
         let me = effectiveUser();
@@ -100,7 +108,8 @@ impl Login {
     /// What a password lets this user do; null if it does not.
     fn byPassword(borrow this, password: StringView, why: borrow mut String) -> Grant? {
         // The work first, so that how long it takes says nothing.
-        let right = passwordRight(this.secret, password, this.config.flag("permitemptypasswords"));
+        let right = if (onLinux()) passwordRight(this.secret, password, this.config.flag("permitemptypasswords"))
+            else systemPasswordRight(this.peer.user.view(), password, this.peer.address.view());
         if (!this.allowed(mut why)) {
             return null;
         }
@@ -112,7 +121,11 @@ impl Login {
             return null;
         }
         var g = Grant.everything();
-        if (this.secret.asBorrow()!.tooOld()) {
+        let old = match (borrow this.secret) {
+            Some(s) => s.tooOld(),
+            null => false,
+        };
+        if (old) {
             g.newPassword = true;
             g.ports = false;
             g.agent = false;

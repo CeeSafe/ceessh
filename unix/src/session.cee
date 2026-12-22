@@ -137,7 +137,7 @@ fn userSideOf(source: ConfigSource, m: Message, link: Link, monitor: Link) -> Re
         localAddress: here.host.clone(),
         localPort: here.port.view().parseInt<u16>() ?? 0,
     };
-    let config = match (Config.from(source, Some(borrow peer))) {
+    let config = match (configFor(source, Some(borrow peer))) {
         Ok(c) => c,
         Err(_) => { return Ok(null); }
     };

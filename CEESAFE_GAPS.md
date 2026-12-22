@@ -26,3 +26,11 @@ Found while writing ceessh, with ceesafec 0.95.118.
     between them. In use here: the number of `read` tells which it is (`unix/src/rights.cee`).
 11. **`@cfg` is refused on C constants and structs** (N0290), so a constant that one system's headers lack cannot be named at
     all. In use here: only constants that every Unix has, and sums for the rest (`unix/src/records.cee`).
+12. **One declaration for a C name, whatever the system.** `umask`, `poll`, `clock_gettime`, `initgroups` and `setgroups`
+    take other integer types on macOS than on Linux, and two `@cfg` declarations of one name are N0201. In use here: a C
+    file with one set of types (`unix/c/system.c`).
+13. **A `@repr(C)` struct whose only field is an array**, made with a repeated value (`Modes { words: [0u32; 32] }`), becomes
+    C that does not compile: "field designator cannot initialize a non-struct". In use here: a second field
+    (`unix/src/terminal.cee`).
+14. **`ceesafec build --arch x86_64` on an ARM Mac** writes the C for that processor and compiles it for the machine's own.
+    In use here: `--cflag -arch --cflag x86_64` (`install/macos/build.sh`).

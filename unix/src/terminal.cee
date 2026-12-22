@@ -56,17 +56,33 @@ extern "C" {
     fn tcsetattr(fd: i32, when: i32, from: *termios) -> i32;
 }
 
-/// The start of Linux's `struct termios`, the same in glibc and musl. (CeeSafe takes no `target.` condition on an
-/// imported struct's fields, so the header's own struct cannot be used while other systems lay theirs out otherwise.)
+/// `struct termios`, as words of four bytes, with room for either system's: four words of flags (of eight bytes on macOS,
+/// whose low half holds every flag there is), then the keys. (CeeSafe takes no `target.` condition on a struct or on an
+/// imported struct's fields.) The machines are little-endian.
 @repr(C)
-struct LinuxTermios {
-    input: u32;
-    output: u32;
-    control: u32;
-    local: u32;
-    line: u8;
-    keys: [u8; 32];
-    rest: [u8; 63];
+struct Modes {
+    words: [u32; 31];
+    last: u32;
+}
+
+/// From one word of flags to the next, and the byte where the keys start.
+fn flagsStep() -> usize => if (onLinux()) 1 else 2;
+fn keysAt() -> usize => if (onLinux()) 17 else 32;
+/// A key that does nothing.
+fn noKey() -> u32 => if (onLinux()) 0 else 255;
+
+impl Modes {
+    /// Sets or clears `flags` in the word `which`: 0 for input, 1 for output, 2 for control and 3 for local ones.
+    fn set(borrow mut this, which: usize, flags: u32, on: bool) {
+        let i = which * flagsStep();
+        this.words[i] = if (on) this.words[i] | flags else this.words[i] & ~flags;
+    }
+
+    fn setKey(borrow mut this, key: usize, value: u32) {
+        let at = keysAt() + key;
+        let shift = truncate<u32>(at % 4 * 8);
+        this.words[at / 4] = (this.words[at / 4] & ~(0xFFu32 << shift)) | ((value & 0xFF) << shift);
+    }
 }
 
 /// A terminal's two ends: ours, and the one the user's programs have.
@@ -113,105 +129,95 @@ fn setWindow(fd: i32, columns: u32, rows: u32, width: u32, height: u32) {
 }
 
 /// Applies the client's terminal modes (RFC 4254 §8): pairs of a code and a number, up to code 0.
-/// Safety: `LinuxTermios` begins as Linux's struct does, and is longer than it (60 bytes).
+/// Safety: `Modes` begins as the system's struct does, and is longer than it (60 bytes on Linux, 72 on macOS).
 fn setModes(fd: i32, modes: Slice<u8>) {
-    if (cfg("target.linux")) {
-        var t = LinuxTermios {
-            input: 0,
-            output: 0,
-            control: 0,
-            local: 0,
-            line: 0,
-            keys: [0u8; 32],
-            rest: [0u8; 63],
-        };
-        if (unsafe { tcgetattr(fd, borrow mut t as *mut LinuxTermios as *mut termios) } != 0) {
-            return;
-        }
-        var at: usize = 0;
-        while (at + 5 <= modes.length) {
-            let code = modes[at];
-            let value = modes.readBE<u32>(at + 1);
-            if (code == 0 || code >= 160) {
-                break;
-            }
-            at += 5;
-            let key: usize? = match (code) {
-                1 => Some(VINTR),
-                2 => Some(VQUIT),
-                3 => Some(VERASE),
-                4 => Some(VKILL),
-                5 => Some(VEOF),
-                6 => Some(VEOL),
-                7 => Some(VEOL2),
-                8 => Some(VSTART),
-                9 => Some(VSTOP),
-                10 => Some(VSUSP),
-                12 => Some(VREPRINT),
-                13 => Some(VWERASE),
-                14 => Some(VLNEXT),
-                18 => Some(VDISCARD),
-                _ => null,
-            };
-            match (key) {
-                Some(k) => {
-                    // 255 is "no such key" (RFC 4254 §8); 0 is that on Linux.
-                    t.keys[k] = if (value == 255) 0 else truncate<u8>(value);
-                    continue;
-                }
-                null => {}
-            }
-            let on = value != 0;
-            let input: u32 = match (code) {
-                30 => IGNPAR,
-                31 => PARMRK,
-                32 => INPCK,
-                33 => ISTRIP,
-                34 => INLCR,
-                35 => IGNCR,
-                36 => ICRNL,
-                38 => IXON,
-                39 => IXANY,
-                40 => IXOFF,
-                41 => IMAXBEL,
-                42 => 0o040000, // IUTF8
-                _ => 0,
-            };
-            let local: u32 = match (code) {
-                50 => ISIG,
-                51 => ICANON,
-                53 => ECHO,
-                54 => ECHOE,
-                55 => ECHOK,
-                56 => ECHONL,
-                57 => NOFLSH,
-                58 => TOSTOP,
-                59 => IEXTEN,
-                60 => ECHOCTL,
-                61 => ECHOKE,
-                62 => PENDIN,
-                _ => 0,
-            };
-            let output: u32 = match (code) {
-                70 => OPOST,
-                72 => ONLCR,
-                73 => OCRNL,
-                74 => ONOCR,
-                75 => ONLRET,
-                _ => 0,
-            };
-            let control: u32 = match (code) {
-                90 => CS7,
-                91 => CS8,
-                92 => PARENB,
-                93 => PARODD,
-                _ => 0,
-            };
-            t.input = if (on) t.input | input else t.input & ~input;
-            t.local = if (on) t.local | local else t.local & ~local;
-            t.output = if (on) t.output | output else t.output & ~output;
-            t.control = if (on) t.control | control else t.control & ~control;
-        }
-        unsafe { tcsetattr(fd, TCSANOW, borrow t as *LinuxTermios as *termios); }
+    var t = Modes { words: [0u32; 31], last: 0 };
+    if (unsafe { tcgetattr(fd, borrow mut t as *mut Modes as *mut termios) } != 0) {
+        return;
     }
+    var at: usize = 0;
+    while (at + 5 <= modes.length) {
+        let code = modes[at];
+        let value = modes.readBE<u32>(at + 1);
+        if (code == 0 || code >= 160) {
+            break;
+        }
+        at += 5;
+        let key: usize? = match (code) {
+            1 => Some(VINTR),
+            2 => Some(VQUIT),
+            3 => Some(VERASE),
+            4 => Some(VKILL),
+            5 => Some(VEOF),
+            6 => Some(VEOL),
+            7 => Some(VEOL2),
+            8 => Some(VSTART),
+            9 => Some(VSTOP),
+            10 => Some(VSUSP),
+            12 => Some(VREPRINT),
+            13 => Some(VWERASE),
+            14 => Some(VLNEXT),
+            18 => Some(VDISCARD),
+            _ => null,
+        };
+        match (key) {
+            Some(k) => {
+                // 255 is "no such key" (RFC 4254 §8).
+                t.setKey(k, if (value == 255) noKey() else value);
+                continue;
+            }
+            null => {}
+        }
+        let on = value != 0;
+        let input: u32 = match (code) {
+            30 => IGNPAR,
+            31 => PARMRK,
+            32 => INPCK,
+            33 => ISTRIP,
+            34 => INLCR,
+            35 => IGNCR,
+            36 => ICRNL,
+            38 => IXON,
+            39 => IXANY,
+            40 => IXOFF,
+            41 => IMAXBEL,
+            42 => 0o040000, // IUTF8
+            _ => 0,
+        };
+        let local: u32 = match (code) {
+            50 => ISIG,
+            51 => ICANON,
+            53 => ECHO,
+            54 => ECHOE,
+            55 => ECHOK,
+            56 => ECHONL,
+            57 => NOFLSH,
+            58 => TOSTOP,
+            59 => IEXTEN,
+            60 => ECHOCTL,
+            61 => ECHOKE,
+            62 => PENDIN,
+            _ => 0,
+        };
+        let output: u32 = match (code) {
+            70 => OPOST,
+            72 => ONLCR,
+            73 => OCRNL,
+            74 => ONOCR,
+            75 => ONLRET,
+            _ => 0,
+        };
+        let control: u32 = match (code) {
+            90 => CS7,
+            91 => CS8,
+            92 => PARENB,
+            93 => PARODD,
+            _ => 0,
+        };
+        t.set(0, input, on);
+        t.set(1, output, on);
+        t.set(2, control, on);
+        t.set(3, local, on);
+    }
+    unsafe { tcsetattr(fd, TCSANOW, borrow t as *Modes as *termios); }
 }

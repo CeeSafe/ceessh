@@ -216,6 +216,10 @@ def environment(bed):
 @check
 def clean_descriptors(bed):
     # The program gets its three streams and nothing else of the server's.
+    if sys.platform == "darwin":
+        here = subprocess.run(["/bin/sh", "-c", "ls /dev/fd"], stdin=subprocess.DEVNULL, capture_output=True).stdout
+        same(bed.ssh("/bin/sh -c 'ls /dev/fd'").stdout, here)
+        return
     r = bed.ssh("ls -l /proc/self/fd | wc -l")
     same(r.stdout.strip(), b"5")  # a total line, 0, 1, 2 and ls's own
 
@@ -265,7 +269,7 @@ def terminal(bed):
                       [b"stty size; tty; echo T=$TERM; stty -a | grep -o 'intr = [^;]*'\n", b"sleep 100\n", b"\x03", b"echo after\n",
                        b"exit 5\n"])
     text = out[0].decode(errors="replace")
-    for part in ("33 101", "/dev/pts/", "T=vt220", "intr = ^C", "after"):
+    for part in ("33 101", "/dev/ttys" if sys.platform == "darwin" else "/dev/pts/", "T=vt220", "intr = ^C", "after"):
         assert part in text, (part, text)
     assert out[1] == 5, out
 

@@ -447,8 +447,8 @@ fn openPath(path: StringView, mask: u32) -> Fd? {
         return null;
     }
     let fd = Fd.own(n);
-    let before = unsafe { umask(mask) };
+    let before = unsafe { ceessh_umask(mask) };
     let good = unsafe { bind(n, a.ptr(), a.length()) } == 0 && unsafe { listen(n, 128) } == 0;
-    unsafe { umask(before); }
+    unsafe { ceessh_umask(before); }
     return if (good) Some(fd) else null;
 }

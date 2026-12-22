@@ -40,13 +40,9 @@ struct Account {
         ids.resize(1024, 0);
         var count: i32 = 1024;
         let name = CText.of(this.name.view());
-        if (cfg("target.linux")) {
-            let at = ids.viewMut().ptr;
-            if (unsafe { getgrouplist(name.ptr(), this.group, at, borrow mut count as *mut i32) } < 0) {
-                return out;
-            }
-        } else {
-            count = 0; // the other systems' call comes with their port
+        let at = ids.viewMut().ptr;
+        if (unsafe { ceessh_getgrouplist(name.ptr(), this.group, at, borrow mut count as *mut i32) } < 0) {
+            return out;
         }
         for (i in 0usize..saturatingTruncate<usize>(count)) {
             let g = unsafe { getgrgid(ids[i]) };
@@ -113,11 +109,9 @@ struct Account {
     /// Acts as this account until `restoreRoot`: for reading its files.
     /// Safety: the calls take numbers, and the name lives through its call.
     fn assume(borrow this) -> bool {
-        if (cfg("target.linux")) {
-            let c = CText.of(this.name.view());
-            if (unsafe { initgroups(c.ptr(), this.group) } != 0) {
-                return false;
-            }
+        let c = CText.of(this.name.view());
+        if (unsafe { ceessh_initgroups(c.ptr(), this.group) } != 0) {
+            return false;
         }
         if (unsafe { setegid(this.group) } != 0) {
             restoreRoot();
@@ -136,13 +130,10 @@ struct Account {
         if (effectiveUser() != 0) {
             return effectiveUser() == this.user;
         }
-        if (cfg("target.linux")) {
-            let c = CText.of(this.name.view());
-            if (unsafe { initgroups(c.ptr(), this.group) } != 0) {
-                return false;
-            }
-        } else {
-            return false; // the other systems' group call comes with their port
+        let c = CText.of(this.name.view());
+        unsafe { ceessh_name_session(c.ptr()); }
+        if (unsafe { ceessh_initgroups(c.ptr(), this.group) } != 0) {
+            return false;
         }
         if (unsafe { setgid(this.group) } != 0 || unsafe { setuid(this.user) } != 0) {
             return false;
@@ -175,12 +166,9 @@ fn effectiveUser() -> u32 => unsafe { geteuid() };
 /// Root again, after `assume`. A process that cannot go back must not go on.
 /// Safety: the calls take numbers, and the name lives through its call.
 fn restoreRoot() {
+    let ids = unsafe { seteuid(0) } == 0 && unsafe { setegid(0) } == 0;
     let c = CText.of("root");
-    var good = unsafe { seteuid(0) } == 0 && unsafe { setegid(0) } == 0;
-    if (cfg("target.linux")) {
-        good = good && unsafe { initgroups(c.ptr(), 0) } == 0;
-    }
-    if (!good) {
+    if (!ids || unsafe { ceessh_initgroups(c.ptr(), 0) } != 0) {
         logLine("cannot restore privileges");
         Process.exit(255);
     }

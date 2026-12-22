@@ -44,7 +44,9 @@ struct Message {
     fds: Vector<Fd>;
 }
 
-/// `struct msghdr` as Linux has it on 64-bit machines.
+/// (`c/system.c` has the C compiler check these layouts.) `struct msghdr` as Linux has it on 64-bit machines. macOS's has four bytes for the lengths and the count: what is
+/// written here is right for both, for all of these are small and the machines are little-endian. There the flags come
+/// after the control data's length, in what is the length's high half here.
 @repr(C)
 struct MessageHeader {
     name: *mut void;
@@ -63,16 +65,49 @@ struct BufferPart {
     length: usize;
 }
 
-/// `struct cmsghdr` and room for `MAX_FDS` descriptors.
+/// `struct cmsghdr` and room for `MAX_FDS` descriptors. On Linux the length has the first eight bytes, and the level and
+/// the kind come next; on macOS it has four, and the level is in the other half of `head`.
 @repr(C)
 struct ControlMessage {
-    length: usize;
-    level: i32;
-    kind: i32;
-    fds: [i32; 4];
+    head: u64;
+    rest: [i32; 6];
 }
 
 const MAX_FDS: usize = 4;
+/// The bytes before the descriptors, and the descriptors' place in `rest`.
+fn controlHead() -> usize => if (onLinux()) 16 else 12;
+fn fdsAt() -> usize => if (onLinux()) 2 else 1;
+/// What the control data's length is rounded up to.
+fn controlStep() -> usize => if (onLinux()) 8 else 4;
+
+impl ControlMessage {
+    fn of(fds: Slice<i32>) -> ControlMessage {
+        var c = ControlMessage { head: (controlHead() + 4 * fds.length) as u64, rest: [0i32; 6] };
+        if (cfg("target.linux")) {
+            c.rest[0] = SOL_SOCKET;
+        } else {
+            c.head |= (truncate<u32>(SOL_SOCKET) as u64) << 32;
+        }
+        c.rest[fdsAt() - 1] = SCM_RIGHTS;
+        c.rest[fdsAt()..fdsAt() + fds.length].copyFrom(fds);
+        return c;
+    }
+
+    /// The descriptors in the first `length` bytes, which the kernel wrote.
+    fn descriptors(borrow this, length: usize) -> Slice<i32> {
+        let none = this.rest[..0];
+        if (length < controlHead()) {
+            return none;
+        }
+        let low = (this.head & 0xFFFFFFFF) as usize;
+        let level = if (onLinux()) this.rest[0] else truncate<i32>(truncate<u32>(this.head >> 32));
+        if (level != SOL_SOCKET || this.rest[fdsAt() - 1] != SCM_RIGHTS || low <= controlHead()) {
+            return none;
+        }
+        let count = ((low - controlHead()) / 4).min(MAX_FDS);
+        return this.rest[fdsAt()..fdsAt() + count];
+    }
+}
 
 @header("sys/socket.h", "sys/uio.h")
 extern "C" {
@@ -80,12 +115,8 @@ extern "C" {
     const AF_UNIX: i32;
     const SCM_RIGHTS: i32;
     const MSG_NOSIGNAL: i32;
-    @cvalue("sizeof(struct msghdr)")
-    const MSGHDR_SIZE: usize = 56;
     @cvalue("sizeof(struct iovec)")
     const IOVEC_SIZE: usize = 16;
-    @cvalue("CMSG_LEN(16)")
-    const CONTROL_SIZE: usize = 32;
     fn socketpair(family: i32, kind: i32, protocol: i32, into: *mut i32) -> i32;
     fn sendmsg(fd: i32, message: *msghdr, flags: i32) -> isize;
     fn recvmsg(fd: i32, message: *mut msghdr, flags: i32) -> isize;
@@ -125,13 +156,8 @@ struct Link {
         bytes.push(kind);
         bytes.push(truncate<u8>(fds.length));
         bytes.extend(body);
-        var control = ControlMessage {
-            length: 16 + 4 * fds.length,
-            level: SOL_SOCKET,
-            kind: SCM_RIGHTS,
-            fds: [0i32; MAX_FDS],
-        };
-        control.fds[..fds.length].copyFrom(fds);
+        var control = ControlMessage.of(fds);
+        let controlLength = controlHead() + (4 * fds.length + controlStep() - 1) / controlStep() * controlStep();
         var at: usize = 0;
         while (at < bytes.length) {
             let rest = bytes[at..];
@@ -143,7 +169,7 @@ struct Link {
                 parts: borrow mut part as *mut BufferPart,
                 partCount: 1,
                 control: if (withFds) borrow mut control as *mut ControlMessage as *mut void else 0 as *mut void,
-                controlLength: if (withFds) 16 + (4 * fds.length + 7) / 8 * 8 else 0,
+                controlLength: if (withFds) controlLength else 0,
                 flags: 0,
             };
             let n = unsafe { sendmsg(this.fd.n, borrow header as *MessageHeader as *msghdr, MSG_NOSIGNAL) };
@@ -188,7 +214,7 @@ struct Link {
     fn fill(borrow mut this) {
         var chunk = [0u8; 16384];
         loop {
-            var control = ControlMessage { length: 0, level: 0, kind: 0, fds: [-1i32; MAX_FDS] };
+            var control = ControlMessage { head: 0, rest: [-1i32; 6] };
             var part = BufferPart { at: borrow mut chunk[0] as *mut u8 as *mut void, length: 16384 };
             var header = MessageHeader {
                 name: 0 as *mut void,
@@ -196,7 +222,7 @@ struct Link {
                 parts: borrow mut part as *mut BufferPart,
                 partCount: 1,
                 control: borrow mut control as *mut ControlMessage as *mut void,
-                controlLength: 32,
+                controlLength: controlHead() + 4 * MAX_FDS,
                 flags: 0,
             };
             let n = unsafe { recvmsg(this.fd.n, borrow mut header as *mut MessageHeader as *mut msghdr, 0) };
@@ -207,11 +233,8 @@ struct Link {
                 }
                 Transfer.Moved(count) => {
                     this.input.extend(chunk[..count]);
-                    if (header.controlLength >= 16 && control.level == SOL_SOCKET && control.kind == SCM_RIGHTS &&
-                        control.length > 16) {
-                        for (i in 0..(control.length - 16) / 4) {
-                            if (i < MAX_FDS && control.fds[i] >= 0) { this.arrived.push(Fd.own(control.fds[i])); }
-                        }
+                    for (d in control.descriptors(header.controlLength & 0xFFFFFFFF)) {
+                        if (d >= 0) { this.arrived.push(Fd.own(d)); }
                     }
                 }
                 Transfer.Later => { return; }

@@ -67,7 +67,7 @@ fn main() {
     if (inside && mode == "-U") {
         runUser(o.source);
     }
-    let config = match (Config.from(o.source, null)) {
+    let config = match (configFor(o.source, null)) {
         Ok(c) => c,
         Err(e) => { die(e.text().view()); }
     };
@@ -266,7 +266,7 @@ fn showConfig(o: borrow Options, config: borrow Config) {
             }
         }
     }
-    match (Config.from(o.source, Some(borrow peer))) {
+    match (configFor(o.source, Some(borrow peer))) {
         Ok(c) => { Console.write(c.show()); }
         Err(e) => { die(e.text().view()); }
     }

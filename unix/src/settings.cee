@@ -52,6 +52,15 @@ fn under(folder: StringView, name: StringView) -> String {
     return out;
 }
 
+/// The configuration for `peer`, or outside every `Match` for null, with this system's usual host keys.
+fn configFor(source: borrow ConfigSource, peer: (borrow Peer)?) -> Result<Config, ConfigError> {
+    var c = Config.from(source, peer)?;
+    c.initial("hostkey", [
+        "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_rsa_key",
+    ][..]);
+    return Ok(c);
+}
+
 /// The host keys that can be used, one for each type, with their certificates. The usual files need not all be there; the
 /// ones the configuration names should.
 fn loadKeys(config: borrow Config) -> HostKeys {

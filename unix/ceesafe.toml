@@ -4,6 +4,11 @@ version = "0.1.0"
 kind = "executable"
 ceesafec = ">=0.95.118"
 out-of-memory = "panic"
+c = ["c/system.c"]
+
+# Passwords there are PAM's to check.
+[target.macos]
+links = ["pam"]
 
 [dependencies]
 ceessh = { path = ".." }
