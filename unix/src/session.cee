@@ -66,13 +66,15 @@ struct Start<region r> {
     account: borrow(r) Account;
     /// Null for a login shell.
     command: StringView<r>?;
+    /// `command` is this program's own SFTP server and its options, not one for the shell.
+    sftp: bool;
     client: borrow(r) Endpoint;
     server: borrow(r) Endpoint;
 }
 
 const DEFAULT_PATH: StringView = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// Starts the user's shell, for a command or to log in, with the session's terminal or with pipes.
+/// Starts the user's shell, for a command or to log in, or the SFTP server, with the session's terminal or with pipes.
 /// Safety: everything the child uses is made before `fork`; this process has one thread, so the child may use its
 /// copy of the memory. The arrays for `execve` live until it, or until the parent's return.
 fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
@@ -112,11 +114,23 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
         null => shell,
     };
     var arguments = CTexts.create();
+    // The SFTP server is this program started again: the new process has nothing of the connection's, the host keys
+    // least of all.
+    var program = String.from(shell);
     match (start.command) {
         Some(c) => {
-            arguments.add(base);
-            arguments.add("-c");
-            arguments.add(c);
+            if (start.sftp) {
+                program = programPath();
+                arguments.add("ceesshd");
+                arguments.add("-S");
+                for (word in c.split(" ")) {
+                    if (word.length > 0) { arguments.add(word); }
+                }
+            } else {
+                arguments.add(base);
+                arguments.add("-c");
+                arguments.add(c);
+            }
         }
         null => {
             // A leading `-` makes it a login shell.
@@ -125,7 +139,7 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
             arguments.add(login.view());
         }
     }
-    let path = CText.of(shell);
+    let path = CText.of(program.view());
     let home = CText.of(account.home.view());
     let root = CText.of("/");
     let argv = arguments.ptr();

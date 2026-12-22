@@ -90,8 +90,9 @@ Each stage ends with something that runs and is tested against stock clients.
 **Sessions**
 - [x] Shell, command, subsystem, terminal with modes and window size, environment (`AcceptEnv`), signals, exit
   status, several sessions on one connection [1]
-- [ ] SFTP version 3 with `posix-rename`, `statvfs`, `hardlink`, `fsync`, `lsetstat`, `limits`, `expand-path`,
-  `copy-data`, `home-directory`, `users-groups-by-id` [2]; `internal-sftp` with `ChrootDirectory` [6]
+- [x] SFTP version 3 with `posix-rename`, `statvfs`, `hardlink`, `fsync`, `lsetstat`, `limits`, `expand-path`,
+  `copy-data`, `home-directory`, `users-groups-by-id`; `internal-sftp` with `-R`, `-d` and `-u` [2]
+- [ ] `internal-sftp` with `ChrootDirectory` [6], its log of transfers (`-f`, `-l`) [5], `-P` and `-p` [9]
 - [ ] `ForceCommand`, `PermitTTY`, `PermitUserRC`, `Banner`, message of the day [5]; last login and login records [9]
 
 **Forwarding** [7]

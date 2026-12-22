@@ -487,9 +487,23 @@ impl Connection {
             }
             command = Some(forced);
         }
+        // `internal-sftp`, with options or none, is the server in this program.
+        var sftp = false;
+        match (command) {
+            Some(c) => {
+                let words = c.splitOnce(" ");
+                let first = match (words) { Some(h) => h.left, null => c };
+                if (first == "internal-sftp") {
+                    sftp = true;
+                    command = Some(match (words) { Some(h) => h.right, null => "" });
+                }
+            }
+            null => {}
+        }
         let start = Start {
             account: this.account.asBorrow()!,
             command: command,
+            sftp: sftp,
             client: borrow this.client,
             server: borrow this.here,
         };

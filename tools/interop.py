@@ -65,7 +65,8 @@ HostKey {self.dir}/host_p384
 AuthorizedKeysFile {self.dir}/keys
 StrictModes no
 MaxAuthTries 4
-Subsystem sftp {sftp_server()}
+Subsystem sftp internal-sftp
+Subsystem external {sftp_server()}
 AcceptEnv LANG TEST_*
 {extra}""")
         self.log = open(self.dir / "log", "wb")
@@ -295,8 +296,6 @@ def several_sessions(bed):
 
 @check
 def scp_and_sftp(bed):
-    if sftp_server() == "/nonexistent":
-        raise Skip("no sftp-server")
     with tempfile.TemporaryDirectory() as d:
         data = os.urandom(3_000_000)
         Path(d, "a").write_bytes(data)
@@ -308,7 +307,28 @@ def scp_and_sftp(bed):
         assert Path(d, "e").read_bytes() == data
         run(["sftp", *o, "-b", "-", f"{me()}@127.0.0.1"], input=f"rename {d}/b {d}/f\nls {d}\n".encode())
         assert Path(d, "f").exists()
+        # A folder, with modes and times, and a file taken up where it stopped.
+        tree = Path(d, "tree/deep/er")
+        tree.mkdir(parents=True)
+        for i in range(300):
+            (tree / f"n{i}").write_bytes(b"x" * i)
+        os.chmod(tree / "n1", 0o751)
+        os.utime(tree / "n2", (1_000_000_000, 1_000_000_001))
+        run(["scp", "-pr", *o, f"{d}/tree", f"{me()}@127.0.0.1:{d}/copy"])
+        run(["diff", "-r", f"{d}/tree", f"{d}/copy"])
+        assert Path(d, "copy/deep/er/n1").stat().st_mode & 0o777 == 0o751
+        assert Path(d, "copy/deep/er/n2").stat().st_mtime == 1_000_000_001
+        Path(d, "part").write_bytes(data[:1_000_000])
+        run(["sftp", *o, "-b", "-", f"{me()}@127.0.0.1"], input=f"reput {d}/a {d}/part\ndf {d}\ncp {d}/a {d}/cp\n".encode())
+        assert Path(d, "part").read_bytes() == data == Path(d, "cp").read_bytes()
 
+
+@check
+def external_sftp_server(bed):
+    if sftp_server() == "/nonexistent":
+        raise Skip("no sftp-server")
+    r = run(["sftp", *bed.options(), "-P", str(bed.port), "-s", "external", "-b", "-", f"{me()}@127.0.0.1"], input=b"pwd\n")
+    assert b"Remote working directory" in r.stdout
 
 @check
 def forwarding_refused(bed):

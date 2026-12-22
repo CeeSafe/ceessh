@@ -1,0 +1,100 @@
+// The SFTP server on standard input and output: `internal-sftp`, and `ceesshd -S` in place of `sftp-server`.
+
+import ceessh;
+
+/// What the account database calls a user; empty if it does not know.
+/// Safety: the record is the C library's, valid until the next call; its text is copied at once.
+fn userName(id: u32) -> String {
+    let p = unsafe { getpwuid(id) };
+    return if (p.isNull()) String.create() else unsafe { copyText(Ptr.toBorrow(p).pw_name) };
+}
+
+/// Safety: as `userName`.
+fn groupName(id: u32) -> String {
+    let p = unsafe { getgrgid(id) };
+    return if (p.isNull()) String.create() else unsafe { copyText(Ptr.toBorrow(p).gr_name) };
+}
+
+/// Safety: `Account.from` copies the record at once.
+fn homeOf(name: StringView) -> String? {
+    let a = if (name.length == 0) unsafe { Account.from(getpwuid(geteuid())) } else Account.named(name);
+    return match (a) {
+        Some(found) => Some(found.home),
+        null => null,
+    };
+}
+
+/// Safety: `umask` and `signal` take and give plain values, and the path lives through `chdir`.
+fn serveSftp() -> never {
+    var readOnly = false;
+    var i: usize = 2;
+    while (i < Process.argumentCount()) {
+        let option = Process.argument(i) ?? { usage(); };
+        i += 1;
+        if (option == "-R") {
+            readOnly = true;
+            continue;
+        }
+        let value = Process.argument(i) ?? { usage(); };
+        i += 1;
+        match (option) {
+            "-d" => {
+                let home = homeOf("") ?? String.create();
+                let c = CText.of(if (value == "%d") home.view() else value);
+                if (unsafe { chdir(c.ptr()) } != 0) { die("the start directory cannot be opened"); }
+            }
+            "-u" => {
+                let mask = value.parseIntRadix<u32>(8) ?? { die("-u needs an octal number"); };
+                unsafe { umask(mask & 0o777); }
+            }
+            // OpenSSH's logging options. This server writes no log of transfers yet (docs/PLAN.md, stage 5).
+            "-f" | "-l" => {}
+            _ => { usage(); }
+        }
+    }
+    unsafe { signal(SIGPIPE, ignoreSignal()); }
+    var server = SftpServer.create(SftpAccounts { userName: userName, groupName: groupName, home: homeOf }, readOnly);
+    let input = Fd { n: 0 };
+    let output = Fd { n: 1 };
+    var chunk = Vector<u8>.create();
+    chunk.resize(256 * 1024, 0);
+    loop {
+        match (server.turn()) {
+            SftpTurn.Broken => { Process.exit(1); }
+            SftpTurn.Answered => { if (server.replies().length < 256 * 1024) { continue; } }
+            SftpTurn.Waiting => {}
+        }
+        if (server.replies().length > 0) {
+            if (!writeAll(output, server.replies())) {
+                Process.exit(1);
+            }
+            server.sent();
+            continue;
+        }
+        match (input.read(mut chunk[..])) {
+            Transfer.Moved(0) => { Process.exit(0); }
+            Transfer.Moved(n) => { server.receive(chunk[..n]); }
+            Transfer.Later => { waitOn(0, POLLIN); }
+            Transfer.Failed => { Process.exit(1); }
+        }
+    }
+}
+
+fn writeAll(to: borrow Fd, bytes: Slice<u8>) -> bool {
+    var at: usize = 0;
+    while (at < bytes.length) {
+        match (to.write(bytes[at..])) {
+            Transfer.Moved(n) => { at += n; }
+            Transfer.Later => { waitOn(to.n, POLLOUT); }
+            Transfer.Failed => { return false; }
+        }
+    }
+    return true;
+}
+
+/// Waits for a descriptor that may have been given to this program not to block.
+fn waitOn(fd: i32, event: i32) {
+    var one = Vector<PollEntry>.create();
+    one.push(PollEntry { fd: fd, events: truncate<i16>(event), ready: 0 });
+    waitFor(mut one, -1);
+}

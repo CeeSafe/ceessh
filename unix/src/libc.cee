@@ -29,6 +29,9 @@ extern "C" {
         pw_dir: *mut CChar;
         pw_shell: *mut CChar;
     }
+    struct group {
+        gr_name: *mut CChar;
+    }
     struct addrinfo {
         ai_flags: i32;
         ai_family: i32;
@@ -141,6 +144,8 @@ extern "C" {
     fn chdir(path: *CChar) -> i32;
     fn getpwnam(name: *CChar) -> *mut passwd;
     fn getpwuid(id: u32) -> *mut passwd;
+    fn getgrgid(id: u32) -> *mut group;
+    fn umask(mask: u32) -> u32;
     fn geteuid() -> u32;
     fn setgid(id: u32) -> i32;
     fn setuid(id: u32) -> i32;

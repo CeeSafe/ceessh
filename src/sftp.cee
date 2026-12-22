@@ -1,0 +1,960 @@
+// SFTP version 3 (draft-ietf-secsh-filexfer-02), the version OpenSSH speaks, with OpenSSH's extensions (its PROTOCOL,
+// §4). The server runs as the user, in a process of its own: what it may do is what the system lets that user do.
+// It takes requests from a buffer and leaves replies in one; the caller moves the bytes.
+
+const FXP_INIT: u8 = 1;
+const FXP_VERSION: u8 = 2;
+const FXP_OPEN: u8 = 3;
+const FXP_CLOSE: u8 = 4;
+const FXP_READ: u8 = 5;
+const FXP_WRITE: u8 = 6;
+const FXP_LSTAT: u8 = 7;
+const FXP_FSTAT: u8 = 8;
+const FXP_SETSTAT: u8 = 9;
+const FXP_FSETSTAT: u8 = 10;
+const FXP_OPENDIR: u8 = 11;
+const FXP_READDIR: u8 = 12;
+const FXP_REMOVE: u8 = 13;
+const FXP_MKDIR: u8 = 14;
+const FXP_RMDIR: u8 = 15;
+const FXP_REALPATH: u8 = 16;
+const FXP_STAT: u8 = 17;
+const FXP_RENAME: u8 = 18;
+const FXP_READLINK: u8 = 19;
+const FXP_SYMLINK: u8 = 20;
+const FXP_STATUS: u8 = 101;
+const FXP_HANDLE: u8 = 102;
+const FXP_DATA: u8 = 103;
+const FXP_NAME: u8 = 104;
+const FXP_ATTRS: u8 = 105;
+const FXP_EXTENDED: u8 = 200;
+const FXP_EXTENDED_REPLY: u8 = 201;
+
+/// The longest message, and the most data in one, as OpenSSH's.
+const SFTP_MAX_MESSAGE: usize = 256 * 1024;
+const SFTP_MAX_DATA: usize = SFTP_MAX_MESSAGE - 1024;
+const SFTP_MAX_HANDLES: usize = 1024;
+
+const ATTR_SIZE: u32 = 1;
+const ATTR_OWNER: u32 = 2;
+const ATTR_PERMISSIONS: u32 = 4;
+const ATTR_TIMES: u32 = 8;
+const ATTR_EXTENDED: u32 = 0x80000000;
+
+/// The status codes of SSH_FXP_STATUS.
+@derive(Equal)
+enum SftpStatus {
+    Ok,
+    Eof,
+    NoSuchFile,
+    PermissionDenied,
+    Failure,
+    BadMessage,
+    Unsupported,
+}
+
+impl SftpStatus {
+    fn code(this) -> u32 => match (this) {
+        SftpStatus.Ok => 0,
+        SftpStatus.Eof => 1,
+        SftpStatus.NoSuchFile => 2,
+        SftpStatus.PermissionDenied => 3,
+        SftpStatus.Failure => 4,
+        SftpStatus.BadMessage => 5,
+        SftpStatus.Unsupported => 8,
+    };
+
+    fn text(this) -> StringView => match (this) {
+        SftpStatus.Ok => "Success",
+        SftpStatus.Eof => "End of file",
+        SftpStatus.NoSuchFile => "No such file",
+        SftpStatus.PermissionDenied => "Permission denied",
+        SftpStatus.Failure => "Failure",
+        SftpStatus.BadMessage => "Bad message",
+        SftpStatus.Unsupported => "Operation unsupported",
+    };
+}
+
+/// Why a request was not done.
+struct SftpFailure {
+    status: SftpStatus;
+}
+
+fn failed(e: IoError) -> SftpFailure => SftpFailure {
+    status: match (e) {
+        // As OpenSSH's: a loop of links and a handle not open for this lead nowhere either.
+        IoError.NotFound | IoError.NotDirectory | IoError.SymbolicLink | IoError.BadDescriptor => SftpStatus.NoSuchFile,
+        IoError.PermissionDenied => SftpStatus.PermissionDenied,
+        IoError.InvalidInput => SftpStatus.BadMessage,
+        IoError.Unsupported => SftpStatus.Unsupported,
+        _ => SftpStatus.Failure,
+    },
+};
+
+/// `r` with its error as an SFTP failure.
+fn io<T>(r: Result<T, IoError>) -> Result<T, SftpFailure> => match (r) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(failed(e)),
+};
+
+/// A field that is missing or malformed.
+fn field<T>(r: Result<T, SshError>) -> Result<T, SftpFailure> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(SftpFailure { status: SftpStatus.BadMessage }),
+};
+
+fn refused(status: SftpStatus) -> Result<void, SftpFailure> => Err(SftpFailure { status: status });
+
+/// The attributes a client gives (draft §5). Null for one it did not give.
+struct SftpAttributes {
+    size: u64?;
+    user: u32?;
+    group: u32?;
+    permissions: u32?;
+    accessed: u32?;
+    modified: u32?;
+
+    fn read(r: borrow mut Reader) -> Result<SftpAttributes, SshError> {
+        let flags = r.u32()?;
+        var a = SftpAttributes {
+            size: null,
+            user: null,
+            group: null,
+            permissions: null,
+            accessed: null,
+            modified: null,
+        };
+        if ((flags & ATTR_SIZE) != 0) {
+            a.size = Some(r.u64()?);
+        }
+        if ((flags & ATTR_OWNER) != 0) {
+            a.user = Some(r.u32()?);
+            a.group = Some(r.u32()?);
+        }
+        if ((flags & ATTR_PERMISSIONS) != 0) {
+            a.permissions = Some(r.u32()? & 0o7777);
+        }
+        if ((flags & ATTR_TIMES) != 0) {
+            a.accessed = Some(r.u32()?);
+            a.modified = Some(r.u32()?);
+        }
+        if ((flags & ATTR_EXTENDED) != 0) {
+            for (i in 0..r.u32()?) {
+                let _ = r.string()?;
+                let _ = r.string()?;
+            }
+        }
+        return Ok(a);
+    }
+}
+
+struct OpenFile {
+    file: File;
+    path: OsString;
+    /// Opened with SSH_FXF_APPEND: writes go to the end, whatever offset they name.
+    appends: bool;
+}
+
+struct OpenDirectory {
+    path: OsString;
+    entries: Vector<DirectoryEntry>;
+    at: usize;
+}
+
+enum SftpHandle {
+    File(OpenFile),
+    Directory(OpenDirectory),
+}
+
+/// What the server asks the system about accounts.
+public struct SftpAccounts {
+    /// The name of a user's, or a group's, number; empty for one without.
+    public userName: fn(u32) -> String;
+    public groupName: fn(u32) -> String;
+    /// The home directory of a user by name, or of this process's user for an empty one.
+    public home: fn(StringView) -> String?;
+}
+
+/// What a turn came to.
+public enum SftpTurn {
+    /// No whole request is left.
+    Waiting,
+    Answered,
+    /// The client broke the protocol: the session is over.
+    Broken,
+}
+
+public struct SftpServer {
+    accounts: SftpAccounts;
+    readOnly: bool;
+    input: Vector<u8>;
+    /// How much of `input` has been answered.
+    at: usize;
+    output: Vector<u8>;
+    handles: Vector<SftpHandle?>;
+    started: bool;
+}
+
+impl SftpServer {
+    public fn create(accounts: SftpAccounts, readOnly: bool) -> SftpServer => SftpServer {
+        accounts: accounts,
+        readOnly: readOnly,
+        input: Vector<u8>.create(),
+        at: 0,
+        output: Vector<u8>.create(),
+        handles: Vector<SftpHandle?>.create(),
+        started: false,
+    };
+
+    /// The replies to send; the caller empties them with `sent`.
+    public fn replies(borrow this) -> Slice<u8> => this.output.view();
+
+    public fn sent(borrow mut this) {
+        this.output.clear();
+    }
+
+    /// Takes what the client sent; `turn` answers it.
+    public fn receive(borrow mut this, bytes: Slice<u8>) {
+        let left = this.input.length - this.at;
+        this.input.copyWithin(this.at, 0, left);
+        this.input.truncate(left);
+        this.at = 0;
+        this.input.extend(bytes);
+    }
+
+    /// Answers one request, if a whole one is there. One at a time, so that the caller can send the replies on before
+    /// a short run of requests has asked for more than there is memory.
+    public fn turn(borrow mut this) -> SftpTurn {
+        if (this.input.length - this.at < 4) {
+            return SftpTurn.Waiting;
+        }
+        let length = this.input.view().readBE<u32>(this.at) as usize;
+        if (length < 1 || length > SFTP_MAX_MESSAGE) {
+            return SftpTurn.Broken;
+        }
+        let from = this.at + 4;
+        if (this.input.length - from < length) {
+            return SftpTurn.Waiting;
+        }
+        var message = Vector<u8>.create();
+        message.extend(this.input[from..from + length]);
+        this.at = from + length;
+        return if (this.request(message.view())) SftpTurn.Answered else SftpTurn.Broken;
+    }
+
+    fn request(borrow mut this, message: Slice<u8>) -> bool {
+        var r = Reader.of(message);
+        let kind = message[0];
+        let _ = r.byte();
+        if (!this.started) {
+            if (kind != FXP_INIT || r.u32().isErr()) {
+                return false;
+            }
+            this.started = true;
+            this.version();
+            return true;
+        }
+        let Ok(id) = r.u32() else { return false; };
+        match (this.perform(kind, id, mut r)) {
+            Ok() => {}
+            Err(f) => { this.status(id, f.status); }
+        }
+        return true;
+    }
+
+    fn version(borrow mut this) {
+        var m = Vector<u8>.create();
+        m.push(FXP_VERSION);
+        m.pushBE(3u32);
+        for (pair in [
+            "posix-rename@openssh.com=1", "statvfs@openssh.com=2", "fstatvfs@openssh.com=2", "hardlink@openssh.com=1",
+            "fsync@openssh.com=1", "lsetstat@openssh.com=1", "limits@openssh.com=1", "expand-path@openssh.com=1",
+            "copy-data=1", "home-directory=1", "users-groups-by-id@openssh.com=1",
+        ]) {
+            let h = pair.splitOnce("=")!;
+            Wire.string(mut m, h.left.bytes());
+            Wire.string(mut m, h.right.bytes());
+        }
+        this.reply(m.view());
+    }
+
+    fn reply(borrow mut this, message: Slice<u8>) {
+        Wire.string(mut this.output, message);
+    }
+
+    fn status(borrow mut this, id: u32, status: SftpStatus) {
+        var m = Vector<u8>.create();
+        m.push(FXP_STATUS);
+        m.pushBE(id);
+        m.pushBE(status.code());
+        Wire.string(mut m, status.text().bytes());
+        Wire.string(mut m, "".bytes());
+        this.reply(m.view());
+    }
+
+    fn done(borrow mut this, id: u32) -> Result<void, SftpFailure> {
+        this.status(id, SftpStatus.Ok);
+        return Ok();
+    }
+
+    /// Does one request and replies to it; a failure is for the caller to reply with.
+    fn perform(borrow mut this, kind: u8, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        match (kind) {
+            FXP_OPEN => { return this.open(id, r); }
+            FXP_CLOSE => {
+                let i = this.handle(r)?;
+                this.handles[i] = null;
+                return this.done(id);
+            }
+            FXP_READ => { return this.read(id, r); }
+            FXP_WRITE => { return this.write(id, r); }
+            FXP_STAT | FXP_LSTAT => {
+                let path = pathIn(r)?;
+                let s = io(if (kind == FXP_STAT) File.status(path.view()) else File.linkStatus(path.view()))?;
+                var m = Vector<u8>.create();
+                m.push(FXP_ATTRS);
+                m.pushBE(id);
+                putAttributes(mut m, s);
+                this.reply(m.view());
+                return Ok();
+            }
+            FXP_FSTAT => {
+                let i = this.handle(r)?;
+                let s = match (this.handles[i].asBorrow()!) {
+                    SftpHandle.File(f) => io(FileMetadata.status(f.file))?,
+                    SftpHandle.Directory(d) => io(File.status(d.path.view()))?,
+                };
+                var m = Vector<u8>.create();
+                m.push(FXP_ATTRS);
+                m.pushBE(id);
+                putAttributes(mut m, s);
+                this.reply(m.view());
+                return Ok();
+            }
+            FXP_SETSTAT => {
+                let path = pathIn(r)?;
+                let a = field(SftpAttributes.read(r))?;
+                this.mayWrite()?;
+                setAttributes(path.view(), a, true)?;
+                return this.done(id);
+            }
+            FXP_FSETSTAT => {
+                let i = this.handle(r)?;
+                let a = field(SftpAttributes.read(r))?;
+                this.mayWrite()?;
+                match (this.handles[i].asBorrow()!) {
+                    SftpHandle.File(f) => { setFileAttributes(f, a)?; }
+                    SftpHandle.Directory(d) => { setAttributes(d.path.view(), a, true)?; }
+                }
+                return this.done(id);
+            }
+            FXP_OPENDIR => {
+                let path = pathIn(r)?;
+                let entries = io(Directory.entries(path.view()))?;
+                return this.give(id, SftpHandle.Directory(OpenDirectory { path: path, entries: entries, at: 0 }));
+            }
+            FXP_READDIR => { return this.readDirectory(id, r); }
+            FXP_REMOVE => {
+                let path = pathIn(r)?;
+                this.mayWrite()?;
+                io(File.remove(path.view()))?;
+                return this.done(id);
+            }
+            FXP_MKDIR => {
+                let path = pathIn(r)?;
+                let a = field(SftpAttributes.read(r))?;
+                this.mayWrite()?;
+                io(Directory.createWith(path.view(), (a.permissions ?? 0o777) & 0o777))?;
+                return this.done(id);
+            }
+            FXP_RMDIR => {
+                let path = pathIn(r)?;
+                this.mayWrite()?;
+                io(Directory.remove(path.view()))?;
+                return this.done(id);
+            }
+            FXP_REALPATH => {
+                let path = pathIn(r)?;
+                let real = io(realPath(path.view()))?;
+                return this.name(id, real.view());
+            }
+            FXP_RENAME => {
+                let from = pathIn(r)?;
+                let to = pathIn(r)?;
+                this.mayWrite()?;
+                renameWithoutReplacing(from.view(), to.view())?;
+                return this.done(id);
+            }
+            FXP_READLINK => {
+                let path = pathIn(r)?;
+                let target = io(File.readSymbolicLink(path.view()))?;
+                return this.name(id, target.view());
+            }
+            FXP_SYMLINK => {
+                // OpenSSH's order, which every client follows: what the link says, then where it is.
+                let target = pathIn(r)?;
+                let path = pathIn(r)?;
+                this.mayWrite()?;
+                io(File.createSymbolicLink(target.view(), path.view()))?;
+                return this.done(id);
+            }
+            FXP_EXTENDED => { return this.extended(id, r); }
+            _ => { return refused(SftpStatus.Unsupported); }
+        }
+    }
+
+    fn mayWrite(borrow this) -> Result<void, SftpFailure> =>
+        if (this.readOnly) refused(SftpStatus.PermissionDenied) else Ok();
+
+    /// A new handle, and the reply that names it.
+    fn give(borrow mut this, id: u32, handle: SftpHandle) -> Result<void, SftpFailure> {
+        var i: usize = 0;
+        while (i < this.handles.length && this.handles[i].isSome()) {
+            i += 1;
+        }
+        if (i >= SFTP_MAX_HANDLES) {
+            return refused(SftpStatus.Failure);
+        }
+        if (i == this.handles.length) {
+            this.handles.push(Some(handle));
+        } else {
+            this.handles[i] = Some(handle);
+        }
+        var name = [0u8; 4];
+        name[..].writeBE(0, truncate<u32>(i));
+        var m = Vector<u8>.create();
+        m.push(FXP_HANDLE);
+        m.pushBE(id);
+        Wire.string(mut m, name[..]);
+        this.reply(m.view());
+        return Ok();
+    }
+
+    /// The place of the open handle that a request names.
+    fn handle(borrow this, r: borrow mut Reader) -> Result<usize, SftpFailure> {
+        let name = field(r.string())?;
+        if (name.length != 4) {
+            return Err(SftpFailure { status: SftpStatus.Failure });
+        }
+        let i = name.readBE<u32>(0) as usize;
+        if (i >= this.handles.length || this.handles[i].isNull()) {
+            return Err(SftpFailure { status: SftpStatus.Failure });
+        }
+        return Ok(i);
+    }
+
+    fn openFile(borrow mut this, r: borrow mut Reader) -> Result<borrow mut OpenFile, SftpFailure> {
+        let i = this.handle(r)?;
+        return match (this.handles[i].asBorrowMut()!) {
+            SftpHandle.File(f) => Ok(f),
+            SftpHandle.Directory(_) => Err(SftpFailure { status: SftpStatus.Failure }),
+        };
+    }
+
+    /// SSH_FXP_NAME with one name.
+    fn name(borrow mut this, id: u32, path: OsStringView) -> Result<void, SftpFailure> {
+        var m = Vector<u8>.create();
+        m.push(FXP_NAME);
+        m.pushBE(id);
+        m.pushBE(1u32);
+        Wire.string(mut m, path.bytes());
+        Wire.string(mut m, path.bytes());
+        m.pushBE(0u32); // no attributes
+        this.reply(m.view());
+        return Ok();
+    }
+
+    fn open(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        let path = pathIn(r)?;
+        let flags = field(r.u32())?;
+        let a = field(SftpAttributes.read(r))?;
+        let reads = (flags & 1) != 0;
+        let writes = (flags & 2) != 0;
+        let appends = (flags & 4) != 0;
+        if (writes || appends || (flags & 0x38) != 0) {
+            this.mayWrite()?;
+        }
+        var o = OpenOptions.of();
+        if (reads || !writes) { o = o.read(); }
+        if (writes) { o = o.write(); }
+        if (writes && appends) { o = o.append(); }
+        if ((flags & 8) != 0) { o = o.create((a.permissions ?? 0o666) & 0o777); }
+        if ((flags & 0x10) != 0) { o = o.truncate(); }
+        if ((flags & 0x20) != 0) { o = o.exclusive(); }
+        let file = io(File.openWith(path.view(), o))?;
+        return this.give(id, SftpHandle.File(OpenFile { file: file, path: path, appends: appends }));
+    }
+
+    fn read(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        let f = this.openFile(r)?;
+        let offset = field(r.u64())?;
+        let asked = field(r.u32())? as usize;
+        let most = if (asked < SFTP_MAX_DATA) asked else SFTP_MAX_DATA;
+        // The reply is built in place, so that the data is copied once.
+        var m = Vector<u8>.create();
+        m.push(FXP_DATA);
+        m.pushBE(id);
+        m.pushBE(0u32);
+        m.resize(9 + most, 0);
+        let n = io(f.file.readAt(borrow mut m[9..], offset))?;
+        if (n == 0 && most > 0) {
+            return refused(SftpStatus.Eof);
+        }
+        m.truncate(9 + n);
+        m.writeBE(5, truncate<u32>(n));
+        this.reply(m.view());
+        return Ok();
+    }
+
+    fn write(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        let f = this.openFile(r)?;
+        let offset = field(r.u64())?;
+        let data = field(r.string())?;
+        if (f.appends) {
+            io(f.file.write(data))?;
+        } else {
+            io(f.file.writeAt(data, offset))?;
+        }
+        return this.done(id);
+    }
+
+    fn readDirectory(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        let i = this.handle(r)?;
+        let accounts = this.accounts;
+        let d = match (this.handles[i].asBorrowMut()!) {
+            SftpHandle.Directory(d) => d,
+            SftpHandle.File(_) => { return refused(SftpStatus.Failure); }
+        };
+        if (d.at >= d.entries.length + 2) {
+            return refused(SftpStatus.Eof);
+        }
+        var m = Vector<u8>.create();
+        m.push(FXP_NAME);
+        m.pushBE(id);
+        m.pushBE(0u32);
+        var count: u32 = 0;
+        // `.` and `..` first, then the entries; a hundred at a time.
+        while (d.at < d.entries.length + 2 && count < 100 && m.length < SFTP_MAX_DATA / 2) {
+            let name = match (d.at) {
+                0 => OsStringView.fromText("."),
+                1 => OsStringView.fromText(".."),
+                k => d.entries[k - 2].name.view(),
+            };
+            d.at += 1;
+            var path = d.path.clone();
+            path.appendByte('/');
+            path.appendBytes(name.bytes());
+            let Ok(s) = File.linkStatus(path.view()) else { continue; }; // removed since the directory was read
+            Wire.string(mut m, name.bytes());
+            Wire.string(mut m, longName(accounts, name, s).view());
+            putAttributes(mut m, s);
+            count += 1;
+        }
+        m.writeBE(5, count);
+        this.reply(m.view());
+        return Ok();
+    }
+
+    /// SSH_FXP_EXTENDED (draft §8): OpenSSH's extensions.
+    fn extended(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        match (field(r.text())?) {
+            "posix-rename@openssh.com" => {
+                let from = pathIn(r)?;
+                let to = pathIn(r)?;
+                this.mayWrite()?;
+                io(File.rename(from.view(), to.view()))?;
+                return this.done(id);
+            }
+            "statvfs@openssh.com" => {
+                let path = pathIn(r)?;
+                return this.volume(id, io(Directory.volume(path.view()))?);
+            }
+            "fstatvfs@openssh.com" => {
+                let i = this.handle(r)?;
+                let path = match (this.handles[i].asBorrow()!) {
+                    SftpHandle.File(f) => f.path.clone(),
+                    SftpHandle.Directory(d) => d.path.clone(),
+                };
+                return this.volume(id, io(Directory.volume(path.view()))?);
+            }
+            "hardlink@openssh.com" => {
+                let from = pathIn(r)?;
+                let to = pathIn(r)?;
+                this.mayWrite()?;
+                io(File.linkWith(from.view(), to.view(), PathOptions.of()))?;
+                return this.done(id);
+            }
+            "fsync@openssh.com" => {
+                let f = this.openFile(r)?;
+                io(f.file.syncAll())?;
+                return this.done(id);
+            }
+            "lsetstat@openssh.com" => {
+                let path = pathIn(r)?;
+                let a = field(SftpAttributes.read(r))?;
+                this.mayWrite()?;
+                setAttributes(path.view(), a, false)?;
+                return this.done(id);
+            }
+            "limits@openssh.com" => {
+                var m = Vector<u8>.create();
+                m.push(FXP_EXTENDED_REPLY);
+                m.pushBE(id);
+                m.pushBE(SFTP_MAX_MESSAGE as u64);
+                m.pushBE(SFTP_MAX_DATA as u64);
+                m.pushBE(SFTP_MAX_DATA as u64);
+                m.pushBE(SFTP_MAX_HANDLES as u64);
+                this.reply(m.view());
+                return Ok();
+            }
+            "expand-path@openssh.com" => {
+                let path = pathIn(r)?;
+                let whole = this.expandHome(path.view())?;
+                let real = io(realPath(whole.view()))?;
+                return this.name(id, real.view());
+            }
+            "home-directory" => {
+                let user = field(r.text())?;
+                let home = this.accounts.home(user) ?? { return refused(SftpStatus.Failure); };
+                let real = io(realPath(home.view()))?;
+                return this.name(id, real.view());
+            }
+            "copy-data" => { return this.copyData(id, r); }
+            "users-groups-by-id@openssh.com" => {
+                let users = field(r.string())?;
+                let groups = field(r.string())?;
+                var m = Vector<u8>.create();
+                m.push(FXP_EXTENDED_REPLY);
+                m.pushBE(id);
+                Wire.string(mut m, namesOf(users, this.accounts.userName).view());
+                Wire.string(mut m, namesOf(groups, this.accounts.groupName).view());
+                this.reply(m.view());
+                return Ok();
+            }
+            _ => { return refused(SftpStatus.Unsupported); }
+        }
+    }
+
+    fn volume(borrow mut this, id: u32, v: VolumeStatus) -> Result<void, SftpFailure> {
+        var m = Vector<u8>.create();
+        m.push(FXP_EXTENDED_REPLY);
+        m.pushBE(id);
+        for (n in [
+            v.blockSize, v.fragmentSize, v.blocks, v.freeBlocks, v.availableBlocks, v.files, v.freeFiles, v.freeFiles,
+            0u64, 0u64, v.nameMax,
+        ]) {
+            m.pushBE(n);
+        }
+        this.reply(m.view());
+        return Ok();
+    }
+
+    /// `~`, `~/x`, `~user` and `~user/x` as paths; another path as it is.
+    fn expandHome(borrow this, path: OsStringView) -> Result<OsString, SftpFailure> {
+        let b = path.bytes();
+        if (b.length == 0 || b[0] != '~') {
+            return Ok(path.toOsString());
+        }
+        let slash = b.indexOfByte('/') ?? b.length;
+        let user = StringView.fromUtf8(b[1..slash]) ?? { return Err(SftpFailure { status: SftpStatus.NoSuchFile }); };
+        let home = this.accounts.home(user) ?? { return Err(SftpFailure { status: SftpStatus.NoSuchFile }); };
+        var out = OsString.fromString(home);
+        out.appendBytes(b[slash..]);
+        return Ok(out);
+    }
+
+    fn copyData(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+        let from = this.handle(r)?;
+        var readAt = field(r.u64())?;
+        var left = field(r.u64())?;
+        let to = this.handle(r)?;
+        var writeAt = field(r.u64())?;
+        let whole = left == 0; // up to the end of the file
+        this.mayWrite()?;
+        if (from == to) {
+            return refused(SftpStatus.Failure);
+        }
+        var chunk = Vector<u8>.create();
+        chunk.resize(SFTP_MAX_DATA, 0);
+        while (whole || left > 0) {
+            let most = if (whole || left > SFTP_MAX_DATA as u64) SFTP_MAX_DATA else truncate<usize>(left);
+            let n = match (this.handles[from].asBorrowMut()!) {
+                SftpHandle.File(f) => io(f.file.readAt(borrow mut chunk[..most], readAt))?,
+                SftpHandle.Directory(_) => { return refused(SftpStatus.Failure); }
+            };
+            if (n == 0) {
+                break;
+            }
+            match (this.handles[to].asBorrowMut()!) {
+                SftpHandle.File(f) => {
+                    if (f.appends) {
+                        io(f.file.write(chunk[..n]))?;
+                    } else {
+                        io(f.file.writeAt(chunk[..n], writeAt))?;
+                    }
+                }
+                SftpHandle.Directory(_) => { return refused(SftpStatus.Failure); }
+            }
+            readAt = readAt.wrappingAdd(n as u64);
+            writeAt = writeAt.wrappingAdd(n as u64);
+            left = left.saturatingSub(n as u64);
+        }
+        return this.done(id);
+    }
+}
+
+/// A path in a request. An empty one is the current directory; a zero byte could make it another path in C.
+fn pathIn(r: borrow mut Reader) -> Result<OsString, SftpFailure> {
+    let b = field(r.string())?;
+    if (b.indexOfByte(0).isSome()) {
+        return Err(SftpFailure { status: SftpStatus.NoSuchFile });
+    }
+    return Ok(OsString.copyOf(if (b.length == 0) ".".bytes() else b));
+}
+
+/// Unix's mode: the kind of file and its permissions.
+fn modeOf(s: borrow FileStatus) -> u32 => s.permissions | (match (s.kind) {
+    FileKind.File => 0o100000u32,
+    FileKind.Directory => 0o040000,
+    FileKind.SymbolicLink => 0o120000,
+    FileKind.Fifo => 0o010000,
+    FileKind.Socket => 0o140000,
+    FileKind.CharacterDevice => 0o020000,
+    FileKind.BlockDevice => 0o060000,
+    FileKind.Other => 0,
+});
+
+fn putAttributes(m: borrow mut Vector<u8>, s: borrow FileStatus) {
+    m.pushBE(ATTR_SIZE | ATTR_OWNER | ATTR_PERMISSIONS | ATTR_TIMES);
+    m.pushBE(s.size);
+    m.pushBE(s.user);
+    m.pushBE(s.group);
+    m.pushBE(modeOf(s));
+    m.pushBE(saturatingTruncate<u32>(s.accessed.seconds));
+    m.pushBE(saturatingTruncate<u32>(s.modified.seconds));
+}
+
+fn timeOf(seconds: u32) -> FileTime => FileTime.At(UnixTime { seconds: seconds as i64, nanoseconds: 0 });
+
+/// SSH_FXP_SETSTAT: each attribute given, in OpenSSH's order. A link itself is changed unless `follow`.
+fn setAttributes(path: OsStringView, a: SftpAttributes, follow: bool) -> Result<void, SftpFailure> {
+    match (a.size) {
+        Some(n) => {
+            if (!follow) {
+                return refused(SftpStatus.BadMessage);
+            }
+            var f = io(File.openWith(path, OpenOptions.of().write()))?;
+            io(f.setLength(n))?;
+        }
+        null => {}
+    }
+    match (a.permissions) {
+        Some(mode) => { io(if (follow) File.setPermissions(path, mode) else File.setLinkPermissions(path, mode))?; }
+        null => {}
+    }
+    match (a.modified) {
+        Some(t) => { io(File.setTimes(path, timeOf(a.accessed ?? t), timeOf(t), follow))?; }
+        null => {}
+    }
+    match (a.user) {
+        Some(u) => { io(File.setOwner(path, Some(u), a.group, follow))?; }
+        null => {}
+    }
+    return Ok();
+}
+
+/// SSH_FXP_FSETSTAT. The library changes an open file's length and times, but its mode and owner only by a path, so
+/// those are changed only while the path still names the open file.
+fn setFileAttributes(f: borrow OpenFile, a: SftpAttributes) -> Result<void, SftpFailure> {
+    match (a.modified) {
+        Some(t) => { io(FileMetadata.setTimes(f.file, timeOf(a.accessed ?? t), timeOf(t)))?; }
+        null => {}
+    }
+    let rest = SftpAttributes {
+        size: a.size,
+        user: a.user,
+        group: a.group,
+        permissions: a.permissions,
+        accessed: null,
+        modified: null,
+    };
+    if (rest.size.isNull() && rest.user.isNull() && rest.permissions.isNull()) {
+        return Ok();
+    }
+    let open = io(FileMetadata.status(f.file))?;
+    let named = io(File.status(f.path.view()))?;
+    if (open.inode != named.inode || open.device != named.device) {
+        return refused(SftpStatus.Failure);
+    }
+    return setAttributes(f.path.view(), rest, true);
+}
+
+/// SSH_FXP_RENAME (draft §6.5): an existing file is not replaced. A link is made and the old name removed, so that
+/// nothing can take the new name in between; where there are no hard links, and for directories, it is looked for.
+fn renameWithoutReplacing(from: OsStringView, to: OsStringView) -> Result<void, SftpFailure> {
+    let s = io(File.linkStatus(from))?;
+    if (s.kind is FileKind.File) {
+        match (File.linkWith(from, to, PathOptions.of())) {
+            Ok() => { return io(File.remove(from)); }
+            Err(IoError.AlreadyExists) => { return refused(SftpStatus.Failure); }
+            Err(_) => {}
+        }
+    }
+    if (File.linkStatus(to).isOk()) {
+        return refused(SftpStatus.Failure);
+    }
+    return io(File.rename(from, to));
+}
+
+/// `path` made absolute, with its symbolic links, `.` and `..` resolved. The last name need not exist, as for
+/// OpenSSH's: a client asks so for a file it is about to make.
+fn realPath(path: OsStringView) -> Result<OsString, IoError> {
+    var done = OsString.create();
+    var rest = path.toOsString();
+    if (path.bytes().length == 0 || path.bytes()[0] != '/') {
+        done = Directory.currentOs()?;
+        if (done.view().bytes() == "/".bytes()) {
+            done.clear();
+        }
+    }
+    var links = 0;
+    loop {
+        let r = rest.view().bytes();
+        var from: usize = 0;
+        while (from < r.length && r[from] == '/') {
+            from += 1;
+        }
+        if (from == r.length) {
+            break;
+        }
+        var to = from;
+        while (to < r.length && r[to] != '/') {
+            to += 1;
+        }
+        let name = OsString.copyOf(r[from..to]);
+        let after = OsString.copyOf(r[to..]);
+        rest = after;
+        if (name.view().bytes() == ".".bytes()) {
+            continue;
+        }
+        if (name.view().bytes() == "..".bytes()) {
+            let cut = done.view().bytes().lastIndexOf("/".bytes()) ?? 0;
+            done = OsString.copyOf(done.view().bytes()[..cut]);
+            continue;
+        }
+        var next = done.clone();
+        next.appendByte('/');
+        next.appendBytes(name.view().bytes());
+        let last = rest.view().bytes().length == 0;
+        match (File.linkStatus(next.view())) {
+            Err(IoError.NotFound) => {
+                if (!last) {
+                    return Err(IoError.NotFound);
+                }
+                done = next;
+            }
+            Err(e) => { return Err(e); }
+            Ok(s) => {
+                match (s.kind) {
+                    FileKind.SymbolicLink => {
+                        links += 1;
+                        if (links > 40) {
+                            return Err(IoError.SymbolicLink);
+                        }
+                        var target = File.readSymbolicLink(next.view())?;
+                        if (target.view().bytes().startsWith("/".bytes())) {
+                            done.clear();
+                        }
+                        target.appendBytes(rest.view().bytes());
+                        rest = target;
+                    }
+                    FileKind.Directory => { done = next; }
+                    _ => {
+                        if (!last) {
+                            return Err(IoError.NotDirectory);
+                        }
+                        done = next;
+                    }
+                }
+            }
+        }
+    }
+    if (done.view().bytes().length == 0) {
+        done.appendByte('/');
+    }
+    return Ok(done);
+}
+
+/// The names of a list of numbers, each a `string`.
+fn namesOf(numbers: Slice<u8>, name: fn(u32) -> String) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    var at: usize = 0;
+    while (at + 4 <= numbers.length) {
+        Wire.string(mut out, name(numbers.readBE<u32>(at)).view().bytes());
+        at += 4;
+    }
+    return out;
+}
+
+/// The line `ls -l` would show, which clients print as it is.
+fn longName(accounts: SftpAccounts, name: OsStringView, s: borrow FileStatus) -> Vector<u8> {
+    var line = String.create();
+    line.append(match (s.kind) {
+        FileKind.File => "-",
+        FileKind.Directory => "d",
+        FileKind.SymbolicLink => "l",
+        FileKind.Fifo => "p",
+        FileKind.Socket => "s",
+        FileKind.CharacterDevice => "c",
+        FileKind.BlockDevice => "b",
+        FileKind.Other => "?",
+    });
+    let letters = "rwxrwxrwx".bytes();
+    for (i in 0usize..9) {
+        let set = (s.permissions >> truncate<u32>(8 - i)) & 1 == 1;
+        // The set-user, set-group and sticky bits show in the execute places.
+        let special = i % 3 == 2 && (s.permissions >> truncate<u32>(11 - i / 3)) & 1 == 1;
+        let mark: u8 = if (i == 8) 't' else 's';
+        line.appendAscii(if (special) (if (set) mark else mark - 32) else if (set) letters[i] else '-');
+    }
+    let user = nameOr(accounts.userName(s.user), s.user);
+    let group = nameOr(accounts.groupName(s.group), s.group);
+    let when = shortDate(s.modified.seconds);
+    line.format($" {s.links:>4} {user:<8} {group:<8} {s.size:>8} {when} ");
+    var out = Vector<u8>.create();
+    out.extend(line.view().bytes());
+    out.extend(name.bytes());
+    return out;
+}
+
+fn nameOr(name: String, number: u32) -> String => if (name.length > 0) name else number.toString();
+
+fn floorDivide(a: i64, b: i64) -> i64 => a / b - (if (a % b < 0) 1 else 0);
+
+/// `Dec 22 11:30`, or `Dec 22  2024` for a time more than half a year away, in UTC.
+fn shortDate(seconds: i64) -> String {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let days = floorDivide(seconds, 86400);
+    let rest = seconds - days * 86400;
+    // Days since 1970 to a date (H. Hinnant's days_from_civil, backwards).
+    let z = days + 719468;
+    let era = floorDivide(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if (mp < 10) mp + 3 else mp - 9;
+    let year = yoe + era * 400 + (if (month <= 2) 1 else 0);
+    let name = months[truncate<usize>(month - 1)];
+    let now = Clock.now().seconds;
+    var out = String.create();
+    if (seconds > now + 86400 || seconds < now - 182 * 86400) {
+        out.format($"{name} {day:>2}  {year}");
+    } else {
+        let hour = rest / 3600;
+        let minute = rest % 3600 / 60;
+        out.format($"{name} {day:>2} {hour:02}:{minute:02}");
+    }
+    return out;
+}

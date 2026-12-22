@@ -5,6 +5,8 @@ import ceessh;
 const USAGE: StringView = """
     usage: ceesshd [-Ddeit] [-f config] [-h host_key] [-o option] [-p port]
            ceesshd -K file      make an Ed25519 host key in file and file.pub
+           ceesshd -S [-R] [-d directory] [-u umask]
+                                serve SFTP on standard input and output, as internal-sftp does
       -D  stay in the foreground (it always does)
       -e  log to standard error (it always does)
       -d  serve one connection, without a new process, then end
@@ -29,6 +31,9 @@ fn die(text: StringView) -> never {
 
 /// Safety: `dup2` onto itself gives standard output's descriptor back, checked by its use.
 fn main() {
+    if (Process.argument(1) == Some("-S")) {
+        serveSftp();
+    }
     var o = Options {
         config: Config.defaults(),
         configFile: String.create(),
