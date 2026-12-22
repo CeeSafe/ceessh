@@ -153,6 +153,18 @@ impl Certificate {
         return g;
     }
 
+    /// Whether it is a host's, for `host`, and good at `now`.
+    fn vouchesFor(borrow this, host: StringView, now: u64) -> bool {
+        match (this.kind) {
+            CertificateKind.User => { return false; }
+            CertificateKind.Host => {}
+        }
+        // A host's principals may be patterns.
+        var named = this.principals.length == 0;
+        for (p in this.principals.view()) { named = named || matches(p.view(), host); }
+        return named && now >= this.after && now < this.before && this.critical.length == 0;
+    }
+
     /// Whether one of its principals is in the list of patterns `names`.
     fn isFor(borrow this, names: StringView) -> bool {
         for (p in this.principals.view()) {

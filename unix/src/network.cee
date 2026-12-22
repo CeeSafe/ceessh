@@ -946,23 +946,51 @@ impl Connection {
         match (method) {
             AuthMethod.None => { Wire.string(mut ask, "none".bytes()); }
             AuthMethod.PublicKey(algorithm, blob, signature) => {
-                Wire.string(mut ask, "publickey".bytes());
+                askKey(mut ask, algorithm.view(), blob.view(), null, signature);
+            }
+            AuthMethod.BoundKey(algorithm, blob, host, signature) => {
+                askKey(mut ask, algorithm.view(), blob.view(), Some(host.view()), signature);
+            }
+            AuthMethod.Password(p) => {
+                Wire.string(mut ask, "password".bytes());
+                Wire.string(mut ask, p.view().bytes());
+            }
+            AuthMethod.Interactive => {
+                Wire.string(mut ask, "keyboard-interactive".bytes());
+                Wire.boolean(mut ask, false);
+                Wire.string(mut ask, []);
+            }
+            AuthMethod.Answers(answers) => {
+                Wire.string(mut ask, "keyboard-interactive".bytes());
+                Wire.boolean(mut ask, true);
+                Wire.string(mut ask, answers[0].view().bytes());
+            }
+            AuthMethod.HostBased(algorithm, blob, host, name, signature) => {
+                Wire.string(mut ask, "hostbased".bytes());
                 Wire.string(mut ask, algorithm.view().bytes());
                 Wire.string(mut ask, blob.view());
-                Wire.boolean(mut ask, signature.isSome());
-                match (borrow signature) {
-                    Some(s) => { Wire.string(mut ask, s.view()); }
-                    null => { Wire.string(mut ask, []); }
-                }
+                Wire.string(mut ask, host.view().bytes());
+                Wire.string(mut ask, name.view().bytes());
+                Wire.string(mut ask, signature.view());
             }
         }
         var answer = this.askMonitor(ASK_LOGIN, ask.view())?;
+        for (i in 0..ask.length) { ask[i] = 0; } // it may hold a password
         var r = Reader.of(answer.body.view());
         let result = r.byte()?;
         let banner = r.text()?;
         if (banner.length > 0) { this.server.banner(banner)?; }
-        if (result != 2) {
-            return this.server.answerAuth(if (result == 1) AuthAnswer.KeyWouldDo else AuthAnswer.Failure);
+        if (result != LOGIN_DONE) {
+            let methods = takeTexts(mut r)?;
+            this.server.setMethods(methods, r.u32()?);
+            var questions = Vector<Prompt>.create();
+            questions.push(Prompt { text: String.from("Password: "), echo: false });
+            return this.server.answerAuth(match (result) {
+                LOGIN_WOULD => AuthAnswer.KeyWouldDo,
+                LOGIN_PARTLY => AuthAnswer.Partial,
+                LOGIN_ASKS => AuthAnswer.Ask(questions),
+                _ => AuthAnswer.Failure,
+            });
         }
         let k = takeLimits(mut r)?;
         if (answer.fds.length != 1) {
@@ -1125,6 +1153,25 @@ fn relay(
         }
     }
     return Ok(false);
+}
+
+fn askKey(
+    ask: borrow mut Vector<u8>,
+    algorithm: StringView,
+    blob: Slice<u8>,
+    host: Slice<u8>?,
+    signature: borrow Vector<u8>?,
+) {
+    Wire.string(ask, "publickey".bytes());
+    Wire.string(ask, algorithm.bytes());
+    Wire.string(ask, blob);
+    Wire.boolean(ask, host.isSome());
+    Wire.string(ask, host ?? []);
+    Wire.boolean(ask, signature.isSome());
+    match (signature) {
+        Some(s) => { Wire.string(ask, s.view()); }
+        null => { Wire.string(ask, []); }
+    }
 }
 
 fn samePlace(a: borrow Place, b: borrow Place) -> bool => match (a) {

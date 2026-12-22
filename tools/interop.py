@@ -167,7 +167,7 @@ def refusals(bed):
     bed.ssh("true", key="other", ok=255)
     bed.ssh("true", user="no-such-user", ok=255)
     r = bed.ssh("true", key="other", ok=255)
-    assert b"Permission denied (publickey)" in r.stderr, r.stderr
+    assert b"Permission denied (publickey,password,keyboard-interactive)" in r.stderr, r.stderr
 
 
 @check

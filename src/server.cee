@@ -7,6 +7,8 @@ const MSG_USERAUTH_FAILURE: u8 = 51;
 const MSG_USERAUTH_SUCCESS: u8 = 52;
 const MSG_USERAUTH_BANNER: u8 = 53;
 const MSG_USERAUTH_PK_OK: u8 = 60;
+const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
+const MSG_USERAUTH_INFO_RESPONSE: u8 = 61;
 const MSG_GLOBAL_REQUEST: u8 = 80;
 const MSG_REQUEST_SUCCESS: u8 = 81;
 const MSG_REQUEST_FAILURE: u8 = 82;
@@ -51,16 +53,34 @@ public enum AuthMethod {
     /// A public key: the signature algorithm, the key's blob, and the signature, which `verifyLogin` checks. Without
     /// one, the client asks whether the key would do.
     PublicKey(String, Vector<u8>, Vector<u8>?),
+    /// The same, with the host key that the client believes to be the server's, after the key's blob: the signature is
+    /// `verifyBoundLogin`'s to check, and that this is the connection's host key, the caller's.
+    BoundKey(String, Vector<u8>, Vector<u8>, Vector<u8>?),
+    Password(String),
+    /// `keyboard-interactive` begins: `Ask` answers it, and then `Answers` comes.
+    Interactive,
+    Answers(Vector<String>),
+    /// A user of a host that is trusted: the signature algorithm, the host key's blob, the host's name, the user's name
+    /// there, and the signature, for `verifyHost`.
+    HostBased(String, Vector<u8>, String, String, Vector<u8>),
+}
+
+/// A question of `keyboard-interactive`, and whether what the user types may be seen.
+public struct Prompt {
+    public text: String;
+    public echo: bool;
 }
 
 /// The answer to an attempt to log in.
-@derive(Equal)
 public enum AuthAnswer {
     /// Logged in.
     Success,
     /// This key would do: sign with it.
     KeyWouldDo,
     Failure,
+    /// Right, but another method must follow (`AuthenticationMethods`).
+    Partial,
+    Ask(Vector<Prompt>),
 }
 
 /// A terminal as `pty-req` asks for it (RFC 4254 §6.2).
@@ -192,6 +212,10 @@ public struct Server {
     askedKey: Vector<u8>;
     askedNone: bool;
     waiting: bool;
+    /// How many answers `keyboard-interactive` has asked for, until they come.
+    prompted: u32?;
+    /// The methods that can go on, as failures list them.
+    methods: Vector<String>;
     channels: Vector<Channel?>;
     /// The channel request that waits for `answerRequest` wants a reply.
     replyWanted: bool;
@@ -213,6 +237,8 @@ impl Server {
             askedKey: Vector<u8>.create(),
             askedNone: false,
             waiting: false,
+            prompted: null,
+            methods: splitNames("publickey"),
             channels: Vector<Channel?>.create(),
             replyWanted: false,
             noMoreSessions: false,
@@ -345,6 +371,17 @@ impl Server {
                     }
                     return this.authRequest(r);
                 }
+                MSG_USERAUTH_INFO_RESPONSE => {
+                    let count = this.prompted.take() ?? { return Err(SshError.Unexpected); };
+                    if (r.u32()? != count) {
+                        return Err(SshError.Unexpected);
+                    }
+                    var answers = Vector<String>.create();
+                    for (i in 0..count) { answers.push(String.from(r.text()?)); }
+                    r.end()?;
+                    this.waiting = true;
+                    return Ok(Some(Event.Auth(this.user.clone(), AuthMethod.Answers(answers))));
+                }
                 _ => { return Err(SshError.Unexpected); }
             }
         }
@@ -403,6 +440,7 @@ impl Server {
             return Err(SshError.Unexpected);
         }
         this.askedNone = method == "none";
+        this.prompted = null; // a new attempt ends a dialog
         this.requests += 1;
         if (this.requests > MAX_AUTH_REQUESTS) {
             return Err(SshError.TooManyAttempts);
@@ -413,17 +451,49 @@ impl Server {
                 this.waiting = true;
                 return Ok(Some(Event.Auth(String.from(user), AuthMethod.None)));
             }
-            "publickey" => {
+            "password" => {
+                let change = r.boolean()?;
+                let password = r.text()?;
+                if (change) {
+                    // A new password, which this server has not asked for.
+                    this.fail()?;
+                    return Ok(null);
+                }
+                r.end()?;
+                this.waiting = true;
+                return Ok(Some(Event.Auth(String.from(user), AuthMethod.Password(String.from(password)))));
+            }
+            "keyboard-interactive" => {
+                let _ = r.text()?; // the language
+                let _ = r.text()?; // devices that the client would like
+                r.end()?;
+                this.waiting = true;
+                return Ok(Some(Event.Auth(String.from(user), AuthMethod.Interactive)));
+            }
+            "hostbased" => {
+                let algorithm = r.text()?;
+                let blob = copied8(r.string()?);
+                let host = String.from(r.text()?);
+                let name = String.from(r.text()?);
+                let signature = copied8(r.string()?);
+                r.end()?;
+                this.waiting = true;
+                return Ok(Some(Event.Auth(
+                    String.from(user),
+                    AuthMethod.HostBased(String.from(algorithm), blob, host, name, signature),
+                )));
+            }
+            "publickey" | "publickey-hostbound-v00@openssh.com" => {
+                let bound = method != "publickey";
                 let signed = r.boolean()?;
                 let algorithm = r.text()?;
                 let blob = r.string()?;
+                let host = copied8(if (bound) r.string()? else []);
                 let known = holdsName(this.transport.algorithms.userKeys.view(), algorithm) &&
                     blobType(blob) == keyTypeOf(algorithm);
                 var signature: Vector<u8>? = null;
                 if (signed) {
-                    var s = Vector<u8>.create();
-                    s.extend(r.string()?);
-                    signature = Some(s);
+                    signature = Some(copied8(r.string()?));
                 }
                 r.end()?;
                 if (!known) {
@@ -434,11 +504,12 @@ impl Server {
                 this.askedKey.clear();
                 this.askedKey.extend(blob);
                 this.waiting = true;
-                var copy = Vector<u8>.create();
-                copy.extend(blob);
+                let copy = copied8(blob);
+                let name = String.from(algorithm);
                 return Ok(Some(Event.Auth(
                     String.from(user),
-                    AuthMethod.PublicKey(String.from(algorithm), copy, signature),
+                    if (bound) AuthMethod.BoundKey(name, copy, host, signature)
+                        else AuthMethod.PublicKey(name, copy, signature),
                 )));
             }
             _ => {
@@ -446,6 +517,12 @@ impl Server {
                 return Ok(null);
             }
         }
+    }
+
+    /// The methods of logging in that a client is told of from now on, and how many attempts it has in all.
+    public fn setMethods(borrow mut this, methods: Vector<String>, authTries: u32) {
+        this.methods = methods;
+        this.limits.authTries = authTries;
     }
 
     /// The identifier of the session, which logins sign: the first key exchange's hash.
@@ -495,6 +572,19 @@ impl Server {
                 return this.transport.send(m);
             }
             AuthAnswer.Failure => { return this.fail(); }
+            AuthAnswer.Partial => { return this.tellMethods(true); }
+            AuthAnswer.Ask(prompts) => {
+                this.prompted = Some(truncate<u32>(prompts.length));
+                var m = Vector<u8>.create();
+                m.push(MSG_USERAUTH_INFO_REQUEST);
+                for (i in 0..3) { Wire.string(mut m, "".bytes()); } // a name, instructions, and their language
+                m.pushBE(truncate<u32>(prompts.length));
+                for (p in prompts.view()) {
+                    Wire.string(mut m, p.text.view().bytes());
+                    Wire.boolean(mut m, p.echo);
+                }
+                return this.transport.send(m);
+            }
         }
     }
 
@@ -506,10 +596,14 @@ impl Server {
                 return Err(SshError.TooManyAttempts);
             }
         }
+        return this.tellMethods(false);
+    }
+
+    fn tellMethods(borrow mut this, partial: bool) -> Result<void, SshError> {
         var m = Vector<u8>.create();
         m.push(MSG_USERAUTH_FAILURE);
-        Wire.string(mut m, "publickey".bytes());
-        Wire.boolean(mut m, false);
+        Wire.string(mut m, joinNames(this.methods.view()).view().bytes());
+        Wire.boolean(mut m, partial);
         return this.transport.send(m);
     }
 
@@ -1060,19 +1154,75 @@ public fn verifyLogin(
     blob: Slice<u8>,
     signature: Slice<u8>,
 ) -> bool {
-    if (session.length == 0 || blobType(blob) != keyTypeOf(algorithm)) {
-        return false;
-    }
-    let offer = Offer.of(blob) ?? { return false; };
-    let Ok(key) = PublicKey.parse(offer.key.view()) else { return false; };
+    var text = loginText(session, user, "publickey");
+    Wire.boolean(mut text, true);
+    Wire.string(mut text, algorithm.bytes());
+    Wire.string(mut text, blob);
+    return signedBy(session, algorithm, blob, text.view(), signature);
+}
+
+/// The same for a login that names the server's host key, `host` (`publickey-hostbound-v00@openssh.com`).
+public fn verifyBoundLogin(
+    session: Slice<u8>,
+    user: StringView,
+    algorithm: StringView,
+    blob: Slice<u8>,
+    host: Slice<u8>,
+    signature: Slice<u8>,
+) -> bool {
+    var text = loginText(session, user, "publickey-hostbound-v00@openssh.com");
+    Wire.boolean(mut text, true);
+    Wire.string(mut text, algorithm.bytes());
+    Wire.string(mut text, blob);
+    Wire.string(mut text, host);
+    return signedBy(session, algorithm, blob, text.view(), signature);
+}
+
+/// Whether the host `host`, whose key is `blob`, has signed that its user `name` asks to log in as `user` (RFC 4252 §9).
+public fn verifyHost(
+    session: Slice<u8>,
+    user: StringView,
+    algorithm: StringView,
+    blob: Slice<u8>,
+    host: StringView,
+    name: StringView,
+    signature: Slice<u8>,
+) -> bool {
+    var text = loginText(session, user, "hostbased");
+    Wire.string(mut text, algorithm.bytes());
+    Wire.string(mut text, blob);
+    Wire.string(mut text, host.bytes());
+    Wire.string(mut text, name.bytes());
+    return signedBy(session, algorithm, blob, text.view(), signature);
+}
+
+fn loginText(session: Slice<u8>, user: StringView, method: StringView) -> Vector<u8> {
     var text = Vector<u8>.create();
     Wire.string(mut text, session);
     text.push(MSG_USERAUTH_REQUEST);
     Wire.string(mut text, user.bytes());
     Wire.string(mut text, "ssh-connection".bytes());
-    Wire.string(mut text, "publickey".bytes());
-    Wire.boolean(mut text, true);
-    Wire.string(mut text, algorithm.bytes());
-    Wire.string(mut text, blob);
-    return key.verify(plainName(algorithm), text.view(), signature);
+    Wire.string(mut text, method.bytes());
+    return text;
+}
+
+fn signedBy(
+    session: Slice<u8>,
+    algorithm: StringView,
+    blob: Slice<u8>,
+    text: Slice<u8>,
+    signature: Slice<u8>,
+) -> bool {
+    if (session.length == 0 || blobType(blob) != keyTypeOf(algorithm)) {
+        return false;
+    }
+    let offer = Offer.of(blob) ?? { return false; };
+    let Ok(key) = PublicKey.parse(offer.key.view()) else { return false; };
+    return key.verify(plainName(algorithm), text, signature);
+}
+
+fn copied8(bytes: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.extend(bytes);
+    return out;
 }

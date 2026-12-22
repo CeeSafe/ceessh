@@ -29,8 +29,8 @@ const KEYWORDS: [StringView; 101] = [
     "AuthorizedPrincipalsCommand line all none", "AuthorizedPrincipalsCommandUser word all none",
     "TrustedUserCAKeys word all none", "RevokedKeys word all none",
     "PermitRootLogin yes|prohibit-password|forced-commands-only|no all prohibit-password",
-    "PasswordAuthentication only:no all no", "KbdInteractiveAuthentication only:no all no", "PermitEmptyPasswords flag all no",
-    "HostbasedAuthentication only:no all no", "HostbasedAcceptedAlgorithms key all",
+    "PasswordAuthentication flag all yes", "KbdInteractiveAuthentication flag all yes", "PermitEmptyPasswords flag all no",
+    "HostbasedAuthentication flag all no", "HostbasedAcceptedAlgorithms key all",
     "HostbasedUsesNameFromPacketOnly flag all no", "IgnoreRhosts yes|no|shosts-only all yes",
     "IgnoreUserKnownHosts flag main no", "AuthenticationMethods words all any", "MaxAuthTries number all 6",
     "MaxSessions number all 10", "AllowUsers more all", "DenyUsers more all", "AllowGroups more all", "DenyGroups more all",
@@ -598,6 +598,17 @@ impl Config {
                     }
                 }
             }
+            "AuthenticationMethods" => {
+                if (words.length == 1 && words[0].view() == "any") { return Ok(); }
+                for (list in words.view()) {
+                    for (m in list.view().split(",")) {
+                        if (m != "publickey" && m != "password" && m != "keyboard-interactive" && m != "hostbased" &&
+                            !(m == "none" && list.view() == "none")) {
+                            return Err(line.error("names an unknown method"));
+                        }
+                    }
+                }
+            }
             "SetEnv" => {
                 for (w in words.view()) {
                     if ((w.view().indexOf("=") ?? 0) == 0) { return Err(line.error("is not name=value")); }
@@ -685,6 +696,35 @@ impl Config {
         ciphers: copied(this.words("ciphers")),
         macs: copied(this.words("macs")),
     };
+
+    /// Whether a method of logging in is on.
+    public fn offers(borrow this, method: StringView) -> bool => match (method) {
+        "publickey" => this.flag("pubkeyauthentication"),
+        "password" => this.flag("passwordauthentication"),
+        // It asks for the password, so it goes only with that: `PasswordAuthentication no` means no passwords.
+        "keyboard-interactive" => this.flag("kbdinteractiveauthentication") && this.flag("passwordauthentication"),
+        "hostbased" => this.flag("hostbasedauthentication"),
+        "none" => this.flag("permitemptypasswords") && this.flag("passwordauthentication"),
+        _ => false,
+    };
+
+    /// The ways in: lists of methods that must all succeed in their order, of which one list is enough.
+    public fn waysIn(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        let lists = this.words("authenticationmethods");
+        if (lists[0].view() == "any") {
+            for (m in ["publickey", "password", "keyboard-interactive", "hostbased", "none"]) {
+                if (this.offers(m)) { out.push(String.from(m)); }
+            }
+            return out;
+        }
+        for (list in lists) {
+            var good = true;
+            for (m in list.view().split(",")) { good = good && this.offers(m); }
+            if (good) { out.push(list.clone()); }
+        }
+        return out;
+    }
 
     /// Whether the lists of users and groups let `peer` in.
     public fn admits(borrow this, peer: borrow Peer) -> bool {

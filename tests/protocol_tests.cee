@@ -189,7 +189,7 @@ fn configuration() -> Result<void, TestFailure> {
     Check.equalText("/ten", dave.text("banner")!)?;
     Check.equalU64(2, dave.limits().authTries as u64)?;
     for (bad in [
-        "PasswordAuthentication yes", "Match Nothing x", "Match User", "Match all User x", "Match Address 10.0.0.1/8",
+        "AuthenticationMethods password,magic", "GSSAPIAuthentication yes", "Match Nothing x", "Match User", "Match all User x", "Match Address 10.0.0.1/8",
         "Match User x\nPort 22", "NoSuchKeyword 1", "Port 0", "Port x", "Port", "Ciphers 3des-cbc", "Ciphers +x",
         "PermitRootLogin maybe", "AllowTcpForwarding some", "ChannelTimeout session", "IPQoS best", "LoginGraceTime 1y", "Banner \"x", "UsePAM yes",
         "Match User x\nPermitTTY maybe", "MaxStartups 10:30:5",
@@ -448,4 +448,29 @@ fn passwords() -> Result<void, TestFailure> {
         Check.isTrue(passwordFits("", bad) != Some(true), bad)?;
     }
     return Check.isTrue(count > 50, "enough vectors");
+}
+
+/// Which hosts are trusted, and known; the hashed name is `ssh-keygen -H`'s.
+@test
+fn trustedHosts() -> Result<void, TestFailure> {
+    let list = "# a list\n-bad.example.com\ngood.example.com\n+\n+ +\n10.0.0.1 anna\ngood.example.com -eve\n@group\nx.example.com -tom\n";
+    let trusts = (host: StringView, address: StringView, user: StringView, account: StringView) =>
+        trustsUser(list, host, address, user, account);
+    Check.isTrue(trusts("good.example.com", "10.0.0.9", "tom", "tom") == Some(true), "the same name")?;
+    Check.isTrue(trusts("Good.example.com", "10.0.0.9", "ann", "tom") == null, "another name")?;
+    Check.isTrue(trusts("bad.example.com", "10.0.0.9", "tom", "tom") == Some(false), "a refused host")?;
+    Check.isTrue(trusts("y.example.com", "10.0.0.1", "anna", "tom") == Some(true), "a user of an address")?;
+    Check.isTrue(trusts("x.example.com", "10.0.0.2", "tom", "tom") == Some(false), "a refused user")?;
+    Check.isTrue(trusts("z.example.com", "10.0.0.2", "tom", "tom") == null, "a bare sign is nobody")?;
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOIZOTSYx7q2yEB0l6YeqtzZGlmjq6jk6J322p5vrcr1";
+    let blob = Base64.decode(key.splitOnce(" ")!.right.bytes())!;
+    let offer = Offer.of(blob.view())!;
+    var known = String.create();
+    known.format($"# hosts\n|1|F5YNpjWDs7zPsBzBLHVnY2xVjG0=|idxEraw9HxL73fauZ7lcdH1dRYs= {key}\n*.net,!no.net {key}\n");
+    Check.isTrue(knowsHost(known.view(), offer, "h.example.com", 0) == Some(true), "a hashed name")?;
+    Check.isTrue(knowsHost(known.view(), offer, "g.example.com", 0) == null, "another host")?;
+    Check.isTrue(knowsHost(known.view(), offer, "a.net", 0) == Some(true), "a pattern")?;
+    Check.isTrue(knowsHost(known.view(), offer, "no.net", 0) == null, "a pattern's exception")?;
+    known.format($"@revoked * {key}\n");
+    return Check.isTrue(knowsHost(known.view(), offer, "a.net", 0) == Some(false), "a revoked key");
 }

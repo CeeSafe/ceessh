@@ -466,7 +466,7 @@ struct Transport {
     fn sendExtensions(borrow mut this) -> Result<void, SshError> {
         var m = Vector<u8>.create();
         m.push(MSG_EXT_INFO);
-        m.pushBE(2u32);
+        m.pushBE(3u32);
         Wire.string(mut m, "server-sig-algs".bytes());
         var plain = Vector<String>.create();
         for (n in this.algorithms.userKeys.view()) {
@@ -474,6 +474,8 @@ struct Transport {
         }
         Wire.string(mut m, joinNames(plain.view()).view().bytes());
         Wire.string(mut m, "ping@openssh.com".bytes());
+        Wire.string(mut m, "0".bytes());
+        Wire.string(mut m, "publickey-hostbound@openssh.com".bytes());
         Wire.string(mut m, "0".bytes());
         return this.outgoing.seal(m.view(), mut this.output);
     }

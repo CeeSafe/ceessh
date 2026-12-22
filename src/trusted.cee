@@ -1,0 +1,131 @@
+// Hosts whose word on their users is taken (`HostbasedAuthentication`): `hosts.equiv` and `.shosts` name them and
+// `ssh_known_hosts` has their keys.
+
+/// What a file of the form of hosts.equiv(5) says of `user` at `host`, who asks to log in as `account`: yes, no, or null
+/// when no line speaks of them.
+public fn trustsUser(
+    text: StringView,
+    host: StringView,
+    address: StringView,
+    user: StringView,
+    account: StringView,
+) -> bool? {
+    for (line in text.split("\n")) {
+        var words = Vector<StringView>.create();
+        for (w in line.split(" ")) {
+            for (part in w.split("\t")) {
+                if (part.trim().length > 0) { words.push(part.trim()); }
+            }
+        }
+        // OpenSSH's own word against lines of only `+`, which let everybody in; here they never count.
+        if (words.length == 0 || words.length > 2 || words[0].startsWith("#") || words[0] == "NO_PLUS") {
+            continue;
+        }
+        var from = words[0];
+        var who = if (words.length == 2) words[1] else account;
+        var good = true;
+        if (from.startsWith("-")) {
+            good = false;
+            from = from[1..];
+        } else if (from.startsWith("+")) {
+            from = from[1..];
+        }
+        if (who.startsWith("-")) {
+            good = false;
+            who = who[1..];
+        } else if (who.startsWith("+")) {
+            who = who[1..];
+        }
+        // An empty name is a bare sign; `@` begins a netgroup, which this server does not ask for.
+        if (from.length == 0 || who.length == 0 || from.startsWith("@") || who.startsWith("@")) {
+            continue;
+        }
+        if ((from.equalsIgnoreAsciiCase(host) || from == address) && who == user) {
+            return Some(good);
+        }
+    }
+    return null;
+}
+
+/// Whether a file of known hosts gives `host` the key of `offer`, or an authority that has certified it; null when it does
+/// not. `Some(false)` is a key that is marked as revoked, whatever other lines or files say.
+public fn knowsHost(text: StringView, offer: borrow Offer, host: StringView, now: u64) -> bool? {
+    var found: bool? = null;
+    for (line in text.split("\n")) {
+        var words = Vector<StringView>.create();
+        for (w in line.split(" ")) {
+            if (w.trim().length > 0) { words.push(w.trim()); }
+        }
+        if (words.length == 0 || words[0].startsWith("#")) {
+            continue;
+        }
+        var mark = "";
+        var at: usize = 0;
+        if (words[0].startsWith("@")) {
+            mark = words[0];
+            at = 1;
+        }
+        if (words.length < at + 3) {
+            continue;
+        }
+        let blob = Base64.decode(words[at + 2].bytes()) ?? { continue; };
+        let same = blobType(blob.view()) == Some(words[at + 1]);
+        if (!same || !namesHost(words[at], host)) {
+            continue;
+        }
+        let plain = ConstantTime.equal(blob.view(), offer.key.view());
+        match (mark) {
+            "@revoked" => {
+                let by = match (borrow offer.certificate) {
+                    Some(c) => ConstantTime.equal(blob.view(), c.authority.view()),
+                    null => false,
+                };
+                if (plain || by) {
+                    return Some(false);
+                }
+            }
+            "@cert-authority" => {
+                match (borrow offer.certificate) {
+                    Some(c) => {
+                        if (ConstantTime.equal(blob.view(), c.authority.view()) && c.vouchesFor(host, now)) {
+                            found = Some(true);
+                        }
+                    }
+                    null => {}
+                }
+            }
+            "" => { if (plain && offer.certificate.isNull()) { found = Some(true); } }
+            _ => {}
+        }
+    }
+    return found;
+}
+
+/// Whether the first field of a line of known hosts holds a name: a list of patterns, or a name hashed with a salt.
+fn namesHost(field: StringView, host: StringView) -> bool {
+    if (!field.startsWith("|1|")) {
+        return matchList(field, host) == Listed.Yes;
+    }
+    let p = field[3..].splitOnce("|") ?? { return false; };
+    let salt = Base64.decode(p.left.bytes()) ?? { return false; };
+    let want = Base64.decode(p.right.bytes()) ?? { return false; };
+    let got = hmacSha1(salt.view(), lowered(host).view().bytes());
+    return ConstantTime.equal(got[..], want.view());
+}
+
+/// HMAC (RFC 2104) with SHA-1.
+fn hmacSha1(key: Slice<u8>, text: Slice<u8>) -> [u8; 20] {
+    var block = [0u8; 64];
+    let short = Sha1.of(key);
+    let used = if (key.length > 64) short[..] else key;
+    for (i in 0..used.length) { block[i] = used[i]; }
+    var inner = Sha1.create();
+    var outer = Sha1.create();
+    for (i in 0usize..64) { block[i] ^= 0x36; }
+    inner.update(block[..]);
+    inner.update(text);
+    for (i in 0usize..64) { block[i] ^= 0x36 ^ 0x5C; }
+    outer.update(block[..]);
+    outer.update(inner.finish()[..]);
+    return outer.finish();
+}

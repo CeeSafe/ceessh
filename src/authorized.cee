@@ -17,8 +17,10 @@ public struct Grant {
     /// Where to, and on which addresses, ports may be forwarded: empty for anywhere.
     public opens: Vector<String>;
     public listens: Vector<String>;
+    /// The password is too old: the session is for changing it, and for nothing else.
+    public newPassword: bool;
 
-    fn everything() -> Grant => Grant {
+    public fn everything() -> Grant => Grant {
         command: String.create(),
         terminal: true,
         ports: true,
@@ -28,6 +30,7 @@ public struct Grant {
         environment: Vector<String>.create(),
         opens: Vector<String>.create(),
         listens: Vector<String>.create(),
+        newPassword: false,
     };
 
     fn nothing() -> Grant {
@@ -45,7 +48,7 @@ public struct Grant {
     }
 
     /// What both this and `other` allow; null if each demands a command of its own.
-    fn and(this, other: Grant) -> Grant? {
+    public fn and(this, other: Grant) -> Grant? {
         var g = other;
         if (this.command.length > 0 && g.command.length > 0 && this.command.view() != g.command.view()) {
             return null;
@@ -57,8 +60,10 @@ public struct Grant {
         g.x11 = g.x11 && this.x11;
         g.userRc = g.userRc && this.userRc;
         for (e in this.environment.view()) { g.environment.push(e.clone()); }
-        for (o in this.opens.view()) { g.opens.push(o.clone()); }
-        for (l in this.listens.view()) { g.listens.push(l.clone()); }
+        // Where both name places, those of `other` hold: together they would allow more.
+        if (g.opens.length == 0) { g.opens = copied(this.opens.view()); }
+        if (g.listens.length == 0) { g.listens = copied(this.listens.view()); }
+        g.newPassword = g.newPassword || this.newPassword;
         return g;
     }
 }

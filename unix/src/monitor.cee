@@ -18,6 +18,29 @@ const END_FAILED_LOGIN: i32 = 5;
 const END_REFUSED: i32 = 6;
 const END_NO_SUCH_USER: i32 = 7;
 
+/// How an attempt to log in went.
+const LOGIN_FAILED: u8 = 0;
+/// A key, without its signature, that would do.
+const LOGIN_WOULD: u8 = 1;
+const LOGIN_DONE: u8 = 2;
+/// Right, but another method must follow.
+const LOGIN_PARTLY: u8 = 3;
+/// The password must be asked for.
+const LOGIN_ASKS: u8 = 4;
+/// A key, without its signature, that would not do.
+const LOGIN_REFUSED: u8 = 5;
+
+struct Attempt {
+    grant: Grant?;
+    /// What was tried, and what was wrong with it, for the log.
+    shown: String;
+    why: String;
+    /// For `SSH_USER_AUTH`.
+    proof: String;
+    /// The plain key, which may be used once.
+    key: Vector<u8>;
+}
+
 struct Monitor {
     source: ConfigSource;
     /// The configuration that every connection begins with.
@@ -28,7 +51,17 @@ struct Monitor {
     link: Link;
     /// The hash that the first key exchange was signed with: it names the session, and each login signs it.
     session: Vector<u8>;
+    /// The host key that this exchange showed.
+    hostKey: Vector<u8>;
     login: Login?;
+    /// Lists of methods of which one must be gone through, without those that have succeeded.
+    ways: Vector<String>;
+    /// `keyboard-interactive` has asked for the password.
+    asked: bool;
+    /// What the methods so far allow together, and how they proved it.
+    held: Grant?;
+    proof: String;
+    usedKeys: Vector<Vector<u8>>;
     /// What the last failed login ended with, for the exit status.
     failure: i32;
     failures: u32;
@@ -78,7 +111,13 @@ fn serveConnection(
         here: here,
         link: Link.of(replace(mut ends.left, Fd { n: -1 })),
         session: Vector<u8>.create(),
+        hostKey: Vector<u8>.create(),
         login: null,
+        ways: Vector<String>.create(),
+        asked: false,
+        held: null,
+        proof: String.create(),
+        usedKeys: Vector<Vector<u8>>.create(),
         failure: END_NO_LOGIN,
         failures: 0,
         loggedIn: false,
@@ -212,7 +251,10 @@ impl Monitor {
                     return Ok(false);
                 }
                 let s = this.keys.sign(algorithm, hash) ?? { return Ok(false); };
-                if (this.session.length == 0) { this.session.extend(hash); }
+                if (this.session.length == 0) {
+                    this.session.extend(hash);
+                    this.hostKey = this.keys.blob(algorithm) ?? Vector<u8>.create();
+                }
                 return Ok(this.link.send(REPLY, s.view(), []));
             }
             ASK_PROOF => {
@@ -235,8 +277,8 @@ impl Monitor {
         }
     }
 
-    /// A login's answer: how it went (0 failure, 1 the key would do, 2 success), the banner before the first, and with
-    /// success what the network process must keep to, and its end of the link to the user's process.
+    /// A login's answer: how it went, by the constants below; the banner before the first; and the methods that can go on,
+    /// or with success what the network process must keep to, and its end of the link to the user's process.
     fn logIn(borrow mut this, request: Reader) -> Result<bool, SshError> {
         var r = request;
         if (this.loggedIn) {
@@ -245,9 +287,14 @@ impl Monitor {
         let user = r.text()?;
         let method = r.text()?;
         let first = this.login.isNull();
+        if (!first && this.failures >= this.login.asBorrow()!.config.limits().authTries) {
+            return Ok(false); // an honest network process has given up by now
+        }
         if (first) {
             this.login = Login.begin(this.source, user, this.client, this.here);
             if (this.login.isNull()) { return Ok(false); }
+            this.ways = this.login.asBorrow()!.config.waysIn();
+            if (this.ways.length == 0) { logAt(LOG_ERROR, "the configuration leaves no way to log in"); }
         }
         let login = this.login.asBorrow()!;
         if (login.peer.user.view() != user) {
@@ -260,63 +307,217 @@ impl Monitor {
         }
         var banner = String.create();
         if (first) {
+            var never = String.create();
+            if (!login.allowed(mut never)) {
+                var line = String.create();
+                line.format($"{user} may not log in ({never})");
+                this.note(line.view());
+            }
             match (login.config.text("banner")) {
                 Some(path) => { banner = readText(path) ?? String.create(); }
                 null => {}
             }
         }
-        var answer: u8 = 0;
-        var grant: Grant? = null;
-        var proof = String.create();
-        if (method == "publickey") {
-            let algorithm = r.text()?;
-            let blob = r.string()?;
-            let signed = r.boolean()?;
-            let signature = r.string()?;
-            r.end()?;
-            var why = String.create();
-            grant = login.grant(algorithm, blob, mut why);
-            if (grant.isSome() && signed && !verifyLogin(this.session.view(), user, algorithm, blob, signature)) {
-                grant = null;
-                why = String.from("its signature is wrong");
+        var tried = Attempt {
+            grant: null,
+            shown: String.create(),
+            why: String.create(),
+            proof: String.create(),
+            key: Vector<u8>.create(),
+        };
+        var answer = LOGIN_FAILED;
+        let open = this.canGoOnWith(method);
+        match (method) {
+            "publickey" => { answer = this.tryKey(login, mut r, open, mut tried)?; }
+            "password" => {
+                let password = r.text()?;
+                r.end()?;
+                if (open) { tried.grant = login.byPassword(password, mut tried.why); }
             }
-            let shown = match (Offer.of(blob)) {
-                Some(o) => o.shown(),
-                null => String.from(blobType(blob) ?? "a key"),
-            };
-            var line = String.create();
-            if (grant.isNull()) {
-                line.format($"Failed publickey for {user}: {shown}");
-                if (why.length > 0) { line.format($" ({why})"); }
-                if (signed) { this.note(line.view()); } else { logAt(LOG_VERBOSE, line.view()); }
-            } else if (signed) {
-                line.format($"Accepted publickey for {user}: {shown}");
-                this.note(line.view());
-                proof.format($"publickey {algorithm} ");
-                proof.append(Base64.encode(blob, true).view());
-                answer = 2;
-            } else {
-                answer = 1;
+            "keyboard-interactive" => {
+                let answered = r.boolean()?;
+                let password = r.text()?;
+                r.end()?;
+                if (answered) {
+                    if (this.asked) { tried.grant = login.byPassword(password, mut tried.why); }
+                    this.asked = false;
+                } else if (open) {
+                    this.asked = true;
+                    answer = LOGIN_ASKS;
+                }
+            }
+            "hostbased" => {
+                let algorithm = r.text()?;
+                let blob = r.string()?;
+                let host = r.text()?;
+                let name = r.text()?;
+                let signature = r.string()?;
+                r.end()?;
+                if (open) {
+                    tried.shown.format($"{name} of {host}");
+                    tried.grant = login.byHost(algorithm, blob, host, name, mut tried.why);
+                    if (tried.grant.isSome() &&
+                        !verifyHost(this.session.view(), user, algorithm, blob, host, name, signature)) {
+                        tried.grant = null;
+                        tried.why = String.from("the signature is wrong");
+                    }
+                }
+            }
+            "none" => {
+                r.end()?;
+                if (open) { tried.grant = login.byPassword("", mut tried.why); }
+            }
+            _ => { return Ok(false); }
+        }
+        let known = login.account.isSome();
+        var out = Vector<u8>.create();
+        if (answer == LOGIN_FAILED && tried.grant.isSome()) {
+            // The last thing that can refuse it is what an earlier method allows.
+            let now = tried.grant.take()!;
+            let both = match (this.held.take()) { Some(before) => before.and(now), null => Some(now) };
+            if (both.isNull()) { tried.why = String.from("two logins that each demand a command"); }
+            match (both) {
+                Some(g) => {
+                    this.held = Some(g);
+                    if (this.proof.length > 0) { this.proof.append("\n"); }
+                    this.proof.append(if (tried.proof.length > 0) tried.proof.view() else method);
+                    this.usedKeys.push(tried.key);
+                    answer = if (this.advance(method)) LOGIN_DONE else LOGIN_PARTLY;
+                }
+                null => {}
             }
         }
-        var out = Vector<u8>.create();
+        if (method != "none" && answer != LOGIN_ASKS && answer != LOGIN_WOULD && answer != LOGIN_REFUSED) {
+            var line = String.create();
+            line.append(match (answer) {
+                LOGIN_DONE => "Accepted",
+                LOGIN_PARTLY => "Partial",
+                _ => "Failed",
+            });
+            line.format($" {method} for {user}");
+            if (tried.shown.length > 0) { line.format($": {tried.shown}"); }
+            if (tried.why.length > 0) { line.format($" ({tried.why})"); }
+            this.note(line.view());
+        }
         out.push(answer);
         Wire.string(mut out, banner.view().bytes());
-        if (answer != 2) {
-            if (method != "none" && answer == 0) {
+        if (answer != LOGIN_DONE) {
+            if (method != "none" && (answer == LOGIN_FAILED || answer == LOGIN_REFUSED)) {
                 this.failures += 1;
-                this.failure = if (login.account.isNull()) END_NO_SUCH_USER else END_FAILED_LOGIN;
+                this.failure = if (known) END_FAILED_LOGIN else END_NO_SUCH_USER;
             }
+            putTexts(mut out, this.goingOn().view());
+            out.pushBE(this.login.asBorrow()!.config.limits().authTries);
             return Ok(this.link.send(REPLY, out.view(), []));
         }
-        putLimits(mut out, login.config);
-        let end = this.startUser(grant!, proof) ?? {
+        let who = this.login.asBorrow()!;
+        putLimits(mut out, who.config);
+        let proof = this.proof.clone();
+        let end = this.startUser(this.held.take()!, proof) ?? {
             logAt(LOG_ERROR, "the user's process cannot be started");
             return Ok(false);
         };
         this.loggedIn = true;
         this.waiting.shut();
         return Ok(this.link.send(REPLY, out.view(), [end.n][..]));
+    }
+
+    /// A public key: whether it would do, or its login.
+    fn tryKey(
+        borrow this,
+        login: borrow Login,
+        r: borrow mut Reader,
+        open: bool,
+        tried: borrow mut Attempt,
+    ) -> Result<u8, SshError> {
+        let algorithm = r.text()?;
+        let blob = r.string()?;
+        let bound = r.boolean()?;
+        let host = r.string()?;
+        let signed = r.boolean()?;
+        let signature = r.string()?;
+        r.end()?;
+        let offer = Offer.of(blob);
+        tried.shown = match (borrow offer) {
+            Some(o) => o.shown(),
+            null => String.from(blobType(blob) ?? "a key"),
+        };
+        if (!open) {
+            return Ok(LOGIN_FAILED);
+        }
+        var used = false;
+        match (borrow offer) {
+            Some(o) => {
+                for (k in this.usedKeys.view()) { used = used || k.view() == o.key.view(); }
+                tried.key.extend(o.key.view());
+            }
+            null => {}
+        }
+        let session = this.session.view();
+        let user = login.peer.user.view();
+        if (used) {
+            tried.why = String.from("a key that has been used already");
+        } else if (bound && host != this.hostKey.view()) {
+            tried.why = String.from("for another server's host key");
+        } else {
+            tried.grant = login.grant(algorithm, blob, mut tried.why);
+        }
+        if (!signed) {
+            let would = tried.grant.isSome();
+            if (!would) {
+                var line = String.create();
+                line.format($"a key of {user} is not taken: {tried.shown} ({tried.why})");
+                logAt(LOG_VERBOSE, line.view());
+            }
+            tried.grant = null;
+            return Ok(if (would) LOGIN_WOULD else LOGIN_REFUSED);
+        }
+        if (tried.grant.isSome()) {
+            let good = if (bound) verifyBoundLogin(session, user, algorithm, blob, host, signature)
+                else verifyLogin(session, user, algorithm, blob, signature);
+            if (!good) {
+                tried.grant = null;
+                tried.why = String.from("its signature is wrong");
+            }
+        }
+        tried.proof.format($"publickey {algorithm} ");
+        tried.proof.append(Base64.encode(blob, true).view());
+        return Ok(LOGIN_FAILED);
+    }
+
+    /// The methods that a login can go on with: the first of each way that is left.
+    fn goingOn(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (w in this.ways.view()) {
+            let m = match (w.view().splitOnce(",")) { Some(p) => p.left, null => w.view() };
+            if (m != "none" && !holdsText(out.view(), m)) { out.push(String.from(m)); }
+        }
+        return out;
+    }
+
+    fn canGoOnWith(borrow this, method: StringView) -> bool {
+        for (w in this.ways.view()) {
+            if (w.view() == method ||
+                (w.view().startsWith(method) && w.view()[method.length..].startsWith(","))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Takes a method that succeeded off the ways that begin with it; true when one of them is at its end.
+    fn advance(borrow mut this, method: StringView) -> bool {
+        for (i in 0..this.ways.length) {
+            if (this.ways[i].view() == method) {
+                return true;
+            }
+            let p = this.ways[i].view().splitOnce(",") ?? { continue; };
+            if (p.left == method) {
+                let rest = String.from(p.right);
+                this.ways[i] = rest;
+            }
+        }
+        return false;
     }
 
     /// Starts the user's process; the end of the link to it that is for the network process.
@@ -368,7 +569,7 @@ fn putLimits(out: borrow mut Vector<u8>, config: borrow Config) {
 
 fn putGrant(out: borrow mut Vector<u8>, g: borrow Grant) {
     Wire.string(out, g.command.view().bytes());
-    for (b in [g.terminal, g.ports, g.agent, g.x11, g.userRc]) { Wire.boolean(out, b); }
+    for (b in [g.terminal, g.ports, g.agent, g.x11, g.userRc, g.newPassword]) { Wire.boolean(out, b); }
     putTexts(out, g.environment.view());
     putTexts(out, g.opens.view());
     putTexts(out, g.listens.view());
@@ -381,6 +582,7 @@ fn takeGrant(r: borrow mut Reader) -> Result<Grant, SshError> => Ok(Grant {
     agent: r.boolean()?,
     x11: r.boolean()?,
     userRc: r.boolean()?,
+    newPassword: r.boolean()?,
     environment: takeTexts(r)?,
     opens: takeTexts(r)?,
     listens: takeTexts(r)?,

@@ -7,6 +7,7 @@ struct Login {
     config: Config;
     peer: Peer;
     account: Account?;
+    secret: Secret?;
 }
 
 impl Login {
@@ -27,7 +28,10 @@ impl Login {
             localPort: here.port.view().parseInt<u16>() ?? 0,
         };
         match (Config.from(source, Some(borrow peer))) {
-            Ok(c) => { return Login { config: c, peer: peer, account: account }; }
+            Ok(c) => {
+                let secret = if (effectiveUser() == 0) Secret.named(user) else null;
+                return Login { config: c, peer: peer, account: account, secret: secret };
+            }
             Err(e) => {
                 logAt(LOG_ERROR, e.text().view());
                 return null;
@@ -36,8 +40,21 @@ impl Login {
     }
 
     /// Whether the configuration, and who this process runs as, let this user log in at all.
-    fn allowed(borrow this) -> bool {
-        let a = this.account.asBorrow() ?? { return false; };
+    fn allowed(borrow this, why: borrow mut String) -> bool {
+        let a = this.account.asBorrow() ?? {
+            why = String.from("no such user");
+            return false;
+        };
+        match (borrow this.secret) {
+            Some(s) => {
+                if (s.locked() || s.accountOver()) {
+                    why = String.from(if (s.locked()) "the account is locked" else "the account has expired");
+                    return false;
+                }
+            }
+            null => {}
+        }
+        why = String.from("the configuration does not let this user in");
         let me = effectiveUser();
         if (me != 0 && me != a.user) {
             return false; // only root can become someone else
@@ -45,7 +62,11 @@ impl Login {
         if (a.user == 0 && this.config.text("permitrootlogin") == Some("no")) {
             return false;
         }
-        return this.config.admits(this.peer);
+        if (!this.config.admits(this.peer)) {
+            return false;
+        }
+        why = String.create();
+        return true;
     }
 
     /// Whether `grant` may be used by this user, whose name may be root's.
@@ -57,10 +78,7 @@ impl Login {
 
     /// What the key or certificate `blob` may do here; null, with the reason in `why`, if it may not log in.
     fn grant(borrow this, algorithm: StringView, blob: Slice<u8>, why: borrow mut String) -> Grant? {
-        if (!this.allowed()) {
-            why = String.from(
-                if (this.account.isNull()) "no such user" else "the configuration does not let this user in",
-            );
+        if (!this.allowed(mut why)) {
             return null;
         }
         let c = borrow this.config;
@@ -77,6 +95,111 @@ impl Login {
         let g = this.byAuthority(offer, mut why) ?? this.byFiles(offer, mut why) ?? this.byCommand(offer, mut why) ??
             { return null; };
         return if (this.suits(g)) Some(g) else null;
+    }
+
+    /// What a password lets this user do; null if it does not.
+    fn byPassword(borrow this, password: StringView, why: borrow mut String) -> Grant? {
+        // The work first, so that how long it takes says nothing.
+        let right = passwordRight(this.secret, password, this.config.flag("permitemptypasswords"));
+        if (!this.allowed(mut why)) {
+            return null;
+        }
+        if (this.account.asBorrow()!.user == 0 && this.config.text("permitrootlogin") != Some("yes")) {
+            why = String.from("the configuration does not take a password for root");
+            return null;
+        }
+        if (!right) {
+            return null;
+        }
+        var g = Grant.everything();
+        if (this.secret.asBorrow()!.tooOld()) {
+            g.newPassword = true;
+            g.ports = false;
+            g.agent = false;
+            g.x11 = false;
+            g.userRc = false;
+        }
+        return g;
+    }
+
+    /// What a trusted host's word that `name` is its user lets this user do; the signature is the caller's to check.
+    fn byHost(
+        borrow this,
+        algorithm: StringView,
+        blob: Slice<u8>,
+        host: StringView,
+        name: StringView,
+        why: borrow mut String,
+    ) -> Grant? {
+        if (!this.allowed(mut why)) {
+            return null;
+        }
+        let c = borrow this.config;
+        if (!holdsText(c.words("hostbasedacceptedalgorithms"), algorithm)) {
+            why = String.from("an algorithm that is not allowed");
+            return null;
+        }
+        let offer = Offer.of(blob) ?? { return null; };
+        if (!this.strong(offer, mut why) || this.revoked(offer, mut why)) {
+            return null;
+        }
+        // Its own name for itself counts only where the configuration says so.
+        let said = if (host.endsWith(".")) host[..host.length - 1] else host;
+        let own = c.flag("hostbasedusesnamefrompacketonly");
+        let lookup = if (own) said else this.peer.host.view();
+        let address = if (own) said else this.peer.address.view();
+        if (!this.trusts(lookup, address, name)) {
+            why = String.from("no file trusts that user of that host");
+            return null;
+        }
+        let a = this.account.asBorrow()!;
+        var known: bool? = null;
+        let now = realSeconds();
+        match (readText("/etc/ssh/ssh_known_hosts")) {
+            Some(t) => { known = knowsHost(t.view(), offer, lookup, now); }
+            null => {}
+        }
+        if (known != Some(false) && !c.flag("ignoreuserknownhosts")) {
+            let path = under(a.home.view(), ".ssh/known_hosts");
+            match (a.readOwn(path.view(), c.flag("strictmodes"))) {
+                Some(t) => { known = knowsHost(t.view(), offer, lookup, now) ?? known; }
+                null => {}
+            }
+        }
+        if (known != Some(true)) {
+            why = String.from("that host's key is not known");
+            return null;
+        }
+        let g = Grant.everything();
+        return if (this.suits(g)) Some(g) else null;
+    }
+
+    /// Whether the system's files or the user's own trust `name` at a host.
+    fn trusts(borrow this, host: StringView, address: StringView, name: StringView) -> bool {
+        let a = this.account.asBorrow()!;
+        let user = a.name.view();
+        if (a.user != 0) {
+            for (path in ["/etc/hosts.equiv", "/etc/ssh/shosts.equiv"]) {
+                let text = readText(path) ?? { continue; };
+                match (trustsUser(text.view(), host, address, name, user)) {
+                    Some(good) => { return good; }
+                    null => {}
+                }
+            }
+        }
+        let ignore = this.config.text("ignorerhosts") ?? "yes";
+        for (file in [".rhosts", ".shosts"]) {
+            if (ignore == "yes" || (ignore == "shosts-only" && file == ".rhosts")) {
+                continue;
+            }
+            let path = under(a.home.view(), file);
+            let text = a.readOwn(path.view(), true) ?? { continue; };
+            match (trustsUser(text.view(), host, address, name, user)) {
+                Some(good) => { return good; }
+                null => {}
+            }
+        }
+        return false;
     }
 
     fn strong(borrow this, offer: borrow Offer, why: borrow mut String) -> bool {

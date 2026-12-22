@@ -2,7 +2,7 @@
 
     python3 -I tools/settings_check.py [--only NAME]
 
-Run as root, with a user to log in as (--user, made with `useradd -m`): much of this is about becoming a user."""
+Run as root, with a user to log in as (--user, made with `useradd -m -p '*'`): much of this is about becoming a user."""
 
 import argparse, ctypes, os, pwd, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
@@ -793,6 +793,90 @@ def traffic_classes(bed):
     with Server(bed, "IPQoS none") as s: same(class_of(s, "-tt"), [0])
 
 
+def with_password(s, password, *command, methods="password", key=None, prompts=1, user=None, **kw):
+    """Logs in with a password, which a helper gives to ssh: `password` may be a list, one for each question."""
+    bed = s.bed
+    words = [password] if isinstance(password, str) else password
+    count = bed.write("", "count")
+    give = bed.write("#!/bin/sh\nn=$(wc -l < %s); echo >> %s\ncase $n in\n%s*) exit 1;; esac\n" % (count, count, "".join(
+        f"{i}) cat <<'END'\n{w}\nEND\n;;\n" for i, w in enumerate(words))), "askpass", 0o755)
+    o = s.options(key or "key")
+    o[o.index("BatchMode=yes")] = "BatchMode=no"
+    if key is None: o = o[:-2]
+    return run(["ssh", *o, "-o", f"PreferredAuthentications={methods}", "-o", f"NumberOfPasswordPrompts={prompts}", "-p", s.port,
+                f"{user or bed.user}@127.0.0.1", *command], env={**os.environ, "SSH_ASKPASS": str(give), "SSH_ASKPASS_REQUIRE": "force"},
+               stdin=subprocess.DEVNULL, **kw)
+
+
+@check
+def passwords(bed):
+    libcrypt = ctypes.CDLL("libcrypt.so.1")
+    libcrypt.crypt.restype = ctypes.c_char_p
+    crypt = lambda word, how: libcrypt.crypt(word.encode(), how.encode()).decode()
+    change = lambda *o: run(["usermod", *o, bed.user])
+    old = [l.split(":") for l in Path("/etc/shadow").read_text().splitlines() if l.startswith(bed.user + ":")][0]
+    word = "it's a \u00fcber s3cret $x"
+    try:
+        with Server(bed, "") as s:
+            for how in ("$6$abcdefgh$", "$5$rounds=2000$abcdefgh$", "$y$j9T$abcdefghijklmnopqrstu/$", "$2b$05$abcdefghijklmnopqrstuu"):
+                change("-p", crypt(word, how))
+                for m in ("password", "keyboard-interactive"):
+                    same(with_password(s, word, "echo in", methods=m).stdout, b"in\n")
+                    with_password(s, word + "x", "true", methods=m, ok=255)
+                    same(with_password(s, ["no", "", word], "echo in", methods=m, prompts=3).stdout, b"in\n")
+            holds(s.text(), f"Accepted password for {bed.user} from 127.0.0.1")
+            holds(s.text(), f"Failed keyboard-interactive for {bed.user} from 127.0.0.1")
+            with_password(s, word, "true", user="nobodyhere", ok=255)
+            with_password(s, "", "true", user="root", ok=255)
+            holds(s.text(), "does not take a password for root")
+            # A key goes on as before, and an account that is locked or over does not, by either.
+            s.ssh("true")
+            change("-L")
+            s.refused()
+            with_password(s, word, "true", ok=255)
+            change("-U")
+            change("-e", "2020-01-01")
+            s.refused()
+            holds(s.text(), "the account has expired")
+            change("-e", "")
+            run(["chage", "-d", "0", bed.user])
+            r = with_password(s, word, "echo in", ok=None)
+            holds(r.stderr, "Your password has expired")
+            assert b"in\n" not in r.stdout and r.returncode != 0, r
+            run(["chage", "-d", "2020-01-01", "-M", "30", bed.user])
+            holds(with_password(s, word, "echo in", ok=None).stderr, "Your password has expired")
+            run(["chage", "-M", "-1", bed.user])
+        with Server(bed, "PasswordAuthentication no") as s:
+            for m in ("password", "keyboard-interactive"):
+                with_password(s, word, "true", methods=m, ok=255)
+            r = run(["ssh", *s.options("other"), "-p", s.port, f"{bed.user}@127.0.0.1"], ok=255)
+            holds(r.stderr, "Permission denied (publickey).")
+        with Server(bed, "PasswordAuthentication no\nMatch User nobody," + bed.user + "\nPasswordAuthentication yes\nMaxAuthTries 2") as s:
+            with_password(s, word, "true")
+            with_password(s, ["a", "b", word], "true", prompts=3, ok=255)
+        # More than one method.
+        with Server(bed, "AuthenticationMethods publickey,password publickey,publickey\nExposeAuthInfo yes",
+                    keys='environment="A=1" ' + bed.pub("key") + "\nno-pty " + bed.pub("rsa")) as s:
+            s.refused()
+            with_password(s, word, "true", ok=255)
+            r = with_password(s, word, "cat $SSH_USER_AUTH", methods="publickey,password", key="key")
+            same([l.split()[0] for l in r.stdout.decode().splitlines()], ["publickey", "password"])
+            holds(s.text(), f"Partial publickey for {bed.user}")
+            same(s.ssh("cat $SSH_USER_AUTH", more=["-i", str(bed.dir / "rsa")]).stdout.count(b"publickey"), 2)
+            # What one of the keys forbids stays forbidden.
+            holds(s.ssh("tty", more=["-tt", "-i", str(bed.dir / "rsa")], ok=255, stdin=subprocess.DEVNULL).stderr, "PTY allocation request failed")
+        with Server(bed, "AuthenticationMethods password,publickey") as s:
+            r = with_password(s, word, "echo in", methods="publickey,password", key="key")
+            same(r.stdout, b"in\n")
+        change("-p", "")
+        with Server(bed, "") as s, Server(bed, "PermitEmptyPasswords yes") as open_:
+            with_password(s, "", "true", ok=255)
+            same(run(["ssh", *open_.options("other"), "-p", open_.port, f"{bed.user}@127.0.0.1", "echo in"]).stdout, b"in\n")
+    finally:
+        change("-p", old[1], "-e", old[7] and time.strftime("%Y-%m-%d", time.gmtime(int(old[7]) * 86400)))
+        run(["chage", "-d", old[2] or "-1", "-M", old[4] or "-1", bed.user])
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))
@@ -802,7 +886,7 @@ def main():
     a = p.parse_args()
     if os.geteuid() != 0: sys.exit("run this as root")
     bed = Bed(a.server, a.user, tempfile.mkdtemp(prefix="ceessh-settings-"))
-    alone = {environments_and_messages, short_commands}  # the first changes the system's files
+    alone = {environments_and_messages, passwords, short_commands}  # the first two change the system's files
     chosen = [c for c in CHECKS if not a.only or a.only in c.__name__]
     failed = 0
 

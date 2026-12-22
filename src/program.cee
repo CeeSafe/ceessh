@@ -11,6 +11,10 @@ public struct Program {
 
 /// The program for a session whose client asked for `asked` (null for a shell).
 public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?) -> Program {
+    if (grant.newPassword) {
+        let words = "echo 'Your password has expired: change it now, and then log in again.' >&2; exec passwd";
+        return Program { command: Some(String.from(words)), sftp: false, replaced: null };
+    }
     let forced = config.text("forcecommand") ?? grant.command.view();
     if (forced.length == 0) {
         return programOf(asked, null);
