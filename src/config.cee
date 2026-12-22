@@ -1,0 +1,382 @@
+// The server's configuration: `sshd_config`, as OpenSSH's sshd_config(5) describes it. The first value of a keyword
+// is the one that counts. A keyword or value that this server does not have is an error that names it: a security
+// setting is never skipped in silence.
+
+/// Whether root may log in (`PermitRootLogin`).
+@derive(Equal)
+public enum RootLogin {
+    Yes,
+    /// By key, not by password.
+    WithoutPassword,
+    /// By a key whose `authorized_keys` line names a command.
+    ForcedCommandsOnly,
+    No,
+}
+
+/// A program that runs for `subsystem` requests of a name.
+public struct Subsystem {
+    public name: String;
+    public command: String;
+}
+
+public struct Config {
+    public ports: Vector<u16>;
+    public listen: Vector<String>;
+    public hostKeyFiles: Vector<String>;
+    public authorizedKeysFiles: Vector<String>;
+    public rootLogin: RootLogin;
+    public publicKeys: bool;
+    public strictModes: bool;
+    public terminals: bool;
+    public loginGraceSeconds: u64;
+    public limits: Limits;
+    public acceptEnvironment: Vector<String>;
+    public subsystems: Vector<Subsystem>;
+    public banner: String;
+    public allowUsers: Vector<String>;
+    public denyUsers: Vector<String>;
+    public forceCommand: String;
+    public pidFile: String;
+    public algorithms: Algorithms;
+    /// The keywords seen, in lower case: a second one is ignored, except where a keyword adds to a list.
+    seen: Vector<String>;
+}
+
+/// A line of the configuration that cannot be used.
+public struct ConfigError {
+    public line: u32;
+    public message: String;
+}
+
+impl Config {
+    public fn defaults() -> Config => Config {
+        ports: Vector<u16>.create(),
+        listen: Vector<String>.create(),
+        hostKeyFiles: Vector<String>.create(),
+        authorizedKeysFiles: Vector<String>.create(),
+        rootLogin: RootLogin.WithoutPassword,
+        publicKeys: true,
+        strictModes: true,
+        terminals: true,
+        loginGraceSeconds: 120,
+        limits: Limits.defaults(),
+        acceptEnvironment: Vector<String>.create(),
+        subsystems: Vector<Subsystem>.create(),
+        banner: String.create(),
+        allowUsers: Vector<String>.create(),
+        denyUsers: Vector<String>.create(),
+        forceCommand: String.create(),
+        pidFile: String.create(),
+        algorithms: Algorithms.defaults(),
+        seen: Vector<String>.create(),
+    };
+
+    /// Fills in what the configuration left out.
+    public fn finish(borrow mut this) {
+        if (this.ports.length == 0) {
+            this.ports.push(22);
+        }
+        if (this.authorizedKeysFiles.length == 0) {
+            this.authorizedKeysFiles.push(String.from(".ssh/authorized_keys"));
+            this.authorizedKeysFiles.push(String.from(".ssh/authorized_keys2"));
+        }
+        if (this.hostKeyFiles.length == 0) {
+            this.hostKeyFiles.push(String.from("/etc/ssh/ssh_host_ed25519_key"));
+            this.hostKeyFiles.push(String.from("/etc/ssh/ssh_host_ecdsa_key"));
+        }
+    }
+
+    /// Reads a whole file.
+    public fn read(borrow mut this, text: StringView) -> Result<void, ConfigError> {
+        var number: u32 = 0;
+        for (line in text.split("\n")) {
+            number += 1;
+            match (this.line(line)) {
+                Ok() => {}
+                Err(message) => { return Err(ConfigError { line: number, message: message }); }
+            }
+        }
+        return Ok();
+    }
+
+    /// Takes one line: `Keyword value ...` or `Keyword=value`.
+    public fn line(borrow mut this, line: StringView) -> Result<void, String> {
+        var words = Vector<String>.create();
+        splitWords(line, mut words)?;
+        if (words.length == 0) {
+            return Ok();
+        }
+        let shown = words.remove(0);
+        var key = String.create();
+        for (c in shown.view().bytes()) {
+            key.appendAscii(if (c >= 'A' && c <= 'Z') c + 32 else c & 0x7F);
+        }
+        if (words.length == 0) {
+            return Err(refusal(shown.view(), "needs a value"));
+        }
+        let repeats = match (key.view()) {
+            "port" | "listenaddress" | "hostkey" | "acceptenv" | "allowusers" | "denyusers" | "subsystem" => true,
+            _ => false,
+        };
+        if (!repeats) {
+            for (s in this.seen.view()) {
+                if (s.view() == key.view()) {
+                    return Ok();
+                }
+            }
+            this.seen.push(key.clone());
+        }
+        let first = words[0].view();
+        match (key.view()) {
+            "port" => {
+                let port = first.parseInt<u16>() ?? { return Err(refusal(shown.view(), "is not a port")); };
+                if (port == 0) {
+                    return Err(refusal(shown.view(), "is not a port"));
+                }
+                this.ports.push(port);
+            }
+            "listenaddress" => { this.listen.push(words.remove(0)); }
+            "hostkey" => { this.hostKeyFiles.push(words.remove(0)); }
+            "authorizedkeysfile" => {
+                for (w in words.drain()) {
+                    if (w.view() != "none") { this.authorizedKeysFiles.push(w); }
+                }
+            }
+            "permitrootlogin" => {
+                this.rootLogin = match (first) {
+                    "yes" => RootLogin.Yes,
+                    "prohibit-password" | "without-password" => RootLogin.WithoutPassword,
+                    "forced-commands-only" => RootLogin.ForcedCommandsOnly,
+                    "no" => RootLogin.No,
+                    _ => { return Err(refusal(shown.view(), "has a value that is not known")); }
+                };
+            }
+            "pubkeyauthentication" => { this.publicKeys = yesNo(shown.view(), first)?; }
+            "strictmodes" => { this.strictModes = yesNo(shown.view(), first)?; }
+            "permittty" => { this.terminals = yesNo(shown.view(), first)?; }
+            "logingracetime" => {
+                this.loginGraceSeconds = seconds(first) ?? { return Err(refusal(shown.view(), "is not a time")); };
+            }
+            "maxauthtries" => {
+                let n = first.parseInt<u32>() ?? { return Err(refusal(shown.view(), "is not a number")); };
+                this.limits.authTries = if (n == 0) 1 else n;
+            }
+            "maxsessions" => {
+                this.limits.channels =
+                    first.parseInt<u16>() ?? { return Err(refusal(shown.view(), "is not a number")); } as usize;
+            }
+            "acceptenv" => { append(mut this.acceptEnvironment, words); }
+            "allowusers" => { append(mut this.allowUsers, words); }
+            "denyusers" => { append(mut this.denyUsers, words); }
+            "subsystem" => {
+                if (words.length < 2) {
+                    return Err(refusal(shown.view(), "needs a name and a command"));
+                }
+                let name = words.remove(0);
+                for (s in this.subsystems.view()) {
+                    if (s.name.view() == name.view()) { return Err(refusal(shown.view(), "is given twice")); }
+                }
+                this.subsystems.push(Subsystem { name: name, command: joined(words.view()) });
+            }
+            "banner" => { if (first != "none") { this.banner = words.remove(0); } }
+            "forcecommand" => { if (first != "none") { this.forceCommand = joined(words.view()); } }
+            "pidfile" => { if (first != "none") { this.pidFile = words.remove(0); } }
+            "ciphers" => { setAlgorithms(shown.view(), first, mut this.algorithms.ciphers)?; }
+            "macs" => { setAlgorithms(shown.view(), first, mut this.algorithms.macs)?; }
+            "kexalgorithms" => { setAlgorithms(shown.view(), first, mut this.algorithms.kex)?; }
+            // What this server does not do yet: taken when the value asks for exactly that.
+            "passwordauthentication" | "kbdinteractiveauthentication" | "challengeresponseauthentication" |
+                "hostbasedauthentication" | "gssapiauthentication" | "kerberosauthentication" | "usepam" |
+                "allowtcpforwarding" | "allowstreamlocalforwarding" | "allowagentforwarding" | "x11forwarding" |
+                "permittunnel" | "gatewayports" | "printlastlog" | "usedns" | "permituserenvironment" |
+                "permituserrc" | "permitemptypasswords" | "compression" | "printmotd" => {
+                if (first != "no") {
+                    return Err(refusal(shown.view(), "is not supported yet: only 'no' is"));
+                }
+            }
+            "disableforwarding" => {
+                if (first != "yes") {
+                    return Err(refusal(shown.view(), "is not supported yet: only 'yes' is"));
+                }
+            }
+            _ => { return Err(refusal(shown.view(), "is not supported")); }
+        }
+        return Ok();
+    }
+
+    /// Whether `AllowUsers` and `DenyUsers` let `user` in. Patterns with a host are not supported and match no one
+    /// in `AllowUsers` and everyone in `DenyUsers`: the safe side of each.
+    public fn admits(borrow this, user: StringView) -> bool {
+        for (p in this.denyUsers.view()) {
+            if (p.view().contains("@") || matches(p.view(), user)) {
+                return false;
+            }
+        }
+        if (this.allowUsers.length == 0) {
+            return true;
+        }
+        for (p in this.allowUsers.view()) {
+            if (!p.view().contains("@") && matches(p.view(), user)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether the client may set the environment variable `name`.
+    public fn acceptsVariable(borrow this, name: StringView) -> bool {
+        for (p in this.acceptEnvironment.view()) {
+            if (matches(p.view(), name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// Moves `from`'s words to the end of `to`.
+fn append(to: borrow mut Vector<String>, from: Vector<String>) {
+    var words = from;
+    for (w in words.drain()) {
+        to.push(w);
+    }
+}
+
+fn joined(words: Slice<String>) -> String {
+    var out = String.create();
+    for (i in 0..words.length) {
+        if (i > 0) {
+            out.append(" ");
+        }
+        out.append(words[i].view());
+    }
+    return out;
+}
+
+fn refusal(keyword: StringView, why: StringView) -> String {
+    var out = String.from(keyword);
+    out.append(" ");
+    out.append(why);
+    return out;
+}
+
+fn yesNo(keyword: StringView, value: StringView) -> Result<bool, String> => match (value) {
+    "yes" | "true" => Ok(true),
+    "no" | "false" => Ok(false),
+    _ => Err(refusal(keyword, "must be yes or no")),
+};
+
+/// `120`, `2m`, `1h30m` (sshd_config(5), TIME FORMATS), in seconds.
+public fn seconds(text: StringView) -> u64? {
+    var total: u64 = 0;
+    var n: u64 = 0;
+    var digits = false;
+    for (c in text.bytes()) {
+        if (c >= '0' && c <= '9') {
+            n = n.checkedMul(10)?.checkedAdd((c - '0') as u64)?;
+            digits = true;
+            continue;
+        }
+        if (!digits) {
+            return null;
+        }
+        let unit: u64 = match (c) {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3600,
+            'd' | 'D' => 86400,
+            'w' | 'W' => 604800,
+            _ => { return null; }
+        };
+        total = total.checkedAdd(n.checkedMul(unit)?)?;
+        n = 0;
+        digits = false;
+    }
+    if (text.length == 0) {
+        return null;
+    }
+    return total.checkedAdd(n);
+}
+
+/// Replaces `list` by the names of `value`, each of which must be in it: `list` holds all there are.
+fn setAlgorithms(keyword: StringView, value: StringView, list: borrow mut Vector<String>) -> Result<void, String> {
+    var chosen = Vector<String>.create();
+    for (name in value.split(",")) {
+        var known = false;
+        for (have in list.view()) {
+            if (have.view() == name) { known = true; }
+        }
+        if (!known) {
+            var why = String.from("names an algorithm this server does not have: ");
+            why.append(name);
+            return Err(refusal(keyword, why.view()));
+        }
+        chosen.push(String.from(name));
+    }
+    list = chosen;
+    return Ok();
+}
+
+/// The words of a line, up to a comment: separated by blanks (and one `=` after the first), with `"` around a word
+/// that holds blanks.
+fn splitWords(line: StringView, words: borrow mut Vector<String>) -> Result<void, String> {
+    let text = line.bytes();
+    var at: usize = 0;
+    loop {
+        while (at < text.length &&
+            (text[at] == ' ' || text[at] == '\t' || text[at] == '\r' || (text[at] == '=' && words.length == 1))) {
+            at += 1;
+        }
+        if (at >= text.length || text[at] == '#') {
+            return Ok();
+        }
+        var word = Vector<u8>.create();
+        var quoted = false;
+        while (at < text.length) {
+            let c = text[at];
+            if (c == '"') {
+                quoted = !quoted;
+            } else if (!quoted && (c == ' ' || c == '\t' || c == '\r' || (c == '=' && words.length == 0))) {
+                break;
+            } else {
+                word.push(c);
+            }
+            at += 1;
+        }
+        if (quoted) {
+            return Err(String.from("a quote is not closed"));
+        }
+        match (String.fromUtf8(word)) {
+            Ok(w) => { words.push(w); }
+            Err(_) => { return Err(String.from("a word is not UTF-8")); }
+        }
+    }
+}
+
+/// Whether `text` matches `pattern`, in which `*` stands for any characters and `?` for one (ssh_config(5), PATTERNS).
+public fn matches(pattern: StringView, text: StringView) -> bool {
+    let p = pattern.bytes();
+    let t = text.bytes();
+    var i: usize = 0;
+    var k: usize = 0;
+    var star: usize? = null;
+    var mark: usize = 0;
+    while (k < t.length) {
+        if (i < p.length && p[i] == '*') {
+            star = Some(i);
+            mark = k;
+            i += 1;
+        } else if (i < p.length && (p[i] == '?' || p[i] == t[k])) {
+            i += 1;
+            k += 1;
+        } else {
+            i = (star ?? { return false; }) + 1;
+            mark += 1;
+            k = mark;
+        }
+    }
+    while (i < p.length && p[i] == '*') {
+        i += 1;
+    }
+    return i == p.length;
+}

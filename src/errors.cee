@@ -1,0 +1,56 @@
+// What ends a connection, and the reason code it is reported with (RFC 4253 §11.1).
+
+/// Why a connection cannot go on. Every one of them ends it: SSH has no way to recover from a malformed packet.
+@derive(Equal)
+public enum SshError {
+    /// A packet or a field in it does not have the form its message type gives it.
+    Malformed,
+    /// The peer's first line is not an SSH-2 identification line.
+    BadVersion,
+    /// The two sides have no algorithm in common for some role.
+    NoCommonAlgorithm,
+    /// A packet's authentication tag is wrong.
+    BadMac,
+    /// A packet longer than this server takes.
+    PacketTooLarge,
+    /// The key exchange failed: a bad public value, or a signature that could not be made.
+    KeyExchange,
+    /// A message that the protocol does not allow at this point.
+    Unexpected,
+    /// More failed attempts to log in than allowed.
+    TooManyAttempts,
+    /// The system's random source failed.
+    Random,
+    /// The peer sent SSH_MSG_DISCONNECT.
+    Disconnected,
+    /// The peer sent more data than its window allows.
+    WindowExceeded,
+}
+
+impl SshError {
+    /// The error in words, for the log and the disconnect message.
+    public fn message(this) -> StringView => match (this) {
+        SshError.Malformed => "malformed packet",
+        SshError.BadVersion => "invalid SSH identification string",
+        SshError.NoCommonAlgorithm => "no matching algorithm found",
+        SshError.BadMac => "message authentication code incorrect",
+        SshError.PacketTooLarge => "bad packet length",
+        SshError.KeyExchange => "key exchange failed",
+        SshError.Unexpected => "message not allowed at this point",
+        SshError.TooManyAttempts => "too many authentication failures",
+        SshError.Random => "no random data",
+        SshError.Disconnected => "disconnected by the peer",
+        SshError.WindowExceeded => "channel window exceeded",
+    };
+
+    /// The reason code of SSH_MSG_DISCONNECT.
+    public fn reason(this) -> u32 => match (this) {
+        SshError.BadVersion => 8,
+        SshError.NoCommonAlgorithm | SshError.KeyExchange => 3,
+        SshError.BadMac => 5,
+        SshError.TooManyAttempts => 14,
+        SshError.Random => 10,
+        SshError.Disconnected => 11,
+        _ => 2,
+    };
+}

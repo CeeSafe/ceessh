@@ -1,0 +1,754 @@
+// A server's side of one SSH connection: logging in (RFC 4252) and channels (RFC 4254) over the transport. Like it,
+// this does no I/O: `receive` takes what arrived, `next` says what the caller must do or answer, and `output` holds
+// what must be sent.
+
+const MSG_USERAUTH_REQUEST: u8 = 50;
+const MSG_USERAUTH_FAILURE: u8 = 51;
+const MSG_USERAUTH_SUCCESS: u8 = 52;
+const MSG_USERAUTH_BANNER: u8 = 53;
+const MSG_USERAUTH_PK_OK: u8 = 60;
+const MSG_GLOBAL_REQUEST: u8 = 80;
+const MSG_REQUEST_SUCCESS: u8 = 81;
+const MSG_REQUEST_FAILURE: u8 = 82;
+const MSG_CHANNEL_OPEN: u8 = 90;
+const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+const MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
+const MSG_CHANNEL_WINDOW_ADJUST: u8 = 93;
+const MSG_CHANNEL_DATA: u8 = 94;
+const MSG_CHANNEL_EXTENDED_DATA: u8 = 95;
+const MSG_CHANNEL_EOF: u8 = 96;
+const MSG_CHANNEL_CLOSE: u8 = 97;
+const MSG_CHANNEL_REQUEST: u8 = 98;
+const MSG_CHANNEL_SUCCESS: u8 = 99;
+const MSG_CHANNEL_FAILURE: u8 = 100;
+const MSG_PING: u8 = 192;
+const MSG_PONG: u8 = 193;
+
+/// What a client may have on its way to us in one channel, and the longest data message, as OpenSSH's.
+const WINDOW: u32 = 2 * 1024 * 1024;
+const MAX_DATA: u32 = 32 * 1024;
+
+/// Requests to log in on one connection, whatever became of them.
+const MAX_AUTH_REQUESTS: u32 = 128;
+
+/// The limits of a connection.
+public struct Limits {
+    /// Failed attempts to log in before the connection is ended (`MaxAuthTries`).
+    public authTries: u32;
+    /// Channels at one time (`MaxSessions`).
+    public channels: usize;
+
+    public fn defaults() -> Limits => Limits { authTries: 6, channels: 10 };
+}
+
+/// How a client asks to log in.
+public enum AuthMethod {
+    /// `none`: it asks what is allowed.
+    None,
+    /// A public key: the signature algorithm, the key's blob, and whether the request held the key's good signature.
+    /// Without one, the client asks whether the key would do.
+    PublicKey(String, Vector<u8>, bool),
+}
+
+/// The answer to an attempt to log in.
+@derive(Equal)
+public enum AuthAnswer {
+    /// Logged in.
+    Success,
+    /// This key would do: sign with it.
+    KeyWouldDo,
+    Failure,
+}
+
+/// A terminal as `pty-req` asks for it (RFC 4254 §6.2).
+public struct TerminalRequest {
+    public name: String;
+    public columns: u32;
+    public rows: u32;
+    public width: u32;
+    public height: u32;
+    /// The encoded terminal modes (RFC 4254 §8).
+    public modes: Vector<u8>;
+}
+
+/// What a client asks of a session (RFC 4254 §6).
+public enum SessionRequest {
+    Terminal(TerminalRequest),
+    Environment(String, String),
+    Shell,
+    Command(String),
+    Subsystem(String),
+    /// Columns, rows, width and height in pixels.
+    Resize(u32, u32, u32, u32),
+    /// A signal by its name, without `SIG`.
+    Signal(String),
+    /// RFC 4335, in milliseconds.
+    Break(u32),
+    Other(String),
+}
+
+/// What the caller must do or answer. Answer before calling `next` again.
+public enum Event {
+    /// Sign the key exchange with the host key of this type: `signExchange`.
+    HostKey(String),
+    /// The user of this name asks to log in: `answerAuth`.
+    Auth(String, AuthMethod),
+    /// The client opens a session channel: `accept` or `refuse`.
+    OpenSession(u32),
+    /// A request on a session channel: `answerRequest`.
+    Request(u32, SessionRequest),
+    /// Data for a channel. Say with `consumed` when it has been used, so that the client may send more.
+    Data(u32, Vector<u8>),
+    /// The client sends no more data on this channel.
+    Eof(u32),
+    /// The channel is over on both sides.
+    Closed(u32),
+}
+
+struct Channel {
+    /// The client's number for it.
+    remote: u32;
+    /// What we may still send, and in one message.
+    window: u32;
+    maxData: u32;
+    /// What the client may still send, and what the caller has used since the last window adjustment.
+    ourWindow: u32;
+    used: u32;
+    accepted: bool;
+    eofSent: bool;
+    closeSent: bool;
+    eofSeen: bool;
+    closeSeen: bool;
+}
+
+/// Where the user is in logging in.
+@derive(Equal)
+enum AuthPhase {
+    /// `ssh-userauth` has not been asked for.
+    Before,
+    Trying,
+    Done,
+}
+
+public struct Server {
+    transport: Transport;
+    limits: Limits;
+    phase: AuthPhase;
+    user: String;
+    failures: u32;
+    /// Every request to log in, those that only ask about a key included.
+    requests: u32;
+    /// The request that waits for `answerAuth`: a key's algorithm and blob, for SSH_MSG_USERAUTH_PK_OK.
+    askedAlgorithm: String;
+    askedKey: Vector<u8>;
+    askedNone: bool;
+    waiting: bool;
+    channels: Vector<Channel?>;
+    /// The channel request that waits for `answerRequest` wants a reply.
+    replyWanted: bool;
+}
+
+impl Server {
+    /// A new connection. `software` names the server in its identification line (`ceessh_0.1`).
+    public fn create(algorithms: Algorithms, software: StringView, limits: Limits) -> Result<Server, SshError> =>
+        Ok(Server {
+            transport: Transport.create(algorithms, software)?,
+            limits: limits,
+            phase: AuthPhase.Before,
+            user: String.create(),
+            failures: 0,
+            requests: 0,
+            askedAlgorithm: String.create(),
+            askedKey: Vector<u8>.create(),
+            askedNone: false,
+            waiting: false,
+            channels: Vector<Channel?>.create(),
+            replyWanted: false,
+        });
+
+    /// Takes bytes that arrived from the client.
+    public fn receive(borrow mut this, bytes: Slice<u8>) {
+        this.transport.receive(bytes);
+    }
+
+    /// The bytes to send to the client. Take off what was sent with `sent`.
+    public fn output(borrow this) -> Slice<u8> => this.transport.output.view();
+
+    /// The first `count` bytes of `output` have been sent.
+    public fn sent(borrow mut this, count: usize) {
+        let out = borrow mut this.transport.output;
+        let left = out.length - count;
+        out.copyWithin(count, 0, left);
+        out.truncate(left);
+    }
+
+    /// The client's identification line, once it has come.
+    public fn clientVersion(borrow this) -> StringView =>
+        StringView.fromUtf8(this.transport.clientLine.view()) ?? "";
+
+    /// Whether the user has logged in.
+    public fn loggedIn(borrow this) -> bool => this.phase == AuthPhase.Done;
+
+    /// Tells the client why the connection ends. Send `output`, then close it.
+    public fn disconnect(borrow mut this, error: SshError) {
+        if (error != SshError.Disconnected) {
+            this.transport.disconnect(error.reason(), error.message());
+        }
+    }
+
+    /// The next thing to do, or null when more bytes are needed. An error ends the connection: `disconnect`.
+    public fn next(borrow mut this) -> Result<Event?, SshError> {
+        loop {
+            match (this.transport.advance()?) {
+                TransportEvent.Idle => { return Ok(null); }
+                TransportEvent.Sign(kind) => { return Ok(Some(Event.HostKey(kind))); }
+                TransportEvent.Message(m) => {
+                    match (this.message(m.view())?) {
+                        Some(e) => { return Ok(Some(e)); }
+                        null => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answers `HostKey`.
+    public fn signExchange(borrow mut this, key: borrow HostKey) -> Result<void, SshError> {
+        let blob = key.blob();
+        let hash = this.transport.hashWith(blob.view());
+        let signature = key.sign(hash.view());
+        return this.transport.signed(blob.view(), hash, signature.view());
+    }
+
+    fn message(borrow mut this, m: Slice<u8>) -> Result<Event?, SshError> {
+        if (this.waiting) {
+            return Err(SshError.Unexpected); // the caller has not answered `Auth`
+        }
+        var r = Reader.of(m);
+        let kind = r.byte()?;
+        match (kind) {
+            MSG_EXT_INFO => { return Ok(null); }
+            MSG_PING => {
+                let data = r.string()?;
+                var pong = Vector<u8>.create();
+                pong.push(MSG_PONG);
+                Wire.string(mut pong, data);
+                this.transport.send(pong)?;
+                return Ok(null);
+            }
+            _ => {}
+        }
+        if (this.phase != AuthPhase.Done) {
+            // Until the user has logged in, nothing above authentication is even looked at.
+            match (kind) {
+                MSG_SERVICE_REQUEST => { return this.serviceRequest(r); }
+                MSG_USERAUTH_REQUEST => {
+                    if (this.phase == AuthPhase.Before) {
+                        return Err(SshError.Unexpected);
+                    }
+                    return this.authRequest(m, r);
+                }
+                _ => { return Err(SshError.Unexpected); }
+            }
+        }
+        match (kind) {
+            MSG_USERAUTH_REQUEST => { return Ok(null); } // ignored after success (RFC 4252 §5.1)
+            MSG_GLOBAL_REQUEST => { return this.globalRequest(r); }
+            MSG_CHANNEL_OPEN => { return this.channelOpen(r); }
+            MSG_CHANNEL_WINDOW_ADJUST => { return this.windowAdjust(r); }
+            MSG_CHANNEL_DATA => { return this.channelData(r); }
+            MSG_CHANNEL_EXTENDED_DATA => { return this.extendedData(r); }
+            MSG_CHANNEL_EOF => { return this.channelEof(r); }
+            MSG_CHANNEL_CLOSE => { return this.channelClose(r); }
+            MSG_CHANNEL_REQUEST => { return this.channelRequest(r); }
+            // Replies to requests this server does not make yet.
+            MSG_REQUEST_SUCCESS | MSG_REQUEST_FAILURE | MSG_CHANNEL_SUCCESS | MSG_CHANNEL_FAILURE => {
+                return Ok(null);
+            }
+            _ => {
+                this.transport.unimplemented()?;
+                return Ok(null);
+            }
+        }
+    }
+
+    // ---- Logging in (RFC 4252) ----
+
+    fn serviceRequest(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let name = r.text()?;
+        r.end()?;
+        if (name != "ssh-userauth" || this.phase != AuthPhase.Before) {
+            return Err(SshError.Unexpected);
+        }
+        this.phase = AuthPhase.Trying;
+        var m = Vector<u8>.create();
+        m.push(MSG_SERVICE_ACCEPT);
+        Wire.string(mut m, name.bytes());
+        this.transport.send(m)?;
+        return Ok(null);
+    }
+
+    fn authRequest(borrow mut this, whole: Slice<u8>, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let user = r.text()?;
+        let service = r.text()?;
+        let method = r.text()?;
+        if (service != "ssh-connection") {
+            return Err(SshError.Unexpected);
+        }
+        // One connection tries one user, as OpenSSH has it, so that `failures` means something.
+        if (this.user.length == 0) {
+            this.user = String.from(user);
+        } else if (this.user.view() != user) {
+            return Err(SshError.Unexpected);
+        }
+        this.askedNone = method == "none";
+        this.requests += 1;
+        if (this.requests > MAX_AUTH_REQUESTS) {
+            return Err(SshError.TooManyAttempts);
+        }
+        match (method) {
+            "none" => {
+                r.end()?;
+                this.waiting = true;
+                return Ok(Some(Event.Auth(String.from(user), AuthMethod.None)));
+            }
+            "publickey" => {
+                let signed = r.boolean()?;
+                let algorithm = r.text()?;
+                let blob = r.string()?;
+                let known = listHas(signatureAlgorithms(), algorithm) && blobType(blob) == keyTypeOf(algorithm);
+                var good = false;
+                if (signed) {
+                    let covered = whole[..whole.length - r.left()];
+                    let signature = r.string()?;
+                    r.end()?;
+                    if (known) {
+                        good = match (PublicKey.parse(blob)) {
+                            Ok(key) => key.verify(algorithm, this.signedText(covered).view(), signature),
+                            Err(_) => false,
+                        };
+                    }
+                } else {
+                    r.end()?;
+                }
+                if (!known || (signed && !good)) {
+                    this.fail()?;
+                    return Ok(null);
+                }
+                this.askedAlgorithm = String.from(algorithm);
+                this.askedKey.clear();
+                this.askedKey.extend(blob);
+                this.waiting = true;
+                var copy = Vector<u8>.create();
+                copy.extend(blob);
+                return Ok(Some(Event.Auth(
+                    String.from(user),
+                    AuthMethod.PublicKey(String.from(algorithm), copy, signed),
+                )));
+            }
+            _ => {
+                this.fail()?;
+                return Ok(null);
+            }
+        }
+    }
+
+    /// What a login's signature covers (RFC 4252 §7): the session, then the request up to the signature.
+    fn signedText(borrow this, request: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        Wire.string(mut out, this.transport.session.view());
+        out.extend(request);
+        return out;
+    }
+
+    /// Answers `Auth`. `KeyWouldDo` is for a key that came without a signature; `Success` for one that had it.
+    public fn answerAuth(borrow mut this, answer: AuthAnswer) -> Result<void, SshError> {
+        if (!this.waiting) {
+            return Err(SshError.Unexpected);
+        }
+        this.waiting = false;
+        match (answer) {
+            AuthAnswer.Success => {
+                this.phase = AuthPhase.Done;
+                var m = Vector<u8>.create();
+                m.push(MSG_USERAUTH_SUCCESS);
+                return this.transport.send(m);
+            }
+            AuthAnswer.KeyWouldDo => {
+                var m = Vector<u8>.create();
+                m.push(MSG_USERAUTH_PK_OK);
+                Wire.string(mut m, this.askedAlgorithm.view().bytes());
+                Wire.string(mut m, this.askedKey.view());
+                return this.transport.send(m);
+            }
+            AuthAnswer.Failure => { return this.fail(); }
+        }
+    }
+
+    fn fail(borrow mut this) -> Result<void, SshError> {
+        // Asking once which methods there are is not an attempt.
+        if (!this.askedNone || this.requests > 1) {
+            this.failures += 1;
+            if (this.failures >= this.limits.authTries) {
+                return Err(SshError.TooManyAttempts);
+            }
+        }
+        var m = Vector<u8>.create();
+        m.push(MSG_USERAUTH_FAILURE);
+        Wire.string(mut m, "publickey".bytes());
+        Wire.boolean(mut m, false);
+        return this.transport.send(m);
+    }
+
+    /// Text shown to the user before logging in (RFC 4252 §5.4).
+    public fn banner(borrow mut this, text: StringView) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        m.push(MSG_USERAUTH_BANNER);
+        Wire.string(mut m, text.bytes());
+        Wire.string(mut m, "".bytes());
+        return this.transport.send(m);
+    }
+
+    // ---- Channels (RFC 4254) ----
+
+    fn globalRequest(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let _ = r.text()?;
+        if (r.boolean()?) {
+            // Nothing is offered yet; a keep-alive only wants any answer.
+            var m = Vector<u8>.create();
+            m.push(MSG_REQUEST_FAILURE);
+            this.transport.send(m)?;
+        }
+        return Ok(null);
+    }
+
+    fn channelOpen(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let kind = r.text()?;
+        let remote = r.u32()?;
+        let window = r.u32()?;
+        let maxData = r.u32()?;
+        var open: usize = 0;
+        var free: usize = this.channels.length;
+        for (i in 0..this.channels.length) {
+            if (this.channels[i].isNull()) {
+                if (free == this.channels.length) { free = i; }
+            } else {
+                open += 1;
+            }
+        }
+        if (kind != "session") {
+            this.refuseRemote(remote, 1)?; // administratively prohibited
+            return Ok(null);
+        }
+        r.end()?;
+        if (open >= this.limits.channels) {
+            this.refuseRemote(remote, 4)?; // resource shortage
+            return Ok(null);
+        }
+        let channel = Channel {
+            remote: remote,
+            window: window,
+            maxData: maxData,
+            ourWindow: WINDOW,
+            used: 0,
+            accepted: false,
+            eofSent: false,
+            closeSent: false,
+            eofSeen: false,
+            closeSeen: false,
+        };
+        if (free == this.channels.length) {
+            this.channels.push(Some(channel));
+        } else {
+            this.channels[free] = Some(channel);
+        }
+        return Ok(Some(Event.OpenSession(truncate<u32>(free))));
+    }
+
+    fn refuseRemote(borrow mut this, remote: u32, reason: u32) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_OPEN_FAILURE);
+        m.pushBE(remote);
+        m.pushBE(reason);
+        Wire.string(mut m, "open failed".bytes());
+        Wire.string(mut m, "".bytes());
+        return this.transport.send(m);
+    }
+
+    fn channel(borrow mut this, id: u32) -> Result<borrow mut Channel, SshError> {
+        let i = id as usize;
+        if (i >= this.channels.length) {
+            return Err(SshError.Unexpected);
+        }
+        return match (this.channels[i].asBorrowMut()) {
+            Some(c) => Ok(c),
+            null => Err(SshError.Unexpected),
+        };
+    }
+
+    /// The open channel a client's message names.
+    fn named(borrow mut this, r: borrow mut Reader) -> Result<u32, SshError> {
+        let id = r.u32()?;
+        let c = this.channel(id)?;
+        if (!c.accepted || c.closeSeen) {
+            return Err(SshError.Unexpected);
+        }
+        return Ok(id);
+    }
+
+    /// Answers `OpenSession`: the channel is open.
+    public fn accept(borrow mut this, id: u32) -> Result<void, SshError> {
+        let c = this.channel(id)?;
+        c.accepted = true;
+        let remote = c.remote;
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_OPEN_CONFIRMATION);
+        m.pushBE(remote);
+        m.pushBE(id);
+        m.pushBE(WINDOW);
+        m.pushBE(MAX_DATA);
+        return this.transport.send(m);
+    }
+
+    /// Answers `OpenSession`: no.
+    public fn refuse(borrow mut this, id: u32) -> Result<void, SshError> {
+        let remote = this.channel(id)?.remote;
+        this.channels[id as usize] = null;
+        return this.refuseRemote(remote, 2);
+    }
+
+    fn windowAdjust(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.named(mut r)?;
+        let more = r.u32()?;
+        r.end()?;
+        let c = this.channel(id)?;
+        c.window = c.window.checkedAdd(more) ?? { return Err(SshError.WindowExceeded); };
+        return Ok(null);
+    }
+
+    fn channelData(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.named(mut r)?;
+        let data = r.string()?;
+        r.end()?;
+        let size = truncate<u32>(data.length);
+        let c = this.channel(id)?;
+        if (size > c.ourWindow) {
+            return Err(SshError.WindowExceeded);
+        }
+        c.ourWindow -= size;
+        if (c.eofSeen || c.closeSent) {
+            return Ok(null);
+        }
+        var copy = Vector<u8>.create();
+        copy.extend(data);
+        return Ok(Some(Event.Data(id, copy)));
+    }
+
+    /// A client has no use for extended data towards a server: it counts against the window and is dropped.
+    fn extendedData(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.named(mut r)?;
+        let _ = r.u32()?;
+        let size = truncate<u32>(r.string()?.length);
+        r.end()?;
+        let c = this.channel(id)?;
+        if (size > c.ourWindow) {
+            return Err(SshError.WindowExceeded);
+        }
+        c.ourWindow -= size;
+        this.consumed(id, size as usize)?;
+        return Ok(null);
+    }
+
+    /// The caller has used `count` bytes of a channel's data, so the client may send as many more.
+    public fn consumed(borrow mut this, id: u32, count: usize) -> Result<void, SshError> {
+        let Ok(c) = this.channel(id) else { return Ok(); };
+        c.used += truncate<u32>(count);
+        if (c.used < WINDOW / 4 || c.eofSeen || c.closeSent) {
+            return Ok();
+        }
+        let more = c.used;
+        c.used = 0;
+        c.ourWindow += more;
+        let remote = c.remote;
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_WINDOW_ADJUST);
+        m.pushBE(remote);
+        m.pushBE(more);
+        return this.transport.send(m);
+    }
+
+    fn channelEof(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.named(mut r)?;
+        r.end()?;
+        this.channel(id)?.eofSeen = true;
+        return Ok(Some(Event.Eof(id)));
+    }
+
+    fn channelClose(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.named(mut r)?;
+        r.end()?;
+        this.channel(id)?.closeSeen = true;
+        this.close(id)?;
+        this.channels[id as usize] = null;
+        return Ok(Some(Event.Closed(id)));
+    }
+
+    fn channelRequest(borrow mut this, request: Reader) -> Result<Event?, SshError> {
+        var r = request;
+        let id = this.named(mut r)?;
+        let name = r.text()?;
+        let wanted = r.boolean()?;
+        let what = match (name) {
+            "pty-req" => {
+                let term = String.from(r.text()?);
+                let columns = r.u32()?;
+                let rows = r.u32()?;
+                let width = r.u32()?;
+                let height = r.u32()?;
+                var modes = Vector<u8>.create();
+                modes.extend(r.string()?);
+                SessionRequest.Terminal(TerminalRequest {
+                    name: term,
+                    columns: columns,
+                    rows: rows,
+                    width: width,
+                    height: height,
+                    modes: modes,
+                })
+            }
+            "env" => {
+                let variable = String.from(r.text()?);
+                SessionRequest.Environment(variable, String.from(r.text()?))
+            }
+            "shell" => SessionRequest.Shell,
+            "exec" => SessionRequest.Command(String.from(r.text()?)),
+            "subsystem" => SessionRequest.Subsystem(String.from(r.text()?)),
+            "window-change" => {
+                let columns = r.u32()?;
+                let rows = r.u32()?;
+                let width = r.u32()?;
+                SessionRequest.Resize(columns, rows, width, r.u32()?)
+            }
+            "signal" => SessionRequest.Signal(String.from(r.text()?)),
+            "break" => SessionRequest.Break(r.u32()?),
+            other => {
+                let _ = r.rest();
+                SessionRequest.Other(String.from(other))
+            }
+        };
+        r.end()?;
+        this.replyWanted = wanted;
+        return Ok(Some(Event.Request(id, what)));
+    }
+
+    /// Answers `Request`.
+    public fn answerRequest(borrow mut this, id: u32, done: bool) -> Result<void, SshError> {
+        if (!this.replyWanted) {
+            return Ok();
+        }
+        this.replyWanted = false;
+        let remote = this.channel(id)?.remote;
+        var m = Vector<u8>.create();
+        m.push(if (done) MSG_CHANNEL_SUCCESS else MSG_CHANNEL_FAILURE);
+        m.pushBE(remote);
+        return this.transport.send(m);
+    }
+
+    /// How many bytes a channel can send now; 0 for one that is gone.
+    public fn room(borrow mut this, id: u32) -> usize => match (this.channel(id)) {
+        Ok(c) => if (c.eofSent || c.closeSent) 0 else c.window as usize,
+        Err(_) => 0,
+    };
+
+    /// Sends data on a channel, at most `room` bytes; on the standard error stream when `error`.
+    public fn send(borrow mut this, id: u32, data: Slice<u8>, error: bool) -> Result<void, SshError> {
+        var at: usize = 0;
+        while (at < data.length) {
+            let c = this.channel(id)?;
+            let most = if (c.maxData < MAX_DATA) c.maxData as usize else MAX_DATA as usize;
+            let left = data.length - at;
+            let n = if (left < most) left else most;
+            if (n == 0 || n > c.window as usize) {
+                return Err(SshError.WindowExceeded); // more than `room`
+            }
+            c.window -= truncate<u32>(n);
+            let remote = c.remote;
+            var m = Vector<u8>.create();
+            m.push(if (error) MSG_CHANNEL_EXTENDED_DATA else MSG_CHANNEL_DATA);
+            m.pushBE(remote);
+            if (error) {
+                m.pushBE(1u32);
+            }
+            Wire.string(mut m, data[at..at + n]);
+            this.transport.send(m)?;
+            at += n;
+        }
+        return Ok();
+    }
+
+    /// No more data will be sent on the channel.
+    public fn eof(borrow mut this, id: u32) -> Result<void, SshError> {
+        let Ok(c) = this.channel(id) else { return Ok(); };
+        if (c.eofSent || c.closeSent) {
+            return Ok();
+        }
+        c.eofSent = true;
+        return this.simple(id, MSG_CHANNEL_EOF);
+    }
+
+    /// Ends the channel from our side. `Closed` follows when the client has ended it too.
+    public fn close(borrow mut this, id: u32) -> Result<void, SshError> {
+        let Ok(c) = this.channel(id) else { return Ok(); };
+        if (c.closeSent) {
+            return Ok();
+        }
+        c.closeSent = true;
+        return this.simple(id, MSG_CHANNEL_CLOSE);
+    }
+
+    fn simple(borrow mut this, id: u32, kind: u8) -> Result<void, SshError> {
+        let remote = this.channel(id)?.remote;
+        var m = Vector<u8>.create();
+        m.push(kind);
+        m.pushBE(remote);
+        return this.transport.send(m);
+    }
+
+    /// The program of a session ended with `status` (RFC 4254 §6.10).
+    public fn exitStatus(borrow mut this, id: u32, status: u32) -> Result<void, SshError> {
+        let Ok(c) = this.channel(id) else { return Ok(); };
+        let remote = c.remote;
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_REQUEST);
+        m.pushBE(remote);
+        Wire.string(mut m, "exit-status".bytes());
+        Wire.boolean(mut m, false);
+        m.pushBE(status);
+        return this.transport.send(m);
+    }
+
+    /// The program of a session was ended by the signal `name` (without `SIG`).
+    public fn exitSignal(borrow mut this, id: u32, name: StringView, dumped: bool) -> Result<void, SshError> {
+        let Ok(c) = this.channel(id) else { return Ok(); };
+        let remote = c.remote;
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_REQUEST);
+        m.pushBE(remote);
+        Wire.string(mut m, "exit-signal".bytes());
+        Wire.boolean(mut m, false);
+        Wire.string(mut m, name.bytes());
+        Wire.boolean(mut m, dumped);
+        Wire.string(mut m, "".bytes());
+        Wire.string(mut m, "".bytes());
+        return this.transport.send(m);
+    }
+}

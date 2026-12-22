@@ -1,0 +1,375 @@
+// One direction's packet protection (RFC 4253 §6): the cipher, the MAC, and the packet's form.
+//
+//   uint32 packet_length | byte padding_length | payload | random padding | tag
+//
+// The length is encrypted under ChaCha20-Poly1305 (with its own key) and under counter mode with a plain MAC; it is
+// in the clear, and authenticated, under AES-GCM and the encrypt-then-MAC forms (`-etm`).
+
+import ceetls.ChaCha20;
+import ceetls.HmacSha512;
+import ceetls.Poly1305;
+
+/// The longest packet taken, as OpenSSH's limit: far above the 35000 bytes RFC 4253 §6.1 asks for.
+const MAX_PACKET: u32 = 256 * 1024;
+
+/// OpenSSH's ChaCha20-Poly1305 (its PROTOCOL.chacha20poly1305): one key for the length, one for the rest.
+struct ChaChaKeys {
+    body: ChaCha20;
+    header: ChaCha20;
+
+    /// The packet's nonce: its sequence number as 64 big-endian bits. The original ChaCha20 has a 64-bit counter
+    /// before a 64-bit nonce, so RFC 8439's first nonce word is that counter's high half, always 0 here.
+    fn nonce(sequence: u32) -> [u8; 12] {
+        var n = [0u8; 12];
+        n[..].writeBE(8, sequence);
+        return n;
+    }
+
+    /// The tag of `sealed` (the encrypted length and body).
+    fn tag(borrow this, sequence: u32, sealed: Slice<u8>) -> [u8; 16] {
+        var block = this.body.block(ChaChaKeys.nonce(sequence), 0);
+        let tag = Poly1305.of(block[..32], sealed)!;
+        Secret.wipe(mut block);
+        return tag;
+    }
+}
+
+/// AES-GCM's nonce as RFC 5647 §7.1 counts it: 4 fixed bytes, then a 64-bit counter of packets.
+fn gcmAdvance(iv: borrow mut [u8; 12]) {
+    let n = iv[..].readBE<u64>(4);
+    iv[..].writeBE(4, n.wrappingAdd(1));
+}
+
+/// A 128-bit big-endian counter moved on by `blocks`.
+fn counterAdvance(iv: borrow mut [u8; 16], blocks: usize) {
+    let low = iv[..].readBE<u64>(8);
+    let next = low.wrappingAdd(blocks as u64);
+    iv[..].writeBE(8, next);
+    if (next < low) {
+        let high = iv[..].readBE<u64>(0);
+        iv[..].writeBE(0, high.wrappingAdd(1));
+    }
+}
+
+enum CipherState {
+    /// Before the first key exchange.
+    None,
+    ChaCha(ChaChaKeys),
+    Gcm128(Aes128Gcm, [u8; 12]),
+    Gcm256(Aes256Gcm, [u8; 12]),
+    Ctr128(Aes128, [u8; 16]),
+    Ctr256(Aes256, [u8; 16]),
+}
+
+/// A packet MAC (RFC 4253 §6.4): over the sequence number and the packet.
+struct Mac {
+    kind: MacKind;
+    key: Vector<u8>;
+
+    drop { wipeBytes(this.key.viewMut()); }
+
+    fn etm(borrow this) -> bool => match (this.kind) {
+        MacKind.HmacSha256Etm | MacKind.HmacSha512Etm => true,
+        _ => false,
+    };
+
+    fn length(borrow this) -> usize => macLength(this.kind);
+
+    fn of(borrow this, sequence: u32, packet: Slice<u8>) -> [u8; 64] {
+        var out = [0u8; 64];
+        var head = [0u8; 4];
+        head[..].writeBE(0, sequence);
+        match (this.kind) {
+            MacKind.HmacSha256 | MacKind.HmacSha256Etm => {
+                var h = HmacSha256.create(this.key.view());
+                h.update(head[..]);
+                h.update(packet);
+                let d = h.finish();
+                out[..32].copyFrom(d[..]);
+            }
+            MacKind.HmacSha512 | MacKind.HmacSha512Etm => {
+                var h = HmacSha512.create(this.key.view());
+                h.update(head[..]);
+                h.update(packet);
+                let d = h.finish();
+                out[..].copyFrom(d[..]);
+            }
+        }
+        return out;
+    }
+}
+
+fn macLength(kind: MacKind) -> usize => match (kind) {
+    MacKind.HmacSha256 | MacKind.HmacSha256Etm => 32,
+    MacKind.HmacSha512 | MacKind.HmacSha512Etm => 64,
+};
+
+/// One direction of a connection: its cipher, MAC and sequence number.
+struct PacketCipher {
+    state: CipherState;
+    mac: Mac?;
+    sequence: u32;
+    /// The length of the packet being received, once it is known; 0 before.
+    pending: u32;
+    /// Bytes under the present key, for the decision to rekey.
+    bytes: u64;
+    packets: u64;
+
+    fn plain() -> PacketCipher => PacketCipher {
+        state: CipherState.None,
+        mac: null,
+        sequence: 0,
+        pending: 0,
+        bytes: 0,
+        packets: 0,
+    };
+
+    /// How many bytes of key, and of initial vector, `kind` takes.
+    fn sizes(kind: CipherKind) -> KeySizes => match (kind) {
+        CipherKind.ChaCha20Poly1305 => KeySizes { key: 64, iv: 0 },
+        CipherKind.Aes128Gcm => KeySizes { key: 16, iv: 12 },
+        CipherKind.Aes256Gcm => KeySizes { key: 32, iv: 12 },
+        CipherKind.Aes128Ctr => KeySizes { key: 16, iv: 16 },
+        CipherKind.Aes256Ctr => KeySizes { key: 32, iv: 16 },
+    };
+
+    /// Takes new keys. The sequence number goes on, unless the caller resets it (strict key exchange).
+    fn rekey(borrow mut this, kind: CipherKind, key: Slice<u8>, iv: Slice<u8>, mac: Mac?) {
+        this.state = match (kind) {
+            CipherKind.ChaCha20Poly1305 => CipherState.ChaCha(ChaChaKeys {
+                body: ChaCha20.create(key[..32])!,
+                header: ChaCha20.create(key[32..64])!,
+            }),
+            CipherKind.Aes128Gcm => CipherState.Gcm128(Aes128Gcm.create(key)!, iv12(iv)),
+            CipherKind.Aes256Gcm => CipherState.Gcm256(Aes256Gcm.create(key)!, iv12(iv)),
+            CipherKind.Aes128Ctr => CipherState.Ctr128(Aes128.create(key)!, iv16(iv)),
+            CipherKind.Aes256Ctr => CipherState.Ctr256(Aes256.create(key)!, iv16(iv)),
+        };
+        this.mac = mac;
+        this.bytes = 0;
+        this.packets = 0;
+    }
+
+    /// The size packets are padded to.
+    fn blockSize(borrow this) -> usize => match (borrow this.state) {
+        CipherState.None | CipherState.ChaCha(_) => 8,
+        _ => 16,
+    };
+
+    /// Whether the length field is outside what is padded: it is encrypted apart, or not at all.
+    fn lengthApart(borrow this) -> bool => match (borrow this.state) {
+        CipherState.None => false,
+        CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => match (borrow this.mac) {
+            Some(m) => m.etm(),
+            null => false,
+        },
+        _ => true,
+    };
+
+    fn tagLength(borrow this) -> usize => match (borrow this.state) {
+        CipherState.None => 0,
+        CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => match (borrow this.mac) {
+            Some(m) => m.length(),
+            null => 0,
+        },
+        _ => 16,
+    };
+
+    /// Appends the packet that carries `payload` to `out`.
+    fn seal(borrow mut this, payload: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, SshError> {
+        let block = this.blockSize();
+        let counted = payload.length + 1 + (if (this.lengthApart()) 0 else 4);
+        var padding = block - counted % block;
+        if (padding < 4) {
+            padding += block;
+        }
+        let start = out.length;
+        let length = 1 + payload.length + padding;
+        out.pushBE(truncate<u32>(length));
+        out.push(truncate<u8>(padding));
+        out.extend(payload);
+        var pad = [0u8; 32];
+        if (Random.fill(mut pad[..padding]).isErr()) {
+            return Err(SshError.Random);
+        }
+        out.extend(pad[..padding]);
+        let sequence = this.sequence;
+        let end = out.length;
+        match (borrow mut this.state) {
+            CipherState.None => {}
+            CipherState.ChaCha(k) => {
+                let nonce = ChaChaKeys.nonce(sequence);
+                k.header.apply(nonce, 0, mut out[start..start + 4]);
+                k.body.apply(nonce, 1, mut out[start + 4..end]);
+                let tag = k.tag(sequence, out[start..end]);
+                out.extend(tag[..]);
+            }
+            CipherState.Gcm128(k, iv) => {
+                let head = lengthBytes(length);
+                let tag = k.seal(iv, head[..], mut out[start + 4..end]);
+                gcmAdvance(mut iv);
+                out.extend(tag[..]);
+            }
+            CipherState.Gcm256(k, iv) => {
+                let head = lengthBytes(length);
+                let tag = k.seal(iv, head[..], mut out[start + 4..end]);
+                gcmAdvance(mut iv);
+                out.extend(tag[..]);
+            }
+            CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => {
+                let etm = this.lengthApart();
+                let mac = this.mac.asBorrow()!;
+                if (etm) {
+                    counterMode(mut this.state, mut out[start + 4..end]);
+                    let tag = mac.of(sequence, out[start..end]);
+                    out.extend(tag[..mac.length()]);
+                } else {
+                    let tag = mac.of(sequence, out[start..end]);
+                    counterMode(mut this.state, mut out[start..end]);
+                    out.extend(tag[..mac.length()]);
+                }
+            }
+        }
+        this.sequence = sequence.wrappingAdd(1);
+        this.bytes += length as u64;
+        this.packets += 1;
+        return Ok();
+    }
+
+    /// The next packet of `input`, decrypted in place: its payload copied to `payload`, and how many bytes of
+    /// `input` it took. Null while it is not all there.
+    fn open(
+        borrow mut this,
+        input: SliceMut<u8>,
+        payload: borrow mut Vector<u8>,
+    ) -> Result<usize?, SshError> {
+        let block = this.blockSize();
+        let sequence = this.sequence;
+        if (this.pending == 0) {
+            // Counter mode with a plain MAC encrypts the length in the first block. A copy is decrypted here; the
+            // block itself is once the packet is whole.
+            if (input.length < block) {
+                return Ok(null);
+            }
+            var first = [0u8; 16];
+            first[..block].copyFrom(input[..block]);
+            match (borrow this.state) {
+                CipherState.ChaCha(k) => { k.header.apply(ChaChaKeys.nonce(sequence), 0, mut first[..4]); }
+                CipherState.Ctr128(k, iv) => {
+                    if (!this.mac.asBorrow()!.etm()) { k.counterMode(iv, mut first[..]); }
+                }
+                CipherState.Ctr256(k, iv) => {
+                    if (!this.mac.asBorrow()!.etm()) { k.counterMode(iv, mut first[..]); }
+                }
+                _ => {}
+            }
+            let length = first[..].readBE<u32>(0);
+            let counted = length as usize + (if (this.lengthApart()) 0 else 4);
+            if (length < 5 || length > MAX_PACKET || counted % block != 0) {
+                return Err(SshError.PacketTooLarge);
+            }
+            this.pending = length;
+        }
+        let end = 4 + this.pending as usize;
+        let tagLength = this.tagLength();
+        if (input.length < end + tagLength) {
+            return Ok(null);
+        }
+        var good = true;
+        match (borrow mut this.state) {
+            CipherState.None => {}
+            CipherState.ChaCha(k) => {
+                let tag = k.tag(sequence, input[..end]);
+                good = ConstantTime.equal(tag[..], input[end..end + 16]);
+                if (good) {
+                    k.body.apply(ChaChaKeys.nonce(sequence), 1, mut input[4..end]);
+                }
+            }
+            CipherState.Gcm128(k, iv) => {
+                let head = lengthBytes(end - 4);
+                let tag = tag16(input[end..end + 16]);
+                good = k.open(iv, head[..], mut input[4..end], tag);
+                gcmAdvance(mut iv);
+            }
+            CipherState.Gcm256(k, iv) => {
+                let head = lengthBytes(end - 4);
+                let tag = tag16(input[end..end + 16]);
+                good = k.open(iv, head[..], mut input[4..end], tag);
+                gcmAdvance(mut iv);
+            }
+            CipherState.Ctr128(_, _) | CipherState.Ctr256(_, _) => {
+                let mac = this.mac.asBorrow()!;
+                if (mac.etm()) {
+                    let tag = mac.of(sequence, input[..end]);
+                    good = ConstantTime.equal(tag[..tagLength], input[end..end + tagLength]);
+                    if (good) {
+                        counterMode(mut this.state, mut input[4..end]);
+                    }
+                } else {
+                    counterMode(mut this.state, mut input[..end]);
+                    let tag = mac.of(sequence, input[..end]);
+                    good = ConstantTime.equal(tag[..tagLength], input[end..end + tagLength]);
+                }
+            }
+        }
+        if (!good) {
+            return Err(SshError.BadMac);
+        }
+        let padding = input[4] as usize;
+        if (padding < 4 || padding + 1 >= end - 4) {
+            return Err(SshError.Malformed);
+        }
+        payload.clear();
+        payload.extend(input[5..end - padding]);
+        this.sequence = sequence.wrappingAdd(1);
+        this.bytes += end as u64;
+        this.packets += 1;
+        this.pending = 0;
+        return Ok(Some(end + tagLength));
+    }
+}
+
+struct KeySizes {
+    key: usize;
+    iv: usize;
+}
+
+/// Counter mode over whole blocks, the counter moved on past them.
+fn counterMode(state: borrow mut CipherState, data: SliceMut<u8>) {
+    let blocks = data.length / 16;
+    match (state) {
+        CipherState.Ctr128(k, iv) => {
+            k.counterMode(iv, data);
+            counterAdvance(mut iv, blocks);
+        }
+        CipherState.Ctr256(k, iv) => {
+            k.counterMode(iv, data);
+            counterAdvance(mut iv, blocks);
+        }
+        _ => {}
+    }
+}
+
+fn lengthBytes(length: usize) -> [u8; 4] {
+    var b = [0u8; 4];
+    b[..].writeBE(0, truncate<u32>(length));
+    return b;
+}
+
+fn iv12(from: Slice<u8>) -> [u8; 12] {
+    var iv = [0u8; 12];
+    iv[..].copyFrom(from[..12]);
+    return iv;
+}
+
+fn iv16(from: Slice<u8>) -> [u8; 16] {
+    var iv = [0u8; 16];
+    iv[..].copyFrom(from[..16]);
+    return iv;
+}
+
+fn tag16(from: Slice<u8>) -> [u8; 16] {
+    var tag = [0u8; 16];
+    tag[..].copyFrom(from[..16]);
+    return tag;
+}

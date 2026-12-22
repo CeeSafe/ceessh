@@ -1,0 +1,11 @@
+[package]
+name = "ceessh"
+version = "0.1.0"
+kind = "library"
+ceesafec = ">=0.95.118"
+# One connection is one process (docs/PLAN.md §3), so running out of memory ends that connection and no other.
+out-of-memory = "panic"
+tests = ["tests"]
+
+[dependencies]
+ceetls = { git = "https://github.com/CeeSafe/ceetls", rev = "7b73ff159fa31aa0f3a5e2a993e7ec859346dc1c" }

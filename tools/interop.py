@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""
+interop.py - ceesshd against stock clients: OpenSSH's, dropbear's and PuTTY's.
+
+    python3 -I tools/interop.py [--server unix/out/ceesshd] [--only TEXT] [--jobs N]
+
+Starts the server on a free port of 127.0.0.1 with keys made for the run, and runs each check in a process of its own.
+The checks that switch user need root and the user `nobody`; without root they say "skipped". Exit status 1 if one fails.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import os
+import pty
+import pwd
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECKS = []
+
+
+def check(f):
+    CHECKS.append(f)
+    return f
+
+
+class Skip(Exception):
+    pass
+
+
+class Bed:
+    """A server and its keys."""
+
+    def __init__(self, server, folder, extra=""):
+        self.dir = Path(folder)
+        self.server = server
+        run([server, "-K", str(self.dir / "host_ed25519")])
+        run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f", str(self.dir / "host_p256")])
+        run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-f", str(self.dir / "host_p384")])
+        for name, kind in (("ed25519", ["ed25519"]), ("p256", ["ecdsa", "-b", "256"]), ("p384", ["ecdsa", "-b", "384"]),
+                           ("rsa", ["rsa", "-b", "3072"]), ("other", ["ed25519"]), ("forced", ["ed25519"])):
+            run(["ssh-keygen", "-q", "-t", *kind, "-N", "", "-C", name, "-f", str(self.dir / name)])
+        lines = ["# keys of interop.py", ""]
+        lines += [(self.dir / f"{n}.pub").read_text().strip() for n in ("ed25519", "p256", "p384", "rsa")]
+        lines.append('command="echo \\"forced\\": $SSH_ORIGINAL_COMMAND",no-pty ' + (self.dir / "forced.pub").read_text())
+        (self.dir / "keys").write_text("\n".join(lines))
+        os.chmod(self.dir, 0o755)
+        self.port = free_port()
+        self.config = self.dir / "config"
+        self.config.write_text(f"""
+Port {self.port}
+ListenAddress 127.0.0.1
+HostKey {self.dir}/host_ed25519
+HostKey {self.dir}/host_p256
+HostKey {self.dir}/host_p384
+AuthorizedKeysFile {self.dir}/keys
+StrictModes no
+MaxAuthTries 4
+Subsystem sftp {sftp_server()}
+AcceptEnv LANG TEST_*
+{extra}""")
+        self.log = open(self.dir / "log", "wb")
+        self.process = subprocess.Popen([server, "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL)
+        deadline = time.time() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                break
+            except OSError:
+                if time.time() > deadline or self.process.poll() is not None:
+                    sys.exit("the server does not listen:\n" + (self.dir / "log").read_text())
+                time.sleep(0.05)
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait()
+
+    def options(self, key="ed25519"):
+        return ["-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
+                "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", str(self.dir / key)]
+
+    def ssh(self, *command, key="ed25519", more=(), user=None, **kw):
+        return run(["ssh", *self.options(key), "-p", str(self.port), *more, f"{user or me()}@127.0.0.1", *command], **kw)
+
+
+def me():
+    return pwd.getpwuid(os.geteuid()).pw_name
+
+
+def sftp_server():
+    for p in ("/usr/lib/openssh/sftp-server", "/usr/libexec/sftp-server", "/usr/libexec/openssh/sftp-server"):
+        if os.path.exists(p):
+            return p
+    return "/nonexistent"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run(command, ok=0, timeout=40, **kw):
+    r = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw)
+    if ok is not None and r.returncode != ok:
+        raise AssertionError(f"{' '.join(map(str, command))}\nstatus {r.returncode}, not {ok}\n{r.stdout[-500:]}\n{r.stderr[-1500:]}")
+    return r
+
+
+def same(got, want):
+    if got != want:
+        raise AssertionError(f"got {got[:300]!r}, not {want[:300]!r}")
+
+
+@check
+def kex_algorithms(bed):
+    for a in ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384"):
+        same(bed.ssh("echo", a, more=["-o", f"KexAlgorithms={a}"]).stdout.decode().strip(), a)
+
+
+@check
+def host_key_algorithms(bed):
+    for a in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384"):
+        same(bed.ssh("echo", a, more=["-o", f"HostKeyAlgorithms={a}"]).stdout.decode().strip(), a)
+
+
+CIPHERS = ("chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr")
+MACS = ("hmac-sha2-256", "hmac-sha2-512", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com")
+
+
+@check
+def ciphers_and_macs(bed):
+    data = os.urandom(300_000)
+    for c in CIPHERS:
+        for m in MACS if c.endswith("ctr") else MACS[:1]:
+            same(bed.ssh("cat", more=["-c", c, "-m", m], input=data).stdout, data)
+
+
+@check
+def user_keys(bed):
+    for k in ("ed25519", "p256", "p384", "rsa"):
+        same(bed.ssh("echo", k, key=k).stdout, k.encode() + b"\n")
+    for a in ("rsa-sha2-256", "rsa-sha2-512"):
+        bed.ssh("true", key="rsa", more=["-o", f"PubkeyAcceptedAlgorithms={a}"])
+    # SHA-1 signatures are never taken.
+    bed.ssh("true", key="rsa", more=["-o", "PubkeyAcceptedAlgorithms=ssh-rsa"], ok=255)
+
+
+@check
+def refusals(bed):
+    bed.ssh("true", key="other", ok=255)
+    bed.ssh("true", user="no-such-user", ok=255)
+    r = bed.ssh("true", key="other", ok=255)
+    assert b"Permission denied (publickey)" in r.stderr, r.stderr
+
+
+@check
+def statuses(bed):
+    for n in (0, 1, 3, 127, 255):
+        bed.ssh(f"exit {n}", ok=n)
+    r = bed.ssh("kill -TERM $$", ok=None)
+    assert r.returncode == 255, r  # ssh says 255 for a program ended by a signal
+    r = bed.ssh("echo out; echo err >&2")
+    same(r.stdout, b"out\n")
+    same(r.stderr, b"err\n")
+
+
+@check
+def environment(bed):
+    env = dict(os.environ, TEST_ONE="1 2", OTHER="x", LANG="C")
+    r = bed.ssh('echo "$TEST_ONE|$OTHER|$USER|$HOME|$SHELL"; echo $SSH_CONNECTION; echo $SSH_CLIENT; pwd',
+                more=["-o", "SendEnv=TEST_* OTHER LANG"], env=env)
+    p = pwd.getpwnam(me())
+    lines = r.stdout.decode().split("\n")
+    same(lines[0], f"1 2||{p.pw_name}|{p.pw_dir}|{p.pw_shell or '/bin/sh'}")
+    assert lines[1].startswith("127.0.0.1 ") and lines[1].endswith(f" 127.0.0.1 {bed.port}"), lines
+    assert lines[2].endswith(f" {bed.port}"), lines
+    same(lines[3], p.pw_dir)
+
+
+@check
+def clean_descriptors(bed):
+    # The program gets its three streams and nothing else of the server's.
+    r = bed.ssh("ls -l /proc/self/fd | wc -l")
+    same(r.stdout.strip(), b"5")  # a total line, 0, 1, 2 and ls's own
+
+
+@check
+def big_output(bed):
+    n = 60_000_000
+    r = bed.ssh(f"head -c {n} /dev/zero | tr '\\0' x")
+    assert len(r.stdout) == n and r.stdout.count(b"x") == n, len(r.stdout)
+
+
+@check
+def big_input(bed):
+    data = os.urandom(30_000_000)
+    same(bed.ssh("sha256sum", input=data).stdout.split()[0].decode(), hashlib.sha256(data).hexdigest())
+
+
+@check
+def both_ways_slowly(bed):
+    # A program that reads late, and a client that reads late: neither may lose or block for ever.
+    data = os.urandom(6_000_000)
+    r = bed.ssh("sleep 1; cat", input=data)
+    same(hashlib.sha256(r.stdout).hexdigest(), hashlib.sha256(data).hexdigest())
+    p = subprocess.Popen(["ssh", *bed.options(), "-p", str(bed.port), f"{me()}@127.0.0.1", "head -c 20000000 /dev/zero"],
+                         stdout=subprocess.PIPE)
+    time.sleep(1.5)
+    assert len(p.stdout.read()) == 20_000_000 and p.wait(20) == 0
+
+
+@check
+def unread_input(bed):
+    # The program ends without reading what is sent.
+    bed.ssh("exit 4", input=os.urandom(8_000_000), ok=4)
+
+
+@check
+def rekeying(bed):
+    data = os.urandom(12_000_000)
+    for c in ("chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-ctr"):
+        r = bed.ssh("cat", more=["-c", c, "-o", "RekeyLimit=1M"], input=data)
+        same(hashlib.sha256(r.stdout).hexdigest(), hashlib.sha256(data).hexdigest())
+
+
+@check
+def terminal(bed):
+    out = on_terminal(["ssh", *bed.options(), "-tt", "-p", str(bed.port), f"{me()}@127.0.0.1"],
+                      [b"stty size; tty; echo T=$TERM; stty -a | grep -o 'intr = [^;]*'\n", b"sleep 100\n", b"\x03", b"echo after\n",
+                       b"exit 5\n"])
+    text = out[0].decode(errors="replace")
+    for part in ("33 101", "/dev/pts/", "T=vt220", "intr = ^C", "after"):
+        assert part in text, (part, text)
+    assert out[1] == 5, out
+
+
+def on_terminal(command, lines, rows=33, columns=101):
+    import fcntl
+    import struct
+    import termios
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "vt220"
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        os.execvp(command[0], command)
+    out = b""
+    deadline = time.time() + 25
+    pending = list(lines)
+    next_at = time.time() + 1.0
+    while time.time() < deadline:
+        if pending and time.time() >= next_at:
+            os.write(fd, pending.pop(0))
+            next_at = time.time() + 0.5
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                b = os.read(fd, 65536)
+            except OSError:
+                break
+            if not b:
+                break
+            out += b
+    else:
+        os.kill(pid, signal.SIGKILL)
+    return out, os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+@check
+def forced_command(bed):
+    same(bed.ssh("uname -a", key="forced").stdout, b"forced: uname -a\n")
+    r = bed.ssh("x", key="forced", more=["-tt"], ok=None)
+    assert b"PTY allocation request failed" in r.stderr, r
+
+
+@check
+def several_sessions(bed):
+    with tempfile.TemporaryDirectory() as d:
+        control = ["-o", f"ControlPath={d}/c", "-o", "ControlMaster=auto", "-o", "ControlPersist=20"]
+        bed.ssh("true", more=control)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            jobs = [pool.submit(bed.ssh, f"sleep 0.2; head -c 500000 /dev/zero | wc -c; echo {i}", more=control) for i in range(8)]
+            for i, j in enumerate(jobs):
+                same(j.result().stdout.split(), [b"500000", str(i).encode()])
+        run(["ssh", *bed.options(), *control, "-O", "exit", "x"], ok=None)
+
+
+@check
+def scp_and_sftp(bed):
+    if sftp_server() == "/nonexistent":
+        raise Skip("no sftp-server")
+    with tempfile.TemporaryDirectory() as d:
+        data = os.urandom(3_000_000)
+        Path(d, "a").write_bytes(data)
+        o = [*bed.options(), "-P", str(bed.port)]
+        run(["scp", *o, f"{d}/a", f"{me()}@127.0.0.1:{d}/b"])
+        run(["scp", *o, f"{me()}@127.0.0.1:{d}/b", f"{d}/c"])
+        assert Path(d, "c").read_bytes() == data
+        run(["scp", "-O", *o, f"{d}/a", f"{me()}@127.0.0.1:{d}/e"])
+        assert Path(d, "e").read_bytes() == data
+        run(["sftp", *o, "-b", "-", f"{me()}@127.0.0.1"], input=f"rename {d}/b {d}/f\nls {d}\n".encode())
+        assert Path(d, "f").exists()
+
+
+@check
+def forwarding_refused(bed):
+    r = bed.ssh(more=["-W", f"127.0.0.1:{bed.port}"], ok=None)
+    assert b"SSH-2.0" not in r.stdout and r.returncode != 0, r
+
+
+@check
+def dropbear_client(bed):
+    if not shutil.which("dbclient"):
+        raise Skip("no dbclient")
+    with tempfile.TemporaryDirectory() as d:
+        run(["dropbearconvert", "openssh", "dropbear", str(bed.dir / "ed25519"), f"{d}/id"])
+        data = os.urandom(400_000)
+        base = ["dbclient", "-y", "-y", "-i", f"{d}/id", "-p", str(bed.port)]
+        same(run([*base, f"{me()}@127.0.0.1", "cat"], input=data).stdout, data)
+        run([*base, f"{me()}@127.0.0.1", "exit 6"], ok=6)
+
+
+@check
+def putty_client(bed):
+    if not shutil.which("plink") or not shutil.which("puttygen"):
+        raise Skip("no plink or puttygen")
+    with tempfile.TemporaryDirectory() as d:
+        run(["puttygen", str(bed.dir / "ed25519"), "-O", "private", "-o", f"{d}/id.ppk"])
+        shown = run([bed.server, "-t", "-f", str(bed.config)])  # the server is still sound
+        assert shown.returncode == 0
+        finger = run(["ssh-keygen", "-l", "-f", str(bed.dir / "host_ed25519.pub")]).stdout.split()[1].decode()
+        data = os.urandom(400_000)
+        env = dict(os.environ, HOME=d)
+        r = run(["plink", "-batch", "-ssh", "-i", f"{d}/id.ppk", "-hostkey", finger, "-P", str(bed.port), f"{me()}@127.0.0.1", "cat"],
+                input=data, env=env)
+        same(r.stdout, data)
+
+
+@check
+def another_user(bed):
+    if os.geteuid() != 0:
+        raise Skip("not root")
+    name = "ceesshtest"
+    if subprocess.run(["id", name], capture_output=True).returncode != 0:
+        raise Skip(f"no user {name}")
+    r = bed.ssh("id -un; id -Gn; touch /root/x 2>&1 | grep -c denied; grep -c . /proc/self/status", user=name)
+    lines = r.stdout.decode().split()
+    assert lines[0] == name and lines[2] == "1", lines
+
+
+@check
+def strict_modes(bed):
+    """A key file, or a directory above it, that others can write is not used."""
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as d:
+        os.chmod(d, 0o755)
+        port = free_port()
+        keys = Path(d, "in", "keys")
+        keys.parent.mkdir(mode=0o755)
+        shutil.copy(bed.dir / "ed25519.pub", keys)
+        config = Path(d, "config")
+        config.write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {bed.dir}/host_ed25519\nAuthorizedKeysFile {keys}\n")
+        p = subprocess.Popen([bed.server, "-f", str(config)], stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(0.4)
+            go = ["ssh", *bed.options(), "-p", str(port), f"{me()}@127.0.0.1", "true"]
+            # /var/tmp is writable by all, so a key under it is refused; one in the home directory is not.
+            run(go, ok=255)
+        finally:
+            p.terminate()
+            p.wait()
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))
+    a.add_argument("--only", default="")
+    a.add_argument("--jobs", type=int, default=4)
+    o = a.parse_args()
+    folder = tempfile.mkdtemp(prefix="ceessh-interop-")
+    bed = Bed(os.path.abspath(o.server), folder)
+    chosen = [c for c in CHECKS if o.only in c.__name__]
+    failed = 0
+    started = time.time()
+    with concurrent.futures.ThreadPoolExecutor(o.jobs) as pool:
+        jobs = {pool.submit(c, bed): c for c in chosen}
+        for j in concurrent.futures.as_completed(jobs):
+            name = jobs[j].__name__
+            try:
+                j.result()
+                print(f"ok       {name}", flush=True)
+            except Skip as e:
+                print(f"skipped  {name}: {e}", flush=True)
+            except Exception as e:
+                failed += 1
+                print(f"FAILED   {name}: {type(e).__name__}: {e}", flush=True)
+    bed.stop()
+    if failed:
+        print(f"{failed} of {len(chosen)} failed; the server's log is {folder}/log")
+        sys.exit(1)
+    shutil.rmtree(folder)
+    print(f"{len(chosen)} checks, {time.time() - started:.0f} s")
+
+
+main()

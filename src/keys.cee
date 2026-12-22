@@ -1,0 +1,162 @@
+// Public keys and signatures as the protocol carries them (RFC 4253 §6.6, RFC 5656 §3, RFC 8332, RFC 8709).
+
+import ceetls.Ed25519;
+import ceetls.P256PublicKey;
+import ceetls.P384PublicKey;
+import ceetls.RsaHash;
+import ceetls.RsaPublicKey;
+import ceetls.Sha384;
+import ceetls.Sha512;
+
+/// A public key that can check signatures.
+public enum PublicKey {
+    Ed25519([u8; 32]),
+    Rsa(RsaPublicKey),
+    P256(P256PublicKey),
+    P384(P384PublicKey),
+}
+
+/// The signature algorithms a user's key may log in with, for the `server-sig-algs` extension (RFC 8308 §3.1).
+public fn signatureAlgorithms() -> StringView =>
+    "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256";
+
+/// The key type that signature algorithm `name` is for: RSA's algorithms name a hash, its keys do not.
+public fn keyTypeOf(name: StringView) -> StringView => match (name) {
+    "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+    other => other,
+};
+
+/// The type a key blob begins with; null if it does not begin with a name.
+public fn blobType(blob: Slice<u8>) -> StringView? {
+    var r = Reader.of(blob);
+    return match (r.text()) {
+        Ok(t) => Some(t),
+        Err(_) => null,
+    };
+}
+
+/// `SHA256:` and the key's digest in base64 without padding, as OpenSSH shows a key.
+public fn fingerprint(blob: Slice<u8>) -> String {
+    let digest = Sha256.of(blob);
+    var out = String.from("SHA256:");
+    out.append(Base64.encode(digest[..], false).view());
+    return out;
+}
+
+impl PublicKey {
+    /// The key of a blob; an error unless it is exactly one key of a type this package has.
+    public fn parse(blob: Slice<u8>) -> Result<PublicKey, SshError> {
+        var r = Reader.of(blob);
+        let kind = r.text()?;
+        match (kind) {
+            "ssh-ed25519" => {
+                let k = r.string()?;
+                r.end()?;
+                if (k.length != 32) {
+                    return Err(SshError.Malformed);
+                }
+                var key = [0u8; 32];
+                key[..].copyFrom(k);
+                return Ok(PublicKey.Ed25519(key));
+            }
+            "ssh-rsa" => {
+                let e = r.mpint()?;
+                let n = r.mpint()?;
+                r.end()?;
+                let key = RsaPublicKey.fromComponents(n, e) ?? { return Err(SshError.Malformed); };
+                return Ok(PublicKey.Rsa(key));
+            }
+            "ecdsa-sha2-nistp256" => {
+                if (r.text()? != "nistp256") {
+                    return Err(SshError.Malformed);
+                }
+                let q = r.string()?;
+                r.end()?;
+                let key = P256PublicKey.fromBytes(q) ?? { return Err(SshError.Malformed); };
+                return Ok(PublicKey.P256(key));
+            }
+            "ecdsa-sha2-nistp384" => {
+                if (r.text()? != "nistp384") {
+                    return Err(SshError.Malformed);
+                }
+                let q = r.string()?;
+                r.end()?;
+                let key = P384PublicKey.fromBytes(q) ?? { return Err(SshError.Malformed); };
+                return Ok(PublicKey.P384(key));
+            }
+            _ => { return Err(SshError.Malformed); }
+        }
+    }
+
+    /// Whether `signature` (its blob: the algorithm's name, then the signature) is this key's signature of `data`
+    /// under `algorithm`. False for a signature of another algorithm, and for anything malformed.
+    public fn verify(borrow this, algorithm: StringView, data: Slice<u8>, signature: Slice<u8>) -> bool {
+        return match (this.check(algorithm, data, signature)) {
+            Ok(good) => good,
+            Err(_) => false,
+        };
+    }
+
+    fn check(
+        borrow this,
+        algorithm: StringView,
+        data: Slice<u8>,
+        signature: Slice<u8>,
+    ) -> Result<bool, SshError> {
+        var r = Reader.of(signature);
+        if (r.text()? != algorithm) {
+            return Ok(false);
+        }
+        let s = r.string()?;
+        r.end()?;
+        match (this) {
+            PublicKey.Ed25519(k) => {
+                return Ok(algorithm == "ssh-ed25519" && s.length == 64 && Ed25519.verify(k[..], data, s));
+            }
+            PublicKey.Rsa(k) => {
+                if (algorithm == "rsa-sha2-256") {
+                    let d = Sha256.of(data);
+                    return Ok(k.verifyPkcs1(RsaHash.Sha256, d[..], s));
+                }
+                if (algorithm == "rsa-sha2-512") {
+                    let d = Sha512.of(data);
+                    return Ok(k.verifyPkcs1(RsaHash.Sha512, d[..], s));
+                }
+                return Ok(false); // ssh-rsa is SHA-1: never taken
+            }
+            PublicKey.P256(k) => {
+                if (algorithm != "ecdsa-sha2-nistp256") {
+                    return Ok(false);
+                }
+                var raw = [0u8; 64];
+                ecdsaRaw(s, mut raw[..])?;
+                let d = Sha256.of(data);
+                return Ok(k.verify(d[..], raw[..]));
+            }
+            PublicKey.P384(k) => {
+                if (algorithm != "ecdsa-sha2-nistp384") {
+                    return Ok(false);
+                }
+                var raw = [0u8; 96];
+                ecdsaRaw(s, mut raw[..])?;
+                let d = Sha384.of(data);
+                return Ok(k.verify(d[..], raw[..]));
+            }
+        }
+    }
+}
+
+/// An ECDSA signature's r and s (RFC 5656 §3.1.2) side by side in `out`, each filling half.
+fn ecdsaRaw(signature: Slice<u8>, out: SliceMut<u8>) -> Result<void, SshError> {
+    let half = out.length / 2;
+    var r = Reader.of(signature);
+    for (i in 0usize..2) {
+        let n = r.mpint()?;
+        if (n.length > half) {
+            return Err(SshError.Malformed);
+        }
+        let to = (i + 1) * half;
+        out[to - n.length..to].copyFrom(n);
+    }
+    return r.end();
+}

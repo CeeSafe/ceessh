@@ -1,0 +1,557 @@
+// The transport layer (RFC 4253): identification lines, packets, key exchange and rekeying, on the server's side.
+// It does no I/O: the caller gives it the bytes that arrived and sends the bytes it leaves in `output`.
+
+import ceetls.P256PrivateKey;
+import ceetls.P256PublicKey;
+import ceetls.P384PrivateKey;
+import ceetls.P384PublicKey;
+import ceetls.X25519PrivateKey;
+
+const MSG_DISCONNECT: u8 = 1;
+const MSG_IGNORE: u8 = 2;
+const MSG_UNIMPLEMENTED: u8 = 3;
+const MSG_DEBUG: u8 = 4;
+const MSG_SERVICE_REQUEST: u8 = 5;
+const MSG_SERVICE_ACCEPT: u8 = 6;
+const MSG_EXT_INFO: u8 = 7;
+const MSG_KEXINIT: u8 = 20;
+const MSG_NEWKEYS: u8 = 21;
+const MSG_KEX_ECDH_INIT: u8 = 30;
+const MSG_KEX_ECDH_REPLY: u8 = 31;
+
+/// Keys are changed after this many bytes or packets in either direction (RFC 4253 §9 asks for a gigabyte).
+const REKEY_BYTES: u64 = 1 << 30;
+const REKEY_PACKETS: u64 = 1 << 30;
+
+/// Where the key exchange is.
+@derive(Equal)
+enum KexPhase {
+    /// None under way.
+    Idle,
+    /// Our SSH_MSG_KEXINIT is sent; the client's has not come.
+    Offered,
+    /// Both offers are here; the client's public value has not come.
+    Chosen,
+    /// The exchange hash is waiting for the host key's signature.
+    Signing,
+    /// Our new keys are in use for sending; the client's SSH_MSG_NEWKEYS has not come.
+    Finishing,
+}
+
+/// What one key exchange agreed on.
+struct Choice {
+    kex: KexMethod;
+    hostKey: String;
+    cipherIn: CipherKind;
+    cipherOut: CipherKind;
+    macIn: MacKind?;
+    macOut: MacKind?;
+    /// The client sent a guessed key exchange packet that must be thrown away.
+    skipGuess: bool;
+}
+
+/// The keys the client's SSH_MSG_NEWKEYS will put in use.
+struct NextKeys {
+    kind: CipherKind;
+    key: Vector<u8>;
+    iv: Vector<u8>;
+    mac: Mac?;
+
+    drop {
+        wipeBytes(this.key.viewMut());
+        wipeBytes(this.iv.viewMut());
+    }
+}
+
+/// What the transport has for its caller.
+enum TransportEvent {
+    /// More bytes are needed.
+    Idle,
+    /// The host key of this type must sign the exchange hash: answer with `hashWith` and `signed`.
+    Sign(String),
+    /// A message for the layers above, whole.
+    Message(Vector<u8>),
+}
+
+struct Transport {
+    algorithms: Algorithms;
+    input: Vector<u8>;
+    taken: usize;
+    output: Vector<u8>;
+    incoming: PacketCipher;
+    outgoing: PacketCipher;
+    clientLine: Vector<u8>;
+    serverLine: Vector<u8>;
+    clientOffer: Vector<u8>;
+    serverOffer: Vector<u8>;
+    phase: KexPhase;
+    choice: Choice?;
+    /// The first exchange's hash, which names the session for good.
+    session: Vector<u8>;
+    /// The present exchange, from the shared secret to the keys: K as it is hashed, H, the reply without signature.
+    secret: Vector<u8>;
+    exchangeHash: Vector<u8>;
+    reply: Vector<u8>;
+    next: NextKeys?;
+    /// Messages of the layers above that wait for a key exchange to end.
+    held: Vector<Vector<u8>>;
+    strict: bool;
+    clientTakesExtensions: bool;
+    packetsSeen: u64;
+
+    drop { wipeBytes(this.secret.viewMut()); }
+
+    /// A server's side of a new connection. Its identification line and its offer are in `output` at once.
+    fn create(algorithms: Algorithms, software: StringView) -> Result<Transport, SshError> {
+        var line = Vector<u8>.create();
+        line.extend("SSH-2.0-".bytes());
+        line.extend(software.bytes());
+        var t = Transport {
+            algorithms: algorithms,
+            input: Vector<u8>.create(),
+            taken: 0,
+            output: Vector<u8>.create(),
+            incoming: PacketCipher.plain(),
+            outgoing: PacketCipher.plain(),
+            clientLine: Vector<u8>.create(),
+            serverLine: line,
+            clientOffer: Vector<u8>.create(),
+            serverOffer: Vector<u8>.create(),
+            phase: KexPhase.Idle,
+            choice: null,
+            session: Vector<u8>.create(),
+            secret: Vector<u8>.create(),
+            exchangeHash: Vector<u8>.create(),
+            reply: Vector<u8>.create(),
+            next: null,
+            held: Vector<Vector<u8>>.create(),
+            strict: false,
+            clientTakesExtensions: false,
+            packetsSeen: 0,
+        };
+        t.output.extend(t.serverLine.view());
+        t.output.extend("\r\n".bytes());
+        t.offer()?;
+        return Ok(t);
+    }
+
+    /// Whether the first key exchange is still under way.
+    fn initial(borrow this) -> bool => match (this.outgoing.state) {
+        CipherState.None => true,
+        _ => match (borrow this.incoming.state) {
+            CipherState.None => true,
+            _ => false,
+        },
+    };
+
+    fn receive(borrow mut this, bytes: Slice<u8>) {
+        this.input.extend(bytes);
+    }
+
+    /// Our SSH_MSG_KEXINIT (RFC 4253 §7.1): the start of a key exchange.
+    fn offer(borrow mut this) -> Result<void, SshError> {
+        var cookie = [0u8; 16];
+        if (Random.fill(mut cookie[..]).isErr()) {
+            return Err(SshError.Random);
+        }
+        var m = Vector<u8>.create();
+        m.push(MSG_KEXINIT);
+        m.extend(cookie[..]);
+        var kex = joinNames(this.algorithms.kex.view());
+        // Strict key exchange, against the Terrapin attack (OpenSSH's PROTOCOL §1.10); it counts in the first only.
+        kex.append(",kex-strict-s-v00@openssh.com");
+        let ciphers = joinNames(this.algorithms.ciphers.view());
+        let macs = joinNames(this.algorithms.macs.view());
+        Wire.string(mut m, kex.view().bytes());
+        Wire.string(mut m, joinNames(this.algorithms.hostKeys.view()).view().bytes());
+        for (list in [ciphers.view(), ciphers.view(), macs.view(), macs.view(), "none", "none", "", ""]) {
+            Wire.string(mut m, list.bytes());
+        }
+        Wire.boolean(mut m, false);
+        m.pushBE(0u32);
+        this.outgoing.seal(m.view(), mut this.output)?;
+        this.serverOffer = m;
+        this.phase = KexPhase.Offered;
+        return Ok();
+    }
+
+    /// Sends a message of the layers above, or holds it while keys are being exchanged (RFC 4253 §9).
+    fn send(borrow mut this, message: Vector<u8>) -> Result<void, SshError> {
+        let waits = match (this.phase) {
+            KexPhase.Offered | KexPhase.Chosen | KexPhase.Signing => true,
+            _ => false,
+        };
+        if (waits && message[0] > MSG_DEBUG) {
+            this.held.push(message);
+            return Ok();
+        }
+        this.outgoing.seal(message.view(), mut this.output)?;
+        return this.rekeyIfDue();
+    }
+
+    /// Starts a key exchange when the present keys have been used enough.
+    fn rekeyIfDue(borrow mut this) -> Result<void, SshError> {
+        if (this.phase == KexPhase.Idle &&
+            (this.incoming.bytes > REKEY_BYTES || this.outgoing.bytes > REKEY_BYTES ||
+                this.incoming.packets > REKEY_PACKETS || this.outgoing.packets > REKEY_PACKETS)) {
+            return this.offer();
+        }
+        return Ok();
+    }
+
+    /// SSH_MSG_DISCONNECT, the last thing sent.
+    fn disconnect(borrow mut this, reason: u32, text: StringView) {
+        var m = Vector<u8>.create();
+        m.push(MSG_DISCONNECT);
+        m.pushBE(reason);
+        Wire.string(mut m, text.bytes());
+        Wire.string(mut m, "".bytes());
+        let _ = this.outgoing.seal(m.view(), mut this.output);
+    }
+
+    /// The client's identification line (RFC 4253 §4.2); false while it is not all there.
+    fn readLine(borrow mut this) -> Result<bool, SshError> {
+        let seen = this.input.view();
+        let end = seen.indexOfByte('\n') ?? {
+            return if (seen.length > 255) Err(SshError.BadVersion) else Ok(false);
+        };
+        if (end > 255) {
+            return Err(SshError.BadVersion);
+        }
+        let stop = if (end > 0 && seen[end - 1] == '\r') end - 1 else end;
+        let line = seen[..stop];
+        if (!line.startsWith("SSH-2.0-")) {
+            return Err(SshError.BadVersion);
+        }
+        for (c in line) {
+            if (c < 0x20 || c > 0x7E) {
+                return Err(SshError.BadVersion);
+            }
+        }
+        this.clientLine.extend(line);
+        this.taken = end + 1;
+        return Ok(true);
+    }
+
+    /// Goes through what has arrived up to the next thing the caller must see. Call it until it is `Idle`.
+    fn advance(borrow mut this) -> Result<TransportEvent, SshError> {
+        if (this.phase == KexPhase.Signing) {
+            return Err(SshError.Unexpected); // the caller has not answered `Sign`
+        }
+        if (this.clientLine.length == 0) {
+            if (!this.readLine()?) {
+                return Ok(TransportEvent.Idle);
+            }
+        }
+        var message = Vector<u8>.create();
+        loop {
+            let from = this.taken;
+            let used = this.incoming.open(borrow mut this.input[from..], mut message)? ?? {
+                // Drop what was read, so that the buffer holds one unfinished packet at most.
+                let rest = this.input.length - from;
+                this.input.copyWithin(from, 0, rest);
+                this.input.truncate(rest);
+                this.taken = 0;
+                return Ok(TransportEvent.Idle);
+            };
+            this.taken = from + used;
+            this.packetsSeen += 1;
+            let kind = message[0];
+            // Strict: nothing but the exchange's own messages until it is over, and the offer comes first.
+            if (this.initial() && this.strict && (kind < MSG_KEXINIT || kind > 49) && kind != MSG_DISCONNECT) {
+                return Err(SshError.Unexpected);
+            }
+            match (kind) {
+                MSG_DISCONNECT => { return Err(SshError.Disconnected); }
+                MSG_IGNORE | MSG_UNIMPLEMENTED | MSG_DEBUG => { continue; }
+                MSG_KEXINIT => { this.clientOffered(replace(mut message, Vector<u8>.create()))?; }
+                MSG_NEWKEYS => { this.clientFinished(message.view())?; }
+                30..=49 => {
+                    match (this.clientValue(message.view())?) {
+                        Some(e) => { return Ok(e); }
+                        null => {}
+                    }
+                }
+                _ => {
+                    // From the client's offer to its new keys, it may send nothing else (RFC 4253 §7.1).
+                    if (this.phase != KexPhase.Idle && this.phase != KexPhase.Offered || this.initial()) {
+                        return Err(SshError.Unexpected);
+                    }
+                    this.rekeyIfDue()?;
+                    return Ok(TransportEvent.Message(message));
+                }
+            }
+        }
+    }
+
+    /// Answers a message whose type is not known (RFC 4253 §11.4).
+    fn unimplemented(borrow mut this) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        m.push(MSG_UNIMPLEMENTED);
+        m.pushBE(this.incoming.sequence.wrappingSub(1));
+        return this.send(m);
+    }
+
+    fn clientOffered(borrow mut this, message: Vector<u8>) -> Result<void, SshError> {
+        if (this.phase == KexPhase.Idle) {
+            this.offer()?;
+        }
+        if (this.phase != KexPhase.Offered) {
+            return Err(SshError.Unexpected);
+        }
+        this.choice = Some(this.choose(message.view())?);
+        this.clientOffer = message;
+        this.phase = KexPhase.Chosen;
+        return Ok();
+    }
+
+    fn choose(borrow mut this, message: Slice<u8>) -> Result<Choice, SshError> {
+        var r = Reader.of(message);
+        let _ = r.take(17)?; // the type and the cookie
+        let kexes = r.text()?;
+        let hostKeys = r.text()?;
+        let cipherIn = r.text()?;
+        let cipherOut = r.text()?;
+        let macIn = r.text()?;
+        let macOut = r.text()?;
+        let zipIn = r.text()?;
+        let zipOut = r.text()?;
+        let _ = r.text()?; // languages
+        let _ = r.text()?;
+        let guessed = r.boolean()?;
+        let _ = r.u32()?;
+        r.end()?;
+        if (this.session.length == 0) {
+            this.strict = listHas(kexes, "kex-strict-c-v00@openssh.com");
+            this.clientTakesExtensions = listHas(kexes, "ext-info-c");
+            if (this.strict && this.packetsSeen != 1) {
+                return Err(SshError.Unexpected);
+            }
+        }
+        let kex = chooseName(kexes, this.algorithms.kex.view())?;
+        let hostKey = chooseName(hostKeys, this.algorithms.hostKeys.view())?;
+        let inKind = cipherOf(chooseName(cipherIn, this.algorithms.ciphers.view())?.view())!;
+        let outKind = cipherOf(chooseName(cipherOut, this.algorithms.ciphers.view())?.view())!;
+        var inMac: MacKind? = null;
+        var outMac: MacKind? = null;
+        if (!authenticates(inKind)) {
+            inMac = macOf(chooseName(macIn, this.algorithms.macs.view())?.view());
+        }
+        if (!authenticates(outKind)) {
+            outMac = macOf(chooseName(macOut, this.algorithms.macs.view())?.view());
+        }
+        if (!listHas(zipIn, "none") || !listHas(zipOut, "none")) {
+            return Err(SshError.NoCommonAlgorithm);
+        }
+        // A guess is right when both sides' first choices were the same (RFC 4253 §7.1).
+        let right = firstName(kexes) == this.algorithms.kex[0].view() &&
+            firstName(hostKeys) == this.algorithms.hostKeys[0].view();
+        return Ok(Choice {
+            kex: kexMethodOf(kex.view())!,
+            hostKey: hostKey,
+            cipherIn: inKind,
+            cipherOut: outKind,
+            macIn: inMac,
+            macOut: outMac,
+            skipGuess: guessed && !right,
+        });
+    }
+
+    /// The client's public value (RFC 5656 §4, RFC 8731): the shared secret is made of it, and the exchange hash waits
+    /// for the host key.
+    fn clientValue(borrow mut this, message: Slice<u8>) -> Result<TransportEvent?, SshError> {
+        if (this.phase != KexPhase.Chosen) {
+            return Err(SshError.Unexpected);
+        }
+        let choice = this.choice.asBorrowMut()!;
+        if (choice.skipGuess) {
+            choice.skipGuess = false;
+            return Ok(null);
+        }
+        var r = Reader.of(message);
+        if (r.byte()? != MSG_KEX_ECDH_INIT) {
+            return Err(SshError.Unexpected);
+        }
+        let theirs = r.string()?;
+        r.end()?;
+        var ours = Vector<u8>.create();
+        this.secret.clear();
+        agree(choice.kex, theirs, mut ours, mut this.secret)?;
+        this.reply = Vector<u8>.create();
+        this.reply.extend(theirs);
+        this.exchangeHash = ours;
+        this.phase = KexPhase.Signing;
+        return Ok(Some(TransportEvent.Sign(String.from(choice.hostKey.view()))));
+    }
+
+    /// The exchange hash (RFC 4253 §8), once the caller has said which host key blob it answers with.
+    fn hashWith(borrow mut this, hostKeyBlob: Slice<u8>) -> Vector<u8> {
+        let kind = kexHashOf(this.choice.asBorrow()!.kex);
+        var h = Vector<u8>.create();
+        Wire.string(mut h, this.clientLine.view());
+        Wire.string(mut h, this.serverLine.view());
+        Wire.string(mut h, this.clientOffer.view());
+        Wire.string(mut h, this.serverOffer.view());
+        Wire.string(mut h, hostKeyBlob);
+        Wire.string(mut h, this.reply.view());        // the client's public value
+        Wire.string(mut h, this.exchangeHash.view()); // and ours
+        h.extend(this.secret.view());
+        let hash = kind.of(h.view());
+        wipeBytes(h.viewMut());
+        return hash;
+    }
+
+    /// Finishes our side: the reply with the host key's signature of `hash`, then our new keys.
+    fn signed(
+        borrow mut this,
+        hostKeyBlob: Slice<u8>,
+        hash: Vector<u8>,
+        signature: Slice<u8>,
+    ) -> Result<void, SshError> {
+        if (this.phase != KexPhase.Signing) {
+            return Err(SshError.Unexpected);
+        }
+        var m = Vector<u8>.create();
+        m.push(MSG_KEX_ECDH_REPLY);
+        Wire.string(mut m, hostKeyBlob);
+        Wire.string(mut m, this.exchangeHash.view());
+        Wire.string(mut m, signature);
+        this.outgoing.seal(m.view(), mut this.output)?;
+        let newKeys = [MSG_NEWKEYS];
+        this.outgoing.seal(newKeys[..], mut this.output)?;
+        let first = this.session.length == 0;
+        if (first) {
+            this.session.extend(hash.view());
+        }
+        this.exchangeHash = hash;
+        let choice = this.choice.asBorrow()!;
+        let kind = kexHashOf(choice.kex);
+        let sizesIn = PacketCipher.sizes(choice.cipherIn);
+        let sizesOut = PacketCipher.sizes(choice.cipherOut);
+        let ivIn = this.derive(kind, 'A', sizesIn.iv);
+        var ivOut = this.derive(kind, 'B', sizesOut.iv);
+        let keyIn = this.derive(kind, 'C', sizesIn.key);
+        var keyOut = this.derive(kind, 'D', sizesOut.key);
+        let macIn = match (choice.macIn) {
+            Some(k) => Some(Mac { kind: k, key: this.derive(kind, 'E', macLength(k)) }),
+            null => null,
+        };
+        let macOut = match (choice.macOut) {
+            Some(k) => Some(Mac { kind: k, key: this.derive(kind, 'F', macLength(k)) }),
+            null => null,
+        };
+        this.next = Some(NextKeys { kind: choice.cipherIn, key: keyIn, iv: ivIn, mac: macIn });
+        this.outgoing.rekey(choice.cipherOut, keyOut.view(), ivOut.view(), macOut);
+        wipeBytes(keyOut.viewMut());
+        wipeBytes(ivOut.viewMut());
+        wipeBytes(this.secret.viewMut());
+        this.secret.clear();
+        if (this.strict) {
+            this.outgoing.sequence = 0;
+        }
+        this.phase = KexPhase.Finishing;
+        if (first && this.clientTakesExtensions) {
+            this.sendExtensions()?;
+        }
+        var held = replace(mut this.held, Vector<Vector<u8>>.create());
+        for (message in held.drain()) {
+            this.outgoing.seal(message.view(), mut this.output)?;
+        }
+        return Ok();
+    }
+
+    /// SSH_MSG_EXT_INFO (RFC 8308), our first message under the first keys.
+    fn sendExtensions(borrow mut this) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        m.push(MSG_EXT_INFO);
+        m.pushBE(2u32);
+        Wire.string(mut m, "server-sig-algs".bytes());
+        Wire.string(mut m, signatureAlgorithms().bytes());
+        Wire.string(mut m, "ping@openssh.com".bytes());
+        Wire.string(mut m, "0".bytes());
+        return this.outgoing.seal(m.view(), mut this.output);
+    }
+
+    /// The client's SSH_MSG_NEWKEYS: what follows is under the new keys.
+    fn clientFinished(borrow mut this, message: Slice<u8>) -> Result<void, SshError> {
+        if (this.phase != KexPhase.Finishing || message.length != 1) {
+            return Err(SshError.Unexpected);
+        }
+        var next = this.next.take()!;
+        this.incoming.rekey(next.kind, next.key.view(), next.iv.view(), next.mac.take());
+        if (this.strict) {
+            this.incoming.sequence = 0;
+        }
+        this.phase = KexPhase.Idle;
+        return Ok();
+    }
+
+    /// `length` bytes of key material for the use that `letter` names (RFC 4253 §7.2).
+    fn derive(borrow this, kind: HashKind, letter: u8, length: usize) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        while (out.length < length) {
+            var h = Vector<u8>.create();
+            h.extend(this.secret.view());
+            h.extend(this.exchangeHash.view());
+            if (out.length == 0) {
+                h.push(letter);
+                h.extend(this.session.view());
+            } else {
+                h.extend(out.view());
+            }
+            var block = kind.of(h.view());
+            out.extend(block.view());
+            wipeBytes(h.viewMut());
+            wipeBytes(block.viewMut());
+        }
+        out.truncate(length);
+        return out;
+    }
+}
+
+fn firstName(list: StringView) -> StringView => match (list.splitOnce(",")) {
+    Some(h) => h.left,
+    null => list,
+};
+
+/// Our public value into `ours`, and the shared secret, as it is hashed (an `mpint`), into `secret`.
+fn agree(
+    method: KexMethod,
+    theirs: Slice<u8>,
+    ours: borrow mut Vector<u8>,
+    secret: borrow mut Vector<u8>,
+) -> Result<void, SshError> {
+    match (method) {
+        KexMethod.Curve25519 => {
+            if (theirs.length != 32) {
+                return Err(SshError.KeyExchange);
+            }
+            let k = X25519PrivateKey.generate() ?? { return Err(SshError.Random); };
+            let p = k.publicKey();
+            ours.extend(p[..]);
+            // Null when the result is all zeros: a public value of small order (RFC 8731 §3).
+            var s = k.sharedSecret(theirs) ?? { return Err(SshError.KeyExchange); };
+            Wire.mpint(secret, s[..]);
+            Secret.wipe(mut s);
+        }
+        KexMethod.P256 => {
+            let peer = P256PublicKey.fromBytes(theirs) ?? { return Err(SshError.KeyExchange); };
+            let k = P256PrivateKey.generate() ?? { return Err(SshError.Random); };
+            let p = k.publicKey().toBytes();
+            ours.extend(p[..]);
+            var s = k.sharedSecret(peer);
+            Wire.mpint(secret, s[..]);
+            Secret.wipe(mut s);
+        }
+        KexMethod.P384 => {
+            let peer = P384PublicKey.fromBytes(theirs) ?? { return Err(SshError.KeyExchange); };
+            let k = P384PrivateKey.generate() ?? { return Err(SshError.Random); };
+            let p = k.publicKey().toBytes();
+            ours.extend(p[..]);
+            var s = k.sharedSecret(peer);
+            Wire.mpint(secret, s[..]);
+            Secret.wipe(mut s);
+        }
+    }
+    return Ok();
+}

@@ -1,0 +1,203 @@
+// The data types of the SSH protocol (RFC 4251 §5), read from a packet and written to one.
+
+/// Reads a packet's fields in order. Every read checks what is left, so a short packet is `Malformed`, never a panic.
+public struct Reader<region r> {
+    data: Slice<r, u8>;
+    at: usize;
+}
+
+impl<region r> Reader<r> {
+    public fn of(data: Slice<r, u8>) -> Reader<r> => Reader { data: data, at: 0 };
+
+    /// How many bytes are left.
+    public fn left(borrow this) -> usize => this.data.length - this.at;
+
+    /// `n` bytes as they stand.
+    public fn take(borrow mut this, n: usize) -> Result<Slice<r, u8>, SshError> {
+        if (n > this.data.length - this.at) {
+            return Err(SshError.Malformed);
+        }
+        let from = this.at;
+        this.at += n;
+        return Ok(this.data[from..from + n]);
+    }
+
+    /// All that is left.
+    public fn rest(borrow mut this) -> Slice<r, u8> {
+        let from = this.at;
+        this.at = this.data.length;
+        return this.data[from..];
+    }
+
+    public fn byte(borrow mut this) -> Result<u8, SshError> {
+        let b = this.take(1)?;
+        return Ok(b[0]);
+    }
+
+    public fn boolean(borrow mut this) -> Result<bool, SshError> => Ok(this.byte()? != 0);
+
+    public fn u32(borrow mut this) -> Result<u32, SshError> {
+        let b = this.take(4)?;
+        return Ok(b.readBE<u32>(0));
+    }
+
+    public fn u64(borrow mut this) -> Result<u64, SshError> {
+        let b = this.take(8)?;
+        return Ok(b.readBE<u64>(0));
+    }
+
+    /// A `string`: a length and that many bytes.
+    public fn string(borrow mut this) -> Result<Slice<r, u8>, SshError> {
+        let n = this.u32()?;
+        return this.take(n as usize);
+    }
+
+    /// A `string` that must be UTF-8 text without a zero byte.
+    public fn text(borrow mut this) -> Result<StringView<r>, SshError> {
+        let b = this.string()?;
+        for (c in b) {
+            if (c == 0) {
+                return Err(SshError.Malformed);
+            }
+        }
+        let t = StringView.fromUtf8(b) ?? { return Err(SshError.Malformed); };
+        return Ok(t);
+    }
+
+    /// An `mpint` that is not negative, without its leading zero byte.
+    public fn mpint(borrow mut this) -> Result<Slice<r, u8>, SshError> {
+        let b = this.string()?;
+        if (b.length == 0) {
+            return Ok(b);
+        }
+        if ((b[0] & 0x80) != 0 || (b[0] == 0 && (b.length == 1 || (b[1] & 0x80) == 0))) {
+            return Err(SshError.Malformed);
+        }
+        return Ok(if (b[0] == 0) b[1..] else b);
+    }
+
+    /// Nothing may be left.
+    public fn end(borrow this) -> Result<void, SshError> {
+        if (this.at != this.data.length) {
+            return Err(SshError.Malformed);
+        }
+        return Ok();
+    }
+}
+
+/// Appends the protocol's data types to a buffer.
+public struct Wire {
+    /// A `string`.
+    public fn string(out: borrow mut Vector<u8>, bytes: Slice<u8>) {
+        out.pushBE(truncate<u32>(bytes.length));
+        out.extend(bytes);
+    }
+
+    public fn boolean(out: borrow mut Vector<u8>, value: bool) {
+        out.push(if (value) 1 else 0);
+    }
+
+    /// An `mpint` of a non-negative big-endian number, whatever leading zeros it has.
+    public fn mpint(out: borrow mut Vector<u8>, number: Slice<u8>) {
+        var from: usize = 0;
+        while (from < number.length && number[from] == 0) {
+            from += 1;
+        }
+        let digits = number[from..];
+        if (digits.length > 0 && (digits[0] & 0x80) != 0) {
+            out.pushBE(truncate<u32>(digits.length + 1));
+            out.push(0);
+        } else {
+            out.pushBE(truncate<u32>(digits.length));
+        }
+        out.extend(digits);
+    }
+}
+
+/// Overwrites `bytes` with zeros, in a way the C compiler keeps.
+fn wipeBytes(bytes: SliceMut<u8>) {
+    for (i in 0..bytes.length) {
+        Secret.wipe(mut bytes[i]);
+    }
+}
+
+/// Base64 (RFC 4648 §4), as key files and `authorized_keys` use it.
+public struct Base64 {
+    fn value(c: u8) -> u32? => match (c) {
+        'A'..='Z' => Some((c - 'A') as u32),
+        'a'..='z' => Some((c - 'a') as u32 + 26),
+        '0'..='9' => Some((c - '0') as u32 + 52),
+        '+' => Some(62),
+        '/' => Some(63),
+        _ => null,
+    };
+
+    /// The bytes of `text`, whose line breaks are skipped; null if it is not base64.
+    public fn decode(text: Slice<u8>) -> Vector<u8>? {
+        var out = Vector<u8>.create();
+        var bits: u32 = 0;
+        var count: u32 = 0;
+        var padding: u32 = 0;
+        for (c in text) {
+            if (c == '\n' || c == '\r') {
+                continue;
+            }
+            if (c == '=') {
+                padding += 1;
+                if (padding > 2) {
+                    return null;
+                }
+                continue;
+            }
+            if (padding > 0) {
+                return null;
+            }
+            let v = Base64.value(c) ?? { return null; };
+            bits = ((bits << 6) | v) & 0xFFFFFF;
+            count += 1;
+            if (count % 4 == 0) {
+                out.push(truncate<u8>(bits >> 16));
+                out.push(truncate<u8>(bits >> 8));
+                out.push(truncate<u8>(bits));
+                bits = 0;
+            }
+        }
+        match (count % 4) {
+            0 => { return if (padding == 0) Some(out) else null; }
+            2 => {
+                if (padding != 2) { return null; }
+                out.push(truncate<u8>(bits >> 4));
+            }
+            3 => {
+                if (padding != 1) { return null; }
+                out.push(truncate<u8>(bits >> 10));
+                out.push(truncate<u8>(bits >> 2));
+            }
+            _ => { return null; }
+        }
+        return out;
+    }
+
+    /// `bytes` in base64, with padding when `padded`, on one line.
+    public fn encode(bytes: Slice<u8>, padded: bool) -> String {
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".bytes();
+        var out = String.create();
+        var at: usize = 0;
+        while (at < bytes.length) {
+            let n = if (bytes.length - at > 3) 3 else bytes.length - at;
+            var bits: u32 = 0;
+            for (k in 0usize..3) {
+                bits = (bits << 8) | (if (k < n) bytes[at + k] as u32 else 0);
+            }
+            for (k in 0usize..4) {
+                if (k <= n) {
+                    out.appendAscii(letters[((bits >> truncate<u32>(18 - 6 * k)) & 63) as usize]);
+                } else if (padded) {
+                    out.appendAscii('=');
+                }
+            }
+            at += n;
+        }
+        return out;
+    }
+}

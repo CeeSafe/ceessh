@@ -1,0 +1,132 @@
+// `authorized_keys` (sshd(8), AUTHORIZED_KEYS FILE FORMAT): the keys a user may log in with, and what each allows.
+
+/// What a line of `authorized_keys` allows the key it names.
+public struct Grant {
+    /// The command that runs in place of whatever the client asks for; empty for none.
+    public command: String;
+    public terminal: bool;
+}
+
+/// The first line of `text` that names the key `blob`, as what it allows; null if none does. A line with an option
+/// that this server does not have is passed over, since an option may be there to restrict the key.
+public fn findKey(text: StringView, blob: Slice<u8>) -> Grant? {
+    for (line in text.split("\n")) {
+        let l = line.trim();
+        if (l.length == 0 || l.startsWith("#")) {
+            continue;
+        }
+        match (grantOf(l, blob)) {
+            Some(g) => { return Some(g); }
+            null => {}
+        }
+    }
+    return null;
+}
+
+/// The first word of a line, whose quoted parts may hold blanks, and the rest.
+fn firstWord(line: StringView) -> usize {
+    let t = line.bytes();
+    var quoted = false;
+    var i: usize = 0;
+    while (i < t.length && (quoted || (t[i] != ' ' && t[i] != '\t'))) {
+        if (t[i] == '\\' && i + 1 < t.length && t[i + 1] == '"') {
+            i += 1;
+        } else if (t[i] == '"') {
+            quoted = !quoted;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+fn isKeyType(word: StringView) -> bool => match (word) {
+    "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => true,
+    _ => false,
+};
+
+fn grantOf(line: StringView, blob: Slice<u8>) -> Grant? {
+    var grant = Grant { command: String.create(), terminal: true };
+    var rest = line;
+    var end = firstWord(rest);
+    var kind = rest[..end];
+    if (!isKeyType(kind)) {
+        // Look at the key before the options, so that only this key's options matter.
+        let options = kind;
+        rest = rest[end..].trimStart();
+        end = firstWord(rest);
+        kind = rest[..end];
+        if (!isKeyType(kind) || !sameKey(rest[end..], blob) || !readOptions(options, mut grant)) {
+            return null;
+        }
+        return Some(grant);
+    }
+    return if (sameKey(rest[end..], blob)) Some(grant) else null;
+}
+
+/// Whether the text after a key's type holds the key `blob`.
+fn sameKey(text: StringView, blob: Slice<u8>) -> bool {
+    let t = text.trimStart();
+    let key = Base64.decode(t[..firstWord(t)].bytes()) ?? { return false; };
+    return key.view() == blob;
+}
+
+/// Reads a line's options into `grant`; false if one is not known, or malformed.
+fn readOptions(text: StringView, grant: borrow mut Grant) -> bool {
+    let t = text.bytes();
+    var at: usize = 0;
+    while (at < t.length) {
+        var end = at;
+        while (end < t.length && t[end] != ',' && t[end] != '=') {
+            end += 1;
+        }
+        let name = text[at..end];
+        var value: String? = null;
+        if (end < t.length && t[end] == '=') {
+            if (end + 1 >= t.length || t[end + 1] != '"') {
+                return false;
+            }
+            var k = end + 2;
+            var v = Vector<u8>.create();
+            while (k < t.length && t[k] != '"') {
+                if (t[k] == '\\' && k + 1 < t.length && t[k + 1] == '"') {
+                    k += 1;
+                }
+                v.push(t[k]);
+                k += 1;
+            }
+            if (k >= t.length) {
+                return false;
+            }
+            end = k + 1;
+            match (String.fromUtf8(v)) {
+                Ok(s) => { value = Some(s); }
+                Err(_) => { return false; }
+            }
+        }
+        if (end < t.length && t[end] != ',') {
+            return false;
+        }
+        if (name.equalsIgnoreAsciiCase("command")) {
+            if (grant.command.length > 0) {
+                return false;
+            }
+            grant.command = value ?? { return false; };
+            if (grant.command.length == 0) {
+                return false;
+            }
+        } else if (value.isSome()) {
+            return false;
+        } else if (name.equalsIgnoreAsciiCase("restrict") || name.equalsIgnoreAsciiCase("no-pty")) {
+            grant.terminal = false;
+        } else if (name.equalsIgnoreAsciiCase("pty")) {
+            grant.terminal = true;
+        } else if (!(name.equalsIgnoreAsciiCase("no-port-forwarding") ||
+            name.equalsIgnoreAsciiCase("no-agent-forwarding") ||
+            name.equalsIgnoreAsciiCase("no-x11-forwarding") ||
+            name.equalsIgnoreAsciiCase("no-user-rc"))) {
+            return false; // those four forbid what this server does not do
+        }
+        at = end + 1;
+    }
+    return true;
+}

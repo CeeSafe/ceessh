@@ -1,0 +1,8 @@
+// The log: lines on standard error, which a service manager keeps (`-e`; syslog comes with stage 6).
+
+/// One line, with the process it is about.
+/// Safety: `getpid` takes nothing and cannot fail.
+fn logLine(text: StringView) {
+    let pid = unsafe { getpid() };
+    Console.writeErrorLine($"ceesshd[{pid}]: {text}");
+}

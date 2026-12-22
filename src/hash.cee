@@ -1,0 +1,34 @@
+// The hashes of a key exchange, chosen at run time by the exchange's name.
+
+import ceetls.Sha384;
+import ceetls.Sha512;
+
+/// The hash of a key exchange method.
+@derive(Equal)
+public enum HashKind {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HashKind {
+    /// The digest of `bytes`.
+    public fn of(this, bytes: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        match (this) {
+            HashKind.Sha256 => {
+                let d = Sha256.of(bytes);
+                out.extend(d[..]);
+            }
+            HashKind.Sha384 => {
+                let d = Sha384.of(bytes);
+                out.extend(d[..]);
+            }
+            HashKind.Sha512 => {
+                let d = Sha512.of(bytes);
+                out.extend(d[..]);
+            }
+        }
+        return out;
+    }
+}

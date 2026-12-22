@@ -1,0 +1,195 @@
+// One session channel: the program it runs, and the bytes between them.
+
+import ceessh;
+
+/// Input kept for a program that is not reading; the channel's window bounds it.
+struct Session {
+    /// The variables the client set and may set, by name and value.
+    names: Vector<String>;
+    values: Vector<String>;
+    terminal: Terminal?;
+    terminalName: String;
+    /// Programs run once a session (RFC 4254 §6.5).
+    started: bool;
+    pid: i32;
+    /// The program has ended with this wait status.
+    ended: i32?;
+    input: Fd;
+    output: Fd;
+    errors: Fd;
+    pending: Vector<u8>;
+    inputDone: bool;
+    reported: bool;
+
+    fn create() -> Session => Session {
+        names: Vector<String>.create(),
+        values: Vector<String>.create(),
+        terminal: null,
+        terminalName: String.create(),
+        started: false,
+        pid: 0,
+        ended: null,
+        input: Fd { n: -1 },
+        output: Fd { n: -1 },
+        errors: Fd { n: -1 },
+        pending: Vector<u8>.create(),
+        inputDone: false,
+        reported: false,
+    };
+
+    /// Hangs up on a program that still runs when its channel or connection goes.
+    /// Safety: the process group is one this session started and has not yet waited for, so its number is its own.
+    fn hangUp(borrow mut this) {
+        if (this.pid > 0 && this.ended.isNull()) {
+            unsafe { kill(-this.pid, SIGHUP); }
+        }
+    }
+
+    /// Sends the program's process group a signal.
+    /// Safety: as `hangUp`.
+    fn signal(borrow this, number: i32) -> bool {
+        if (this.pid <= 0 || this.ended.isSome() || number == 0) {
+            return false;
+        }
+        return unsafe { kill(-this.pid, number) } == 0;
+    }
+
+    /// Whether the program has a terminal, read and written through `input`.
+    fn isTerminal(borrow this) -> bool => this.terminalName.length > 0;
+
+    /// Whether everything the program wrote has been read.
+    fn drained(borrow this) -> bool => !this.output.isOpen() && !this.errors.isOpen();
+}
+
+/// How a session's program is started.
+struct Start<region r> {
+    account: borrow(r) Account;
+    /// Null for a login shell.
+    command: StringView<r>?;
+    client: borrow(r) Endpoint;
+    server: borrow(r) Endpoint;
+}
+
+const DEFAULT_PATH: StringView = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Starts the user's shell, for a command or to log in, with the session's terminal or with pipes.
+/// Safety: everything the child uses is made before `fork`; this process has one thread, so the child may use its
+/// copy of the memory. The arrays for `execve` live until it, or until the parent's return.
+fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
+    let account = start.account;
+    var environment = CTexts.create();
+    environment.set("USER", account.name.view());
+    environment.set("LOGNAME", account.name.view());
+    environment.set("HOME", account.home.view());
+    environment.set("PATH", DEFAULT_PATH);
+    environment.set("SHELL", account.shell.view());
+    for (i in 0..session.names.length) {
+        environment.set(session.names[i].view(), session.values[i].view());
+    }
+    var from = String.from(start.client.host.view());
+    from.append(" ");
+    from.append(start.client.port.view());
+    from.append(" ");
+    var client = from.clone();
+    client.append(start.server.port.view());
+    environment.set("SSH_CLIENT", client.view());
+    from.append(start.server.host.view());
+    from.append(" ");
+    from.append(start.server.port.view());
+    environment.set("SSH_CONNECTION", from.view());
+    match (borrow session.terminal) {
+        Some(t) => {
+            environment.set("SSH_TTY", t.name.view());
+            environment.set("TERM", session.terminalName.view());
+        }
+        null => {}
+    }
+
+    let shell = account.shell.view();
+    let slash = shell.lastIndexOf("/");
+    let base = match (slash) {
+        Some(i) => shell[i + 1..],
+        null => shell,
+    };
+    var arguments = CTexts.create();
+    match (start.command) {
+        Some(c) => {
+            arguments.add(base);
+            arguments.add("-c");
+            arguments.add(c);
+        }
+        null => {
+            // A leading `-` makes it a login shell.
+            var login = String.from("-");
+            login.append(base);
+            arguments.add(login.view());
+        }
+    }
+    let path = CText.of(shell);
+    let home = CText.of(account.home.view());
+    let root = CText.of("/");
+    let argv = arguments.ptr();
+    let envp = environment.ptr();
+
+    // The child's three streams, and ours.
+    var childIn = Fd { n: -1 };
+    var childOut = Fd { n: -1 };
+    var childErr = Fd { n: -1 };
+    var tty = -1;
+    match (borrow mut session.terminal) {
+        Some(t) => { tty = t.slave.n; }
+        null => {
+            var a = makePipe() ?? { return false; };
+            var b = makePipe() ?? { return false; };
+            var c = makePipe() ?? { return false; };
+            childIn = replace(mut a.reader, Fd { n: -1 });
+            session.input = replace(mut a.writer, Fd { n: -1 });
+            childOut = replace(mut b.writer, Fd { n: -1 });
+            session.output = replace(mut b.reader, Fd { n: -1 });
+            childErr = replace(mut c.writer, Fd { n: -1 });
+            session.errors = replace(mut c.reader, Fd { n: -1 });
+        }
+    }
+    let pid = unsafe { fork() };
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        unsafe {
+            setsid();
+            if (tty >= 0) {
+                ioctl(tty, TIOCSCTTY, 0i32);
+                dup2(tty, 0);
+                dup2(tty, 1);
+                dup2(tty, 2);
+            } else {
+                // A program expects its streams to wait: the flag is on the pipe's end, which only it has.
+                for (n in [childIn.n, childOut.n, childErr.n]) {
+                    fcntl(n, F_SETFL, truncate<i32>(truncate<u32>(fcntl(n, F_GETFL)) & ~truncate<u32>(O_NONBLOCK)));
+                }
+                dup2(childIn.n, 0);
+                dup2(childOut.n, 1);
+                dup2(childErr.n, 2);
+            }
+            // Every other descriptor is closed by execve.
+            signal(SIGPIPE, 0 as extern "C" fn(i32));
+            signal(SIGCHLD, 0 as extern "C" fn(i32));
+            if (chdir(home.ptr()) != 0) {
+                chdir(root.ptr());
+            }
+            execve(path.ptr(), argv, envp);
+            leave(127);
+        }
+    }
+    session.started = true;
+    session.pid = pid;
+    match (session.terminal.take()) {
+        Some(t) => {
+            var mine = t;
+            session.input = replace(mut mine.master, Fd { n: -1 });
+            // The slave closes here: when the last program lets go of it, reading our end says so.
+        }
+        null => {}
+    }
+    return true;
+}

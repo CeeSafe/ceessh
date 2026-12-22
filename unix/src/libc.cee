@@ -1,0 +1,450 @@
+// The C library's functions this program calls, and safe names for them. This file and `terminal.cee` hold all of the
+// program's `unsafe`.
+
+@header(
+    "errno.h",
+    "fcntl.h",
+    "grp.h",
+    "netdb.h",
+    "netinet/in.h",
+    "netinet/tcp.h",
+    "poll.h",
+    "pwd.h",
+    "signal.h",
+    "stdlib.h",
+    "sys/ioctl.h",
+    "sys/socket.h",
+    "sys/stat.h",
+    "sys/wait.h",
+    "termios.h",
+    "time.h",
+    "unistd.h",
+)
+extern "C" {
+    struct pollfd;
+    struct passwd {
+        pw_name: *mut CChar;
+        pw_uid: u32;
+        pw_gid: u32;
+        pw_dir: *mut CChar;
+        pw_shell: *mut CChar;
+    }
+    struct addrinfo {
+        ai_flags: i32;
+        ai_family: i32;
+        ai_socktype: i32;
+        ai_protocol: i32;
+        ai_addrlen: u32;
+        ai_addr: *mut sockaddr;
+        ai_next: *mut addrinfo;
+    }
+    struct sockaddr;
+    struct timespec;
+
+    static errno: i32;
+    const EINTR: i32;
+    const EAGAIN: i32;
+    const O_NONBLOCK: i32;
+    const O_RDWR: i32;
+    const O_NOCTTY: i32;
+    const F_GETFL: i32;
+    const F_SETFL: i32;
+    const F_SETFD: i32;
+    const FD_CLOEXEC: i32;
+    const F_DUPFD_CLOEXEC: i32;
+    const POLLIN: i32;
+    const POLLOUT: i32;
+    const POLLHUP: i32;
+    const POLLERR: i32;
+    const AF_UNSPEC: i32;
+    const AF_INET6: i32;
+    const SOCK_STREAM: i32;
+    const AI_PASSIVE: i32;
+    const AI_NUMERICHOST: i32;
+    const AI_NUMERICSERV: i32;
+    const NI_NUMERICHOST: i32;
+    const NI_NUMERICSERV: i32;
+    const SOL_SOCKET: i32;
+    const SO_REUSEADDR: i32;
+    const SO_KEEPALIVE: i32;
+    const IPPROTO_TCP: i32;
+    const IPPROTO_IPV6: i32;
+    const IPV6_V6ONLY: i32;
+    const TCP_NODELAY: i32;
+    const WNOHANG: i32;
+    const SIGHUP: i32;
+    const SIGINT: i32;
+    const SIGQUIT: i32;
+    const SIGABRT: i32;
+    const SIGKILL: i32;
+    const SIGUSR1: i32;
+    const SIGUSR2: i32;
+    const SIGPIPE: i32;
+    const SIGALRM: i32;
+    const SIGTERM: i32;
+    const SIGCHLD: i32;
+    const SIGSEGV: i32;
+    const SIGILL: i32;
+    const SIGFPE: i32;
+    const TIOCSWINSZ: usize;
+    const TIOCSCTTY: usize;
+    const TIOCGWINSZ: usize;
+    const CLOCK_MONOTONIC: i32;
+    // The C compiler checks that the structs below are these sizes.
+    @cvalue("sizeof(struct pollfd)")
+    const POLLFD_SIZE: usize = 8;
+    @cvalue("sizeof(struct timespec)")
+    const TIMESPEC_SIZE: usize = 16;
+    @cvalue("sizeof(struct winsize)")
+    const WINSIZE_SIZE: usize = 8;
+    @cvalue("sizeof(struct addrinfo)")
+    const ADDRINFO_SIZE: usize = 48;
+    @cvalue("sizeof(struct sockaddr_storage)")
+    const STORAGE_SIZE: usize = 128;
+
+    fn poll(fds: *mut pollfd, count: usize, timeout: i32) -> i32;
+    fn read(fd: i32, buffer: *mut void, count: usize) -> isize;
+    fn write(fd: i32, buffer: *void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+    fn realpath(path: *CChar, into: *mut CChar) -> *mut CChar;
+    fn free(pointer: *mut void);
+    fn clock_gettime(clock: i32, into: *mut timespec) -> i32;
+    @cname("_exit")
+    fn leave(status: i32);
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, name: i32, value: *void, length: u32) -> i32;
+    fn bind(fd: i32, address: *sockaddr, length: u32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
+    fn accept(fd: i32, address: *mut sockaddr, length: *mut u32) -> i32;
+    fn getpeername(fd: i32, address: *mut sockaddr, length: *mut u32) -> i32;
+    fn getsockname(fd: i32, address: *mut sockaddr, length: *mut u32) -> i32;
+    fn getaddrinfo(host: *CChar, service: *CChar, hints: *addrinfo, found: *mut *mut addrinfo) -> i32;
+    fn freeaddrinfo(found: *mut addrinfo);
+    fn getnameinfo(
+        address: *sockaddr,
+        length: u32,
+        host: *mut CChar,
+        hostLength: u32,
+        service: *mut CChar,
+        serviceLength: u32,
+        flags: i32,
+    ) -> i32;
+    fn fork() -> i32;
+    fn setsid() -> i32;
+    fn execve(path: *CChar, arguments: **mut CChar, environment: **mut CChar) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn chdir(path: *CChar) -> i32;
+    fn getpwnam(name: *CChar) -> *mut passwd;
+    fn getpwuid(id: u32) -> *mut passwd;
+    fn geteuid() -> u32;
+    fn setgid(id: u32) -> i32;
+    fn setuid(id: u32) -> i32;
+    fn setegid(id: u32) -> i32;
+    fn seteuid(id: u32) -> i32;
+    fn getpid() -> i32;
+    fn strlen(text: *CChar) -> usize;
+    fn signal(number: i32, handler: extern "C" fn(i32)) -> extern "C" fn(i32);
+    fn posix_openpt(flags: i32) -> i32;
+    fn grantpt(fd: i32) -> i32;
+    fn unlockpt(fd: i32) -> i32;
+    fn ptsname(fd: i32) -> *mut CChar;
+    fn ioctl(fd: i32, request: usize, ...) -> i32;
+}
+
+@cfg("target.linux")
+extern "C" {
+    fn initgroups(user: *CChar, group: u32) -> i32;
+}
+
+/// `struct pollfd`, which CeeSafe cannot make from the header's.
+@repr(C)
+struct PollEntry {
+    fd: i32;
+    events: i16;
+    ready: i16;
+}
+
+/// `struct winsize`.
+@repr(C)
+struct WindowSize {
+    rows: u16;
+    columns: u16;
+    width: u16;
+    height: u16;
+}
+
+/// `struct timespec`.
+@repr(C)
+struct ClockTime {
+    seconds: i64;
+    nanoseconds: i64;
+}
+
+/// Waits until one of `entries` is ready, or `timeout` milliseconds; forever when it is -1.
+/// Safety: `PollEntry` has `struct pollfd`'s layout, and the pointer and count are the vector's.
+fn waitFor(entries: borrow mut Vector<PollEntry>, timeout: i32) {
+    let n = entries.length;
+    unsafe { poll(entries.viewMut().ptr as *mut pollfd, n, timeout); }
+}
+
+/// A descriptor this program owns, closed when it goes.
+struct Fd {
+    n: i32;
+
+    /// Safety: the descriptor is this value's alone, so nothing else uses or closes it.
+    drop {
+        if (this.n >= 0) {
+            unsafe { close(this.n); }
+        }
+    }
+
+    /// Takes ownership of `n`: not passed on to programs that are started, and never waited on.
+    /// Safety: F_SETFD, F_GETFL and F_SETFL take and give integers.
+    fn own(n: i32) -> Fd {
+        unsafe {
+            fcntl(n, F_SETFD, FD_CLOEXEC);
+            fcntl(n, F_SETFL, truncate<i32>(truncate<u32>(fcntl(n, F_GETFL)) | truncate<u32>(O_NONBLOCK)));
+        }
+        return Fd { n: n };
+    }
+
+    /// Gives up ownership.
+    fn release(borrow mut this) -> i32 => replace(mut this.n, -1);
+
+    fn isOpen(borrow this) -> bool => this.n >= 0;
+
+    fn shut(borrow mut this) {
+        this = Fd { n: -1 };
+    }
+
+    /// What a read or write came to.
+    /// Safety: the slice is that many writable bytes for the call.
+    fn read(borrow this, into: SliceMut<u8>) -> Transfer {
+        let n = unsafe { read(this.n, into.ptr as *mut void, into.length) };
+        return Transfer.of(n);
+    }
+
+    /// Safety: the slice is that many readable bytes for the call.
+    fn write(borrow this, bytes: Slice<u8>) -> Transfer {
+        let n = unsafe { write(this.n, bytes.ptr as *void, bytes.length) };
+        return Transfer.of(n);
+    }
+}
+
+enum Transfer {
+    /// So many bytes; 0 from a read is the end.
+    Moved(usize),
+    /// Nothing now: wait.
+    Later,
+    Failed,
+}
+
+impl Transfer {
+    /// Safety: `errno` is this thread's own.
+    fn of(n: isize) -> Transfer {
+        if (n >= 0) {
+            return Transfer.Moved(truncate<usize>(n));
+        }
+        let e = unsafe { errno };
+        return if (e == EAGAIN || e == EINTR) Transfer.Later else Transfer.Failed;
+    }
+}
+
+struct PipePair {
+    reader: Fd;
+    writer: Fd;
+}
+
+/// A pipe, both of whose ends are this program's.
+/// Safety: `pipe` writes two descriptors into the array.
+fn makePipe() -> PipePair? {
+    var ends = [-1i32; 2];
+    if (unsafe { pipe(borrow mut ends[0] as *mut i32) } != 0) {
+        return null;
+    }
+    return PipePair { reader: Fd.own(ends[0]), writer: Fd.own(ends[1]) };
+}
+
+/// Text for C: its bytes and a NUL.
+struct CText {
+    bytes: Vector<u8>;
+
+    fn of(text: StringView) -> CText {
+        var b = Vector<u8>.create();
+        b.extend(text.bytes());
+        b.push(0);
+        return CText { bytes: b };
+    }
+
+    /// The text for a call; it must not outlive this value.
+    fn ptr(borrow this) -> *CChar => this.bytes.view().ptr as *CChar;
+}
+
+/// A copy of the text at `p`, which C returned; empty for a null pointer or text that is not UTF-8.
+/// Safety: `p` is null or ends in a NUL, and stays as it is during the call.
+unsafe fn copyText(p: *CChar) -> String {
+    if (p.isNull()) {
+        return String.create();
+    }
+    let n = strlen(p);
+    let bytes: Slice<u8> = Slice.fromRaw(p as *u8, n);
+    return match (StringView.fromUtf8(bytes)) {
+        Some(t) => String.from(t),
+        null => String.create(),
+    };
+}
+
+/// A list of texts for `execve`: pointers to them, and a null one.
+struct CTexts {
+    texts: Vector<CText>;
+    pointers: Vector<*mut CChar>;
+
+    fn create() -> CTexts => CTexts { texts: Vector<CText>.create(), pointers: Vector<*mut CChar>.create() };
+
+    fn add(borrow mut this, text: StringView) {
+        this.texts.push(CText.of(text));
+    }
+
+    /// Adds `name=value`, in place of an earlier value of the name.
+    fn set(borrow mut this, name: StringView, value: StringView) {
+        var t = String.from(name);
+        t.append("=");
+        for (i in 0..this.texts.length) {
+            if (this.texts[i].bytes.view().startsWith(t.view().bytes())) {
+                let _ = this.texts.remove(i);
+                break;
+            }
+        }
+        t.append(value);
+        this.add(t.view());
+    }
+
+    /// The array for a call; it must not outlive this value, nor `add` after it.
+    fn ptr(borrow mut this) -> **mut CChar {
+        this.pointers.clear();
+        for (t in this.texts.view()) {
+            this.pointers.push(t.ptr() as *mut CChar);
+        }
+        this.pointers.push(0 as *mut CChar);
+        return this.pointers.view().ptr;
+    }
+}
+
+/// Seconds of a clock that only goes forward.
+/// Safety: the kernel fills the struct.
+fn monotonicSeconds() -> u64 {
+    var t = ClockTime { seconds: 0, nanoseconds: 0 };
+    unsafe { clock_gettime(CLOCK_MONOTONIC, borrow mut t as *mut ClockTime as *mut timespec); }
+    return truncate<u64>(t.seconds);
+}
+
+/// A path with every symbolic link, `.` and `..` resolved; null if it names nothing.
+/// Safety: with a null second argument `realpath` allocates the text, which is copied and freed.
+fn resolvePath(path: StringView) -> String? {
+    let c = CText.of(path);
+    let p = unsafe { realpath(c.ptr(), 0 as *mut CChar) };
+    if (p.isNull()) {
+        return null;
+    }
+    let text = unsafe { copyText(p) };
+    unsafe { free(p as *mut void); }
+    return if (text.length == 0) null else Some(text);
+}
+
+/// A socket's peer or own address and port, in numbers.
+struct Endpoint {
+    host: String;
+    port: String;
+
+    fn unknown() -> Endpoint => Endpoint { host: String.from("UNKNOWN"), port: String.from("0") };
+
+    /// Safety: the address goes into 128 aligned bytes, `sockaddr_storage`'s size, and the names into buffers whose
+    /// lengths are given.
+    fn of(fd: i32, peer: bool) -> Endpoint {
+        var storage = [0u64; 16];
+        var length: u32 = 128;
+        let address = borrow mut storage[0] as *mut u64 as *mut sockaddr;
+        let size = borrow mut length as *mut u32;
+        let got = unsafe { if (peer) getpeername(fd, address, size) else getsockname(fd, address, size) };
+        if (got != 0) {
+            return Endpoint.unknown();
+        }
+        var host = [0u8; 256];
+        var port = [0u8; 32];
+        let hostAt = borrow mut host[0] as *mut u8 as *mut CChar;
+        let portAt = borrow mut port[0] as *mut u8 as *mut CChar;
+        let named = unsafe {
+            getnameinfo(address, length, hostAt, 256, portAt, 32,
+                truncate<i32>(truncate<u32>(NI_NUMERICHOST) | truncate<u32>(NI_NUMERICSERV)))
+        };
+        if (named != 0) {
+            return Endpoint.unknown();
+        }
+        return Endpoint { host: unsafe { copyText(hostAt) }, port: unsafe { copyText(portAt) } };
+    }
+}
+
+/// Sets an integer socket option.
+/// Safety: the option's value is the four bytes given.
+fn setOption(fd: i32, level: i32, name: i32, value: i32) {
+    var v = value;
+    unsafe { setsockopt(fd, level, name, borrow v as *i32 as *void, 4); }
+}
+
+/// The signals' names as the protocol has them (RFC 4254 §6.10); 0 for one it does not list.
+fn signalNumber(name: StringView) -> i32 => match (name) {
+    "HUP" => SIGHUP,
+    "INT" => SIGINT,
+    "QUIT" => SIGQUIT,
+    "ILL" => SIGILL,
+    "ABRT" => SIGABRT,
+    "FPE" => SIGFPE,
+    "KILL" => SIGKILL,
+    "USR1" => SIGUSR1,
+    "SEGV" => SIGSEGV,
+    "USR2" => SIGUSR2,
+    "PIPE" => SIGPIPE,
+    "ALRM" => SIGALRM,
+    "TERM" => SIGTERM,
+    _ => 0,
+};
+
+fn signalName(number: i32) -> StringView<static> {
+    let names = ["HUP", "INT", "QUIT", "ILL", "ABRT", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM"];
+    for (n in names) {
+        if (signalNumber(n) == number) {
+            return n;
+        }
+    }
+    return "UNKNOWN@ceessh";
+}
+
+/// A whole small text file; null if it cannot be read or is not UTF-8.
+fn readText(path: StringView) -> String? {
+    let Ok(var file) = File.openRegular(path) else { return null; };
+    return readOpen(mut file);
+}
+
+fn readOpen(file: borrow mut File) -> String? {
+    var bytes = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    loop {
+        let Ok(n) = file.read(mut chunk[..]) else { return null; };
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(chunk[..n]);
+        if (bytes.length > 1024 * 1024) {
+            return null;
+        }
+    }
+    return match (String.fromUtf8(bytes)) {
+        Ok(t) => Some(t),
+        Err(_) => null,
+    };
+}

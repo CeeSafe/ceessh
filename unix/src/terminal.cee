@@ -1,0 +1,217 @@
+// Pseudo-terminals (RFC 4254 §6.2 and §8).
+
+import ceessh;
+
+@header("termios.h")
+extern "C" {
+    struct termios;
+    const TCSANOW: i32;
+    const VINTR: usize;
+    const VQUIT: usize;
+    const VERASE: usize;
+    const VKILL: usize;
+    const VEOF: usize;
+    const VEOL: usize;
+    const VEOL2: usize;
+    const VSTART: usize;
+    const VSTOP: usize;
+    const VSUSP: usize;
+    const VREPRINT: usize;
+    const VWERASE: usize;
+    const VLNEXT: usize;
+    const VDISCARD: usize;
+    const IGNPAR: u32;
+    const PARMRK: u32;
+    const INPCK: u32;
+    const ISTRIP: u32;
+    const INLCR: u32;
+    const IGNCR: u32;
+    const ICRNL: u32;
+    const IXON: u32;
+    const IXANY: u32;
+    const IXOFF: u32;
+    const IMAXBEL: u32;
+    const ISIG: u32;
+    const ICANON: u32;
+    const ECHO: u32;
+    const ECHOE: u32;
+    const ECHOK: u32;
+    const ECHONL: u32;
+    const NOFLSH: u32;
+    const TOSTOP: u32;
+    const IEXTEN: u32;
+    const ECHOCTL: u32;
+    const ECHOKE: u32;
+    const PENDIN: u32;
+    const OPOST: u32;
+    const ONLCR: u32;
+    const OCRNL: u32;
+    const ONOCR: u32;
+    const ONLRET: u32;
+    const CS7: u32;
+    const CS8: u32;
+    const PARENB: u32;
+    const PARODD: u32;
+    fn tcgetattr(fd: i32, into: *mut termios) -> i32;
+    fn tcsetattr(fd: i32, when: i32, from: *termios) -> i32;
+}
+
+/// The start of Linux's `struct termios`, the same in glibc and musl. (CeeSafe takes no `target.` condition on an
+/// imported struct's fields, so the header's own struct cannot be used while other systems lay theirs out otherwise.)
+@repr(C)
+struct LinuxTermios {
+    input: u32;
+    output: u32;
+    control: u32;
+    local: u32;
+    line: u8;
+    keys: [u8; 32];
+    rest: [u8; 63];
+}
+
+/// A terminal's two ends: ours, and the one the user's programs have.
+struct Terminal {
+    master: Fd;
+    slave: Fd;
+    name: String;
+
+    /// A new terminal as the client asked for it; null if the system has none to give.
+    /// Safety: `ptsname`'s text is copied at once.
+    fn open(request: borrow TerminalRequest) -> Terminal? {
+        let n = unsafe { posix_openpt(truncate<i32>(truncate<u32>(O_RDWR) | truncate<u32>(O_NOCTTY))) };
+        if (n < 0) {
+            return null;
+        }
+        let master = Fd.own(n);
+        if (unsafe { grantpt(n) } != 0 || unsafe { unlockpt(n) } != 0) {
+            return null;
+        }
+        let name = unsafe { copyText(ptsname(n)) };
+        let path = CText.of(name.view());
+        let s = unsafe { open(path.ptr(), truncate<i32>(truncate<u32>(O_RDWR) | truncate<u32>(O_NOCTTY))) };
+        if (s < 0) {
+            return null;
+        }
+        // The programs' end stays blocking, as they expect.
+        unsafe { fcntl(s, F_SETFD, FD_CLOEXEC); }
+        let slave = Fd { n: s };
+        setWindow(n, request.columns, request.rows, request.width, request.height);
+        setModes(s, request.modes.view());
+        return Terminal { master: master, slave: slave, name: name };
+    }
+}
+
+/// Safety: `WindowSize` has `struct winsize`'s layout.
+fn setWindow(fd: i32, columns: u32, rows: u32, width: u32, height: u32) {
+    let size = WindowSize {
+        rows: saturatingTruncate<u16>(rows),
+        columns: saturatingTruncate<u16>(columns),
+        width: saturatingTruncate<u16>(width),
+        height: saturatingTruncate<u16>(height),
+    };
+    unsafe { ioctl(fd, TIOCSWINSZ, borrow size as *WindowSize as *void); }
+}
+
+/// Applies the client's terminal modes (RFC 4254 §8): pairs of a code and a number, up to code 0.
+/// Safety: `LinuxTermios` begins as Linux's struct does, and is longer than it (60 bytes).
+fn setModes(fd: i32, modes: Slice<u8>) {
+    if (cfg("target.linux")) {
+        var t = LinuxTermios {
+            input: 0,
+            output: 0,
+            control: 0,
+            local: 0,
+            line: 0,
+            keys: [0u8; 32],
+            rest: [0u8; 63],
+        };
+        if (unsafe { tcgetattr(fd, borrow mut t as *mut LinuxTermios as *mut termios) } != 0) {
+            return;
+        }
+        var at: usize = 0;
+        while (at + 5 <= modes.length) {
+            let code = modes[at];
+            let value = modes.readBE<u32>(at + 1);
+            if (code == 0 || code >= 160) {
+                break;
+            }
+            at += 5;
+            let key: usize? = match (code) {
+                1 => Some(VINTR),
+                2 => Some(VQUIT),
+                3 => Some(VERASE),
+                4 => Some(VKILL),
+                5 => Some(VEOF),
+                6 => Some(VEOL),
+                7 => Some(VEOL2),
+                8 => Some(VSTART),
+                9 => Some(VSTOP),
+                10 => Some(VSUSP),
+                12 => Some(VREPRINT),
+                13 => Some(VWERASE),
+                14 => Some(VLNEXT),
+                18 => Some(VDISCARD),
+                _ => null,
+            };
+            match (key) {
+                Some(k) => {
+                    // 255 is "no such key" (RFC 4254 §8); 0 is that on Linux.
+                    t.keys[k] = if (value == 255) 0 else truncate<u8>(value);
+                    continue;
+                }
+                null => {}
+            }
+            let on = value != 0;
+            let input: u32 = match (code) {
+                30 => IGNPAR,
+                31 => PARMRK,
+                32 => INPCK,
+                33 => ISTRIP,
+                34 => INLCR,
+                35 => IGNCR,
+                36 => ICRNL,
+                38 => IXON,
+                39 => IXANY,
+                40 => IXOFF,
+                41 => IMAXBEL,
+                42 => 0o040000, // IUTF8
+                _ => 0,
+            };
+            let local: u32 = match (code) {
+                50 => ISIG,
+                51 => ICANON,
+                53 => ECHO,
+                54 => ECHOE,
+                55 => ECHOK,
+                56 => ECHONL,
+                57 => NOFLSH,
+                58 => TOSTOP,
+                59 => IEXTEN,
+                60 => ECHOCTL,
+                61 => ECHOKE,
+                62 => PENDIN,
+                _ => 0,
+            };
+            let output: u32 = match (code) {
+                70 => OPOST,
+                72 => ONLCR,
+                73 => OCRNL,
+                74 => ONOCR,
+                75 => ONLRET,
+                _ => 0,
+            };
+            let control: u32 = match (code) {
+                90 => CS7,
+                91 => CS8,
+                92 => PARENB,
+                93 => PARODD,
+                _ => 0,
+            };
+            t.input = if (on) t.input | input else t.input & ~input;
+            t.local = if (on) t.local | local else t.local & ~local;
+            t.output = if (on) t.output | output else t.output & ~output;
+            t.control = if (on) t.control | control else t.control & ~control;
+        }
+        unsafe { tcsetattr(fd, TCSANOW, borrow t as *LinuxTermios as *termios); }
+    }
+}

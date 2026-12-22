@@ -1,0 +1,130 @@
+// The algorithms by their names, and the choice of them (RFC 4253 §7.1).
+
+/// How the two sides agree on a secret.
+@derive(Equal)
+public enum KexMethod {
+    Curve25519,
+    P256,
+    P384,
+}
+
+/// How packets are encrypted. The first three authenticate them too.
+@derive(Equal)
+public enum CipherKind {
+    ChaCha20Poly1305,
+    Aes128Gcm,
+    Aes256Gcm,
+    Aes128Ctr,
+    Aes256Ctr,
+}
+
+/// How packets are authenticated under a cipher that does not.
+@derive(Equal)
+public enum MacKind {
+    HmacSha256,
+    HmacSha512,
+    HmacSha256Etm,
+    HmacSha512Etm,
+}
+
+/// The algorithms a server offers, in its order of preference.
+public struct Algorithms {
+    public kex: Vector<String>;
+    public hostKeys: Vector<String>;
+    public ciphers: Vector<String>;
+    public macs: Vector<String>;
+
+    fn list(names: Slice<StringView>) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (n in names) {
+            out.push(String.from(n));
+        }
+        return out;
+    }
+
+    /// Everything this package has, safest first. `hostKeys` is filled from the host keys that were loaded.
+    public fn defaults() -> Algorithms {
+        let kex = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384"];
+        let ciphers = [
+            "chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr",
+            "aes256-ctr",
+        ];
+        let macs = [
+            "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512",
+        ];
+        return Algorithms {
+            kex: Algorithms.list(kex[..]),
+            hostKeys: Vector<String>.create(),
+            ciphers: Algorithms.list(ciphers[..]),
+            macs: Algorithms.list(macs[..]),
+        };
+    }
+}
+
+fn kexMethodOf(name: StringView) -> KexMethod? => match (name) {
+    "curve25519-sha256" | "curve25519-sha256@libssh.org" => Some(KexMethod.Curve25519),
+    "ecdh-sha2-nistp256" => Some(KexMethod.P256),
+    "ecdh-sha2-nistp384" => Some(KexMethod.P384),
+    _ => null,
+};
+
+fn kexHashOf(method: KexMethod) -> HashKind => match (method) {
+    KexMethod.P384 => HashKind.Sha384,
+    _ => HashKind.Sha256,
+};
+
+fn cipherOf(name: StringView) -> CipherKind? => match (name) {
+    "chacha20-poly1305@openssh.com" => Some(CipherKind.ChaCha20Poly1305),
+    "aes128-gcm@openssh.com" => Some(CipherKind.Aes128Gcm),
+    "aes256-gcm@openssh.com" => Some(CipherKind.Aes256Gcm),
+    "aes128-ctr" => Some(CipherKind.Aes128Ctr),
+    "aes256-ctr" => Some(CipherKind.Aes256Ctr),
+    _ => null,
+};
+
+fn authenticates(kind: CipherKind) -> bool => match (kind) {
+    CipherKind.Aes128Ctr | CipherKind.Aes256Ctr => false,
+    _ => true,
+};
+
+fn macOf(name: StringView) -> MacKind? => match (name) {
+    "hmac-sha2-256" => Some(MacKind.HmacSha256),
+    "hmac-sha2-512" => Some(MacKind.HmacSha512),
+    "hmac-sha2-256-etm@openssh.com" => Some(MacKind.HmacSha256Etm),
+    "hmac-sha2-512-etm@openssh.com" => Some(MacKind.HmacSha512Etm),
+    _ => null,
+};
+
+/// The names joined by commas: a `name-list`.
+fn joinNames(names: Slice<String>) -> String {
+    var out = String.create();
+    for (i in 0..names.length) {
+        if (i > 0) {
+            out.append(",");
+        }
+        out.append(names[i].view());
+    }
+    return out;
+}
+
+/// Whether the comma-separated `list` holds `name`.
+public fn listHas(list: StringView, name: StringView) -> bool {
+    for (n in list.split(",")) {
+        if (n == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The first of the client's names that the server offers too, as RFC 4253 §7.1 chooses.
+fn chooseName(client: StringView, server: Slice<String>) -> Result<String, SshError> {
+    for (n in client.split(",")) {
+        for (i in 0..server.length) {
+            if (server[i].view() == n) {
+                return Ok(String.from(n));
+            }
+        }
+    }
+    return Err(SshError.NoCommonAlgorithm);
+}

@@ -1,0 +1,236 @@
+// The server's own keys: signing with them, and the file they are kept in (OpenSSH's PROTOCOL.key).
+
+import ceetls.Ed25519PrivateKey;
+import ceetls.P256PrivateKey;
+import ceetls.P384PrivateKey;
+import ceetls.Sha384;
+
+/// Why a private key file could not be read.
+@derive(Equal)
+public enum KeyFileError {
+    /// Not an OpenSSH private key, or damaged.
+    Malformed,
+    /// Protected by a passphrase.
+    Encrypted,
+    /// A type of key this package does not sign with.
+    Unsupported,
+    /// The system's random source failed.
+    Random,
+}
+
+public enum HostKey {
+    Ed25519(Ed25519PrivateKey),
+    P256(P256PrivateKey),
+    P384(P384PrivateKey),
+}
+
+const BEGIN_KEY: StringView = "-----BEGIN OPENSSH PRIVATE KEY-----";
+const END_KEY: StringView = "-----END OPENSSH PRIVATE KEY-----";
+const KEY_MAGIC: StringView = "openssh-key-v1\0";
+
+impl HostKey {
+    /// A new Ed25519 key.
+    public fn generate() -> Result<HostKey, KeyFileError> {
+        let k = Ed25519PrivateKey.generate() ?? { return Err(KeyFileError.Random); };
+        return Ok(HostKey.Ed25519(k));
+    }
+
+    /// The name of the key's type, which is also its signature algorithm's.
+    public fn algorithm(borrow this) -> StringView<static> => match (this) {
+        HostKey.Ed25519(_) => "ssh-ed25519",
+        HostKey.P256(_) => "ecdsa-sha2-nistp256",
+        HostKey.P384(_) => "ecdsa-sha2-nistp384",
+    };
+
+    /// The public key's blob.
+    public fn blob(borrow this) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        Wire.string(mut out, this.algorithm().bytes());
+        match (this) {
+            HostKey.Ed25519(k) => {
+                let p = k.publicKey();
+                Wire.string(mut out, p[..]);
+            }
+            HostKey.P256(k) => {
+                let p = k.publicKey().toBytes();
+                Wire.string(mut out, "nistp256".bytes());
+                Wire.string(mut out, p[..]);
+            }
+            HostKey.P384(k) => {
+                let p = k.publicKey().toBytes();
+                Wire.string(mut out, "nistp384".bytes());
+                Wire.string(mut out, p[..]);
+            }
+        }
+        return out;
+    }
+
+    /// The signature blob of `data`.
+    public fn sign(borrow this, data: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        Wire.string(mut out, this.algorithm().bytes());
+        var inner = Vector<u8>.create();
+        match (this) {
+            HostKey.Ed25519(k) => {
+                let s = k.sign(data);
+                inner.extend(s[..]);
+            }
+            HostKey.P256(k) => {
+                let s = k.signSha256(Sha256.of(data));
+                Wire.mpint(mut inner, s[..32]);
+                Wire.mpint(mut inner, s[32..]);
+            }
+            HostKey.P384(k) => {
+                let s = k.signSha384(Sha384.of(data));
+                Wire.mpint(mut inner, s[..48]);
+                Wire.mpint(mut inner, s[48..]);
+            }
+        }
+        Wire.string(mut out, inner.view());
+        return out;
+    }
+
+    /// The key of an OpenSSH private key file without a passphrase.
+    public fn fromFile(text: Slice<u8>) -> Result<HostKey, KeyFileError> {
+        let whole = StringView.fromUtf8(text) ?? { return Err(KeyFileError.Malformed); };
+        let from = whole.indexOf(BEGIN_KEY) ?? { return Err(KeyFileError.Malformed); };
+        let body = whole[from + BEGIN_KEY.length..];
+        let to = body.indexOf(END_KEY) ?? { return Err(KeyFileError.Malformed); };
+        var data = Base64.decode(body[..to].bytes()) ?? { return Err(KeyFileError.Malformed); };
+        let key = HostKey.fromData(data.view());
+        wipeBytes(data.viewMut());
+        return key;
+    }
+
+    fn fromData(data: Slice<u8>) -> Result<HostKey, KeyFileError> {
+        let magic = KEY_MAGIC.bytes();
+        if (data.length < magic.length || data[..magic.length] != magic) {
+            return Err(KeyFileError.Malformed);
+        }
+        return match (HostKey.parse(data[magic.length..])) {
+            Ok(k) => k,
+            Err(_) => Err(KeyFileError.Malformed),
+        };
+    }
+
+    /// The outer error is a form that is wrong; the inner one a form that is right and a key that is not taken.
+    fn parse(data: Slice<u8>) -> Result<Result<HostKey, KeyFileError>, SshError> {
+        var r = Reader.of(data);
+        let cipher = r.text()?;
+        let _ = r.text()?;   // kdf
+        let _ = r.string()?; // its options
+        if (r.u32()? != 1) {
+            return Ok(Err(KeyFileError.Unsupported));
+        }
+        let publicBlob = r.string()?;
+        let secret = r.string()?;
+        if (cipher != "none") {
+            return Ok(Err(KeyFileError.Encrypted));
+        }
+        var s = Reader.of(secret);
+        if (s.u32()? != s.u32()?) {
+            return Err(SshError.Malformed);
+        }
+        let key = match (s.text()?) {
+            "ssh-ed25519" => {
+                let _ = s.string()?;
+                let pair = s.string()?; // the seed, then the public key
+                if (pair.length != 64) {
+                    return Err(SshError.Malformed);
+                }
+                HostKey.Ed25519(Ed25519PrivateKey.fromSeed(pair[..32])!)
+            }
+            "ecdsa-sha2-nistp256" => {
+                let d = HostKey.scalar(mut s, 32)?;
+                let k = P256PrivateKey.fromBytes(d.view()) ?? { return Err(SshError.Malformed); };
+                HostKey.P256(k)
+            }
+            "ecdsa-sha2-nistp384" => {
+                let d = HostKey.scalar(mut s, 48)?;
+                let k = P384PrivateKey.fromBytes(d.view()) ?? { return Err(SshError.Malformed); };
+                HostKey.P384(k)
+            }
+            _ => { return Ok(Err(KeyFileError.Unsupported)); }
+        };
+        // The file's public half must be the private half's: signing under another public key can give a key away.
+        if (key.blob().view() != publicBlob) {
+            return Err(SshError.Malformed);
+        }
+        return Ok(Ok(key));
+    }
+
+    /// An ECDSA key's private number, after its curve and public point, as `size` bytes.
+    fn scalar(r: borrow mut Reader, size: usize) -> Result<Vector<u8>, SshError> {
+        let _ = r.text()?;
+        let _ = r.string()?;
+        let d = r.mpint()?;
+        if (d.length > size) {
+            return Err(SshError.Malformed);
+        }
+        var out = Vector<u8>.create();
+        out.resize(size - d.length, 0);
+        out.extend(d);
+        return Ok(out);
+    }
+
+    /// The key as an OpenSSH private key file without a passphrase. Only for Ed25519, the type `generate` makes.
+    public fn toFile(borrow this, comment: StringView) -> Result<String, KeyFileError> {
+        let key = match (this) {
+            HostKey.Ed25519(k) => k,
+            _ => { return Err(KeyFileError.Unsupported); }
+        };
+        var check = [0u8; 4];
+        if (Random.fill(mut check[..]).isErr()) {
+            return Err(KeyFileError.Random);
+        }
+        let public = key.publicKey();
+        var secret = Vector<u8>.create();
+        secret.extend(check[..]);
+        secret.extend(check[..]);
+        Wire.string(mut secret, "ssh-ed25519".bytes());
+        Wire.string(mut secret, public[..]);
+        secret.pushBE(64u32);
+        secret.extend(key.seed()[..]);
+        secret.extend(public[..]);
+        Wire.string(mut secret, comment.bytes());
+        var pad: u8 = 1;
+        while (secret.length % 8 != 0) {
+            secret.push(pad);
+            pad += 1;
+        }
+        var data = Vector<u8>.create();
+        data.extend(KEY_MAGIC.bytes());
+        Wire.string(mut data, "none".bytes());
+        Wire.string(mut data, "none".bytes());
+        Wire.string(mut data, "".bytes());
+        data.pushBE(1u32);
+        Wire.string(mut data, this.blob().view());
+        Wire.string(mut data, secret.view());
+        let encoded = Base64.encode(data.view(), true);
+        var out = String.from(BEGIN_KEY);
+        out.append("\n");
+        var at: usize = 0;
+        while (at < encoded.length) {
+            let to = if (encoded.length - at > 70) at + 70 else encoded.length;
+            out.append(encoded.view()[at..to]);
+            out.append("\n");
+            at = to;
+        }
+        out.append(END_KEY);
+        out.append("\n");
+        wipeBytes(secret.viewMut());
+        wipeBytes(data.viewMut());
+        return Ok(out);
+    }
+
+    /// The line of a `.pub` file.
+    public fn publicLine(borrow this, comment: StringView) -> String {
+        var out = String.from(this.algorithm());
+        out.append(" ");
+        out.append(Base64.encode(this.blob().view(), true).view());
+        out.append(" ");
+        out.append(comment);
+        out.append("\n");
+        return out;
+    }
+}

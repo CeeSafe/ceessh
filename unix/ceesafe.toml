@@ -1,0 +1,9 @@
+[package]
+name = "ceesshd"
+version = "0.1.0"
+kind = "executable"
+ceesafec = ">=0.95.118"
+out-of-memory = "panic"
+
+[dependencies]
+ceessh = { path = ".." }

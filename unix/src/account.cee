@@ -1,0 +1,208 @@
+// The user who logs in: who they are, which keys may, and becoming them.
+
+import ceessh;
+
+struct Account {
+    name: String;
+    user: u32;
+    group: u32;
+    home: String;
+    shell: String;
+
+    /// The account called `name`, or null.
+    /// Safety: `getpwnam`'s record is the C library's, valid until the next call; it is copied at once.
+    fn named(name: StringView) -> Account? {
+        let c = CText.of(name);
+        return unsafe { Account.from(getpwnam(c.ptr())) };
+    }
+
+    /// Safety: `p` is null or a live record of the C library.
+    unsafe fn from(p: *mut passwd) -> Account? {
+        if (p.isNull()) {
+            return null;
+        }
+        let r = Ptr.toBorrow(p);
+        let shell = copyText(r.pw_shell);
+        return Account {
+            name: copyText(r.pw_name),
+            user: r.pw_uid,
+            group: r.pw_gid,
+            home: copyText(r.pw_dir),
+            shell: if (shell.length == 0) String.from("/bin/sh") else shell,
+        };
+    }
+
+    /// Whether the configuration, and who this process runs as, let this account log in at all.
+    fn allowed(borrow this, config: borrow Config) -> bool {
+        let me = effectiveUser();
+        if (me != 0 && me != this.user) {
+            return false; // only root can become someone else
+        }
+        if (this.user == 0 && config.rootLogin == RootLogin.No) {
+            return false;
+        }
+        return config.admits(this.name.view());
+    }
+
+    /// What the key `blob` may do here, by this account's `authorized_keys`; null if it may not log in.
+    fn grant(borrow this, config: borrow Config, blob: Slice<u8>) -> Grant? {
+        if (!config.publicKeys) {
+            return null;
+        }
+        for (pattern in config.authorizedKeysFiles.view()) {
+            let path = this.expand(pattern.view()) ?? { continue; };
+            let text = this.readOwn(path.view(), config.strictModes) ?? { continue; };
+            match (findKey(text.view(), blob)) {
+                Some(g) => {
+                    if (this.user == 0 && config.rootLogin == RootLogin.ForcedCommandsOnly && g.command.length == 0) {
+                        continue;
+                    }
+                    return Some(g);
+                }
+                null => {}
+            }
+        }
+        return null;
+    }
+
+    /// `%h`, `%u`, `%U` and `%%` in a path, which is under the home directory unless it is absolute.
+    fn expand(borrow this, pattern: StringView) -> String? {
+        var out = String.create();
+        if (!pattern.startsWith("/") && !pattern.startsWith("%h")) {
+            out.append(this.home.view());
+            out.append("/");
+        }
+        var rest = pattern;
+        loop {
+            let halves = rest.splitOnce("%") ?? { break; };
+            out.append(halves.left);
+            if (halves.right.length == 0) {
+                return null;
+            }
+            match (halves.right[0]) {
+                'h' => { out.append(this.home.view()); }
+                'u' => { out.append(this.name.view()); }
+                'U' => { out.appendNumber(this.user); }
+                '%' => { out.append("%"); }
+                _ => { return null; }
+            }
+            rest = halves.right[1..];
+        }
+        out.append(rest);
+        return out;
+    }
+
+    /// The text of a file, read with this account's rights; null if there is none, or if `strict` and someone else
+    /// could have written it (`StrictModes`).
+    fn readOwn(borrow this, path: StringView, strict: bool) -> String? {
+        let me = effectiveUser();
+        if (me == 0 && !this.assume()) {
+            return null;
+        }
+        let text = this.readSafe(path, strict);
+        if (me == 0) {
+            restoreRoot();
+        }
+        return text;
+    }
+
+    fn readSafe(borrow this, path: StringView, strict: bool) -> String? {
+        let real = resolvePath(path) ?? { return null; };
+        if (strict && !this.private(real.view())) {
+            var why = String.from("bad ownership or modes for ");
+            why.append(path);
+            logLine(why.view());
+            return null;
+        }
+        let Ok(var file) = File.openRegular(real.view()) else { return null; };
+        // The open file itself is asked too: what the path names may have changed since.
+        if (strict) {
+            let Ok(s) = FileMetadata.status(file) else { return null; };
+            if ((s.user != 0 && s.user != this.user) || (s.permissions & 0o022) != 0) {
+                return null;
+            }
+        }
+        return readOpen(mut file);
+    }
+
+    /// Whether only root and this account can change what `path` (resolved) names: it, and each directory above it up
+    /// to the home directory, or to the root for a file outside it.
+    fn private(borrow this, path: StringView) -> bool {
+        let home = resolvePath(this.home.view());
+        var at = path;
+        loop {
+            let Ok(s) = File.status(at) else { return false; };
+            if ((s.user != 0 && s.user != this.user) || (s.permissions & 0o022) != 0) {
+                return false;
+            }
+            if (at == "/") {
+                return true;
+            }
+            match (borrow home) {
+                Some(h) => { if (h.view() == at) { return true; } }
+                null => {}
+            }
+            let slash = at.lastIndexOf("/") ?? { return false; };
+            at = if (slash == 0) "/" else at[..slash];
+        }
+    }
+
+    /// Acts as this account until `restoreRoot`: for reading its files.
+    /// Safety: the calls take numbers, and the name lives through its call.
+    fn assume(borrow this) -> bool {
+        if (cfg("target.linux")) {
+            let c = CText.of(this.name.view());
+            if (unsafe { initgroups(c.ptr(), this.group) } != 0) {
+                return false;
+            }
+        }
+        if (unsafe { setegid(this.group) } != 0) {
+            restoreRoot();
+            return false;
+        }
+        if (unsafe { seteuid(this.user) } != 0) {
+            restoreRoot();
+            return false;
+        }
+        return true;
+    }
+
+    /// Becomes this account for good. False leaves a process that must end.
+    /// Safety: the calls take numbers, and the name lives through its call.
+    fn become(borrow this) -> bool {
+        if (effectiveUser() != 0) {
+            return effectiveUser() == this.user;
+        }
+        if (cfg("target.linux")) {
+            let c = CText.of(this.name.view());
+            if (unsafe { initgroups(c.ptr(), this.group) } != 0) {
+                return false;
+            }
+        } else {
+            return false; // the other systems' group call comes with their port
+        }
+        if (unsafe { setgid(this.group) } != 0 || unsafe { setuid(this.user) } != 0) {
+            return false;
+        }
+        // It must not be possible to go back.
+        return this.user == 0 || (unsafe { seteuid(0) } != 0 && effectiveUser() == this.user);
+    }
+}
+
+/// Who this process acts as.
+/// Safety: `geteuid` takes nothing and cannot fail.
+fn effectiveUser() -> u32 => unsafe { geteuid() };
+
+/// Root again, after `assume`. A process that cannot go back must not go on.
+/// Safety: the calls take numbers, and the name lives through its call.
+fn restoreRoot() {
+    let c = CText.of("root");
+    var good = unsafe { seteuid(0) } == 0 && unsafe { setegid(0) } == 0;
+    if (cfg("target.linux")) {
+        good = good && unsafe { initgroups(c.ptr(), 0) } == 0;
+    }
+    if (!good) {
+        logLine("cannot restore privileges");
+        Process.exit(255);
+    }
+}
