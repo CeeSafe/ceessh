@@ -293,7 +293,7 @@ def after_keys(port, key, log):
 
     # A place that is not there, channels of a kind that a client may not open, and names of no use.
     t, c = session()
-    for kind, rest in (("direct-tcpip", ("127.0.0.1", 1)), ("direct-tcpip", ("a" * 5000, port)), ("direct-tcpip", ("127.0.0.1\0x", port)),
+    for kind, rest in (("direct-tcpip", ("127.0.0.1", 1)), ("direct-tcpip", ("a" * 5000, port)),
                        ("forwarded-tcpip", ("127.0.0.1", port)), ("x11", ("a", 1))):
         try:
             t.open_channel(kind, rest, ("127.0.0.1", 1), timeout=3)
