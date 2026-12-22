@@ -1,0 +1,662 @@
+// One session channel: the program it runs, on pipes or on a pseudo-console, and the bytes between them.
+
+import ceessh;
+
+@header("winsock2.h", "windows.h", "userenv.h")
+extern "C" {
+    struct HKEY__;
+    const CREATE_UNICODE_ENVIRONMENT: CULong;
+    const CREATE_NO_WINDOW: CULong;
+    const CREATE_SUSPENDED: CULong;
+    const EXTENDED_STARTUPINFO_PRESENT: CULong;
+    const STARTF_USESTDHANDLES: CULong;
+    @cvalue("sizeof(STARTUPINFOEXW)")
+    const STARTUP_SIZE: usize = 112;
+    @cvalue("sizeof(PROCESS_INFORMATION)")
+    const PROCESS_INFORMATION_SIZE: usize = 24;
+    @cvalue("sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)")
+    const JOB_LIMIT_SIZE: usize = 144;
+
+    fn CreateProcessW(
+        program: *u16,
+        line: *mut u16,
+        processSecurity: *mut SECURITY_ATTRIBUTES,
+        threadSecurity: *mut SECURITY_ATTRIBUTES,
+        inherit: i32,
+        flags: CULong,
+        environment: *mut void,
+        directory: *u16,
+        startup: *mut STARTUPINFOW,
+        information: *mut PROCESS_INFORMATION,
+    ) -> i32;
+    fn CreateProcessAsUserW(
+        token: *mut void,
+        program: *u16,
+        line: *mut u16,
+        processSecurity: *mut SECURITY_ATTRIBUTES,
+        threadSecurity: *mut SECURITY_ATTRIBUTES,
+        inherit: i32,
+        flags: CULong,
+        environment: *mut void,
+        directory: *u16,
+        startup: *mut STARTUPINFOW,
+        information: *mut PROCESS_INFORMATION,
+    ) -> i32;
+    fn ResumeThread(thread: *mut void) -> CULong;
+    fn GetExitCodeProcess(process: *mut void, code: *mut CULong) -> i32;
+    fn TerminateProcess(process: *mut void, code: u32) -> i32;
+    fn AssignProcessToJobObject(job: *mut void, process: *mut void) -> i32;
+    fn TerminateJobObject(job: *mut void, code: u32) -> i32;
+    fn CreateJobObjectW(security: *mut SECURITY_ATTRIBUTES, name: *u16) -> *mut void;
+    fn CreateEnvironmentBlock(block: *mut *mut void, token: *mut void, inherit: i32) -> i32;
+    fn DestroyEnvironmentBlock(block: *mut void) -> i32;
+    fn RegOpenKeyExW(root: *mut HKEY__, path: *u16, options: CULong, access: CULong, key: *mut *mut HKEY__) -> CLong;
+    fn RegQueryValueExW(
+        key: *mut HKEY__,
+        name: *u16,
+        reserved: *mut CULong,
+        kind: *mut CULong,
+        into: *mut u8,
+        size: *mut CULong,
+    ) -> CLong;
+    fn RegCloseKey(key: *mut HKEY__) -> CLong;
+}
+
+/// What ends a program from outside, where there are no signals.
+const TERMINATED: u32 = 0xC000013A; // STATUS_CONTROL_C_EXIT
+
+/// `STARTUPINFOEXW`.
+@repr(C)
+struct Startup {
+    size: u32;
+    reserved: *mut u16;
+    desktop: *mut u16;
+    title: *mut u16;
+    x: u32;
+    y: u32;
+    width: u32;
+    height: u32;
+    columns: u32;
+    rows: u32;
+    fill: u32;
+    flags: u32;
+    show: u16;
+    reservedSize: u16;
+    reservedBytes: *mut u8;
+    input: *mut void;
+    output: *mut void;
+    errors: *mut void;
+    attributes: *mut void;
+}
+
+impl Startup {
+    /// Streams are always given, null ones too: this program's own must not become the new one's.
+    fn of(attributes: *mut void, input: *mut void, output: *mut void, errors: *mut void) -> Startup => Startup {
+        size: 112,
+        reserved: 0 as *mut u16,
+        desktop: 0 as *mut u16,
+        title: 0 as *mut u16,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        columns: 0,
+        rows: 0,
+        fill: 0,
+        flags: low(STARTF_USESTDHANDLES),
+        show: 0,
+        reservedSize: 0,
+        reservedBytes: 0 as *mut u8,
+        input: input,
+        output: output,
+        errors: errors,
+        attributes: attributes,
+    };
+}
+
+/// `PROCESS_INFORMATION`.
+@repr(C)
+struct Started {
+    process: *mut void;
+    thread: *mut void;
+    processId: u32;
+    threadId: u32;
+}
+
+/// A pseudo-console, which has a terminal's programs on its other side.
+struct PseudoConsole {
+    console: *mut void;
+    /// Being closed by a thread of its own: closing waits until what the programs wrote has been read.
+    closing: Owned;
+
+    drop {
+        this.close();
+    }
+
+    /// Ends its programs, and then its output.
+    /// Safety: the console is closed once: `console` is cleared. The thread's function takes one pointer, as
+    /// `ClosePseudoConsole` does.
+    fn close(borrow mut this) {
+        if (this.console.isNull()) {
+            return;
+        }
+        let c = replace(mut this.console, 0 as *mut void);
+        this.closing = Owned { h: unsafe { startThread(closeConsole, c) } };
+    }
+
+    /// Safety: the console is open.
+    fn resize(borrow this, columns: u32, rows: u32) {
+        match (resizeCall()) {
+            Some(f) => { if (!this.console.isNull()) { unsafe { f(this.console, coordinates(columns, rows)); } } }
+            null => {}
+        }
+    }
+}
+
+@header("windows.h")
+extern "C" {
+    fn CreateThread(
+        security: *mut SECURITY_ATTRIBUTES,
+        stack: usize,
+        start: extern "C" fn(*mut void) -> CULong,
+        argument: *mut void,
+        flags: CULong,
+        id: *mut CULong,
+    ) -> *mut void;
+}
+
+/// Safety: `start` is called once with `argument`, on a thread of its own.
+unsafe fn startThread(start: extern "C" fn(*mut void) -> CULong, argument: *mut void) -> *mut void =>
+    CreateThread(0 as *mut SECURITY_ATTRIBUTES, 0, start, argument, 0, 0 as *mut CULong);
+
+/// Safety: `console` is an open one, given up by its owner.
+@callback
+fn closeConsole(console: *mut void) -> CULong {
+    match (closeConsoleCall()) {
+        Some(f) => { unsafe { f(console); } }
+        null => {}
+    }
+    return 0;
+}
+
+/// The one attribute a program is started with (`PROC_THREAD_ATTRIBUTE_LIST`): a pseudo-console, or the list of the
+/// handles it inherits.
+struct Attribute {
+    list: Vector<u64>;
+
+    /// Safety: the list was made by `of`.
+    drop {
+        unsafe { attributeEnd(this.list.view().ptr as *mut u64 as *mut void); }
+    }
+
+    /// `kind` is `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, 0x20016, whose value is the console itself, or
+    /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, 0x20002, whose value is the address of `size` bytes of handles. These must
+    /// outlive this.
+    /// Safety: the list is as large as the system says it must be.
+    fn of(kind: usize, value: *mut void, size: usize) -> Attribute? {
+        let make = systemCall("kernel32.dll", "InitializeProcThreadAttributeList");
+        let set = systemCall("kernel32.dll", "UpdateProcThreadAttribute");
+        if (make == 0 || set == 0) {
+            return null;
+        }
+        let makeList = make as extern "C" fn(*mut void, u32, u32, *mut usize) -> i32;
+        let setList = set as extern "C" fn(*mut void, u32, usize, *mut void, usize, *mut void, *mut usize) -> i32;
+        var bytes: usize = 0;
+        unsafe { makeList(0 as *mut void, 1, 0, borrow mut bytes as *mut usize); }
+        var list = Vector<u64>.create();
+        list.resize((bytes + 15) / 8, 0);
+        let at = list.viewMut().ptr as *mut void;
+        if (unsafe { makeList(at, 1, 0, borrow mut bytes as *mut usize) } == 0) {
+            return null;
+        }
+        let a = Attribute { list: list };
+        return if (unsafe { setList(
+            at,
+            0,
+            kind,
+            value,
+            size,
+            0 as *mut void,
+            0 as *mut usize,
+        ) } == 0) null else Some(a);
+    }
+
+    fn ptr(borrow mut this) -> *mut void => this.list.viewMut().ptr as *mut void;
+}
+
+/// Safety: `list` is a live attribute list.
+unsafe fn attributeEnd(list: *mut void) {
+    let end = systemCall("kernel32.dll", "DeleteProcThreadAttributeList");
+    if (end != 0) {
+        let call = end as extern "C" fn(*mut void);
+        call(list);
+    }
+}
+
+/// `COORD` in the 32 bits it is passed in: columns, then rows, from 1 to 32767.
+fn coordinates(columns: u32, rows: u32) -> u32 => size(columns, 80) | (size(rows, 24) << 16);
+
+fn size(n: u32, otherwise: u32) -> u32 => if (n == 0) otherwise else if (n > 0x7FFF) 0x7FFF else n;
+
+struct Session {
+    /// The variables the client set and may set, by name and value.
+    names: Vector<String>;
+    values: Vector<String>;
+    /// The terminal asked for, until the program starts.
+    wanted: TerminalRequest?;
+    terminalName: String;
+    console: PseudoConsole?;
+    started: bool;
+    process: Owned;
+    /// The program and all it starts, so that they can be ended together.
+    job: Owned;
+    /// The exit code the program ended with.
+    ended: u32?;
+    input: Pipe?;
+    output: Pipe?;
+    errors: Pipe?;
+    pending: Vector<u8>;
+    inputDone: bool;
+    reported: bool;
+
+    drop {
+        this.hangUp();
+    }
+
+    fn create() -> Session => Session {
+        names: Vector<String>.create(),
+        values: Vector<String>.create(),
+        wanted: null,
+        terminalName: String.create(),
+        console: null,
+        started: false,
+        process: Owned.none(),
+        job: Owned.none(),
+        ended: null,
+        input: null,
+        output: null,
+        errors: null,
+        pending: Vector<u8>.create(),
+        inputDone: false,
+        reported: false,
+    };
+
+    /// Ends a program that still runs when its channel or connection goes, with all it started.
+    /// Safety: the job is this session's own.
+    fn hangUp(borrow mut this) {
+        if (this.started && this.ended.isNull() && this.job.isOpen()) {
+            unsafe { TerminateJobObject(this.job.h, TERMINATED); }
+        }
+        this.console = null;
+    }
+
+    /// There are no signals here: an interrupt is typed at a terminal, and one that ends a program ends it.
+    /// Safety: the job is this session's own.
+    fn signal(borrow mut this, name: StringView) -> bool {
+        if (!this.started || this.ended.isSome()) {
+            return false;
+        }
+        match (name) {
+            "INT" => {
+                if (!this.isTerminal()) { return unsafe { TerminateJobObject(this.job.h, TERMINATED) } != 0; }
+                this.pending.push(3);
+                return true;
+            }
+            "KILL" | "TERM" | "HUP" | "QUIT" | "ABRT" => {
+                return unsafe { TerminateJobObject(this.job.h, TERMINATED) } != 0;
+            }
+            _ => { return false; }
+        }
+    }
+
+    fn isTerminal(borrow this) -> bool => this.terminalName.length > 0;
+
+    /// Sees whether the program has ended.
+    /// Safety: the process's handle is open.
+    fn reap(borrow mut this) {
+        if (!this.started || this.ended.isSome() || !isSet(this.process)) {
+            return;
+        }
+        var code: CULong = 0;
+        unsafe { GetExitCodeProcess(this.process.h, borrow mut code as *mut CULong); }
+        this.ended = Some(low(code));
+        // The console's output ends when it is closed, not when its program does.
+        match (this.console.asBorrowMut()) {
+            Some(c) => { c.close(); }
+            null => {}
+        }
+    }
+
+    /// Whether everything the program wrote has been read.
+    fn drained(borrow this) -> bool => this.output.isNull() && this.errors.isNull();
+}
+
+/// How a session's program is started.
+struct Start<region r> {
+    account: borrow(r) Account;
+    program: borrow(r) Program;
+    client: borrow(r) Endpoint;
+    server: borrow(r) Endpoint;
+}
+
+/// A word of a command line as `CommandLineToArgvW` and C's `main` read it back.
+fn quoted(line: borrow mut String, word: StringView) {
+    line.append("\"");
+    var slashes = 0;
+    for (c in word.bytes()) {
+        if (c == '\\') {
+            slashes += 1;
+            continue;
+        }
+        // Backslashes count double before a quote, and only there.
+        let n = if (c == '"') slashes * 2 + 1 else slashes;
+        for (i in 0..n) { line.append("\\"); }
+        slashes = 0;
+        line.appendUtf8([c][..]);
+    }
+    for (i in 0..slashes * 2) { line.append("\\"); }
+    line.append("\"");
+}
+
+/// The shell of every user: the registry's `HKLM\SOFTWARE\OpenSSH`, `DefaultShell`, as Windows' own OpenSSH reads it,
+/// or `cmd.exe`.
+fn shellPath() -> String =>
+    defaultShell() ?? String.from(Environment.variable("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe");
+
+/// Safety: the buffer's size is given, in bytes; the key is closed after its use.
+fn defaultShell() -> String? {
+    let path = Wide.of("SOFTWARE\\OpenSSH");
+    let name = Wide.of("DefaultShell");
+    var key = 0 as *mut HKEY__;
+    let root = 0xFFFFFFFF80000002usize as *mut HKEY__; // HKEY_LOCAL_MACHINE
+    // KEY_QUERY_VALUE
+    let opened = unsafe { RegOpenKeyExW(root, path.ptr(), 0, 1, borrow mut key as *mut *mut HKEY__) };
+    if (truncate<i32>(opened) != 0) {
+        return null;
+    }
+    var room = [0u16; 512];
+    var size: CULong = 1022;
+    var kind: CULong = 0;
+    let got = unsafe { RegQueryValueExW(
+        key, name.ptr(), 0 as *mut CULong, borrow mut kind as *mut CULong, borrow mut room[0] as *mut u16 as *mut u8,
+        borrow mut size as *mut CULong,
+    ) };
+    unsafe { RegCloseKey(key); }
+    let shell = textOf(room[..]);
+    // REG_SZ
+    return if (truncate<i32>(got) != 0 || low(kind) != 1 || shell.length == 0) null else Some(shell);
+}
+
+fn isCmd(path: StringView) -> bool {
+    let slash = path.lastIndexOf("\\") ?? path.lastIndexOf("/");
+    let name = match (slash) { Some(i) => path[i + 1..], null => path };
+    return name.equalsIgnoreAsciiCase("cmd.exe") || name.equalsIgnoreAsciiCase("cmd");
+}
+
+/// The program's file and its command line.
+fn commandLine(program: borrow Program, terminal: bool, file: borrow mut String) -> String? {
+    var line = String.create();
+    if (program.sftp) {
+        file = programPath();
+        quoted(mut line, file.view());
+        line.append(" -S");
+        for (word in program.command.asBorrow()!.split(" ")) {
+            if (word.length > 0) {
+                line.append(" ");
+                quoted(mut line, word);
+            }
+        }
+        return Some(line);
+    }
+    file = shellPath();
+    quoted(mut line, file.view());
+    match (borrow program.command) {
+        Some(c) => {
+            if (isCmd(file.view())) {
+                // With /s it takes off the outer quotes, and leaves what is between them as it is.
+                line.append(" /s /c \"");
+                line.append(c.view());
+                line.append("\"");
+            } else {
+                line.append(" -c ");
+                quoted(mut line, c.view());
+            }
+        }
+        null => {}
+    }
+    return Some(line);
+}
+
+/// The user's environment, with the session's variables: `name=value`, each ending in a zero, and a last zero.
+/// Safety: the block is a list of texts that ends with an empty one; it is copied and freed.
+fn environmentBlock(session: borrow Session, start: borrow Start) -> Vector<u16>? {
+    var set = Vector<String>.create();
+    for (i in 0..session.names.length) {
+        // A `=` in a name would make it another variable.
+        if (session.names[i].length > 0 && session.names[i].view().indexOf("=").isNull()) {
+            setVariable(mut set, session.names[i].view(), session.values[i].view());
+        }
+    }
+    let c = start.client;
+    let s = start.server;
+    var text = String.create();
+    text.format($"{c.host} {c.port} {s.port}");
+    setVariable(mut set, "SSH_CLIENT", text.view());
+    text.clear();
+    text.format($"{c.host} {c.port} {s.host} {s.port}");
+    setVariable(mut set, "SSH_CONNECTION", text.view());
+    if (session.isTerminal()) {
+        setVariable(mut set, "TERM", session.terminalName.view());
+    }
+    var block = 0 as *mut void;
+    let made = unsafe { CreateEnvironmentBlock(borrow mut block as *mut *mut void, start.account.token.h, 0) };
+    if (made == 0) {
+        return null;
+    }
+    var out = Vector<u16>.create();
+    var at = block as *mut u16 as *u16;
+    loop {
+        let line = unsafe { textAt(at) };
+        if (line.length == 0) {
+            break;
+        }
+        var units: usize = 1;
+        for (ch in line.view().chars()) { units += if (ch.value >= 0x10000) 2 else 1; }
+        at = unsafe { at.add(units) };
+        var replaced = false;
+        for (v in set.view()) {
+            // Names are the same whatever their case.
+            let name = (v.view().splitOnce("=")!).left;
+            let have = match (line.view().splitOnce("=")) { Some(h) => h.left, null => "" };
+            replaced = replaced || have.equalsIgnoreAsciiCase(name);
+        }
+        if (!replaced) {
+            out.extend(Wide.of(line.view()).units.view());
+        }
+    }
+    unsafe { DestroyEnvironmentBlock(block); }
+    for (v in set.view()) {
+        out.extend(Wide.of(v.view()).units.view());
+    }
+    out.push(0);
+    return Some(out);
+}
+
+fn setVariable(set: borrow mut Vector<String>, name: StringView, value: StringView) {
+    var line = String.from(name);
+    line.append("=");
+    line.append(value);
+    set.push(line);
+}
+
+/// Starts the user's shell, for a command or to log in, or the SFTP server, on a pseudo-console or on pipes.
+fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
+    var file = String.create();
+    let line = commandLine(start.program, session.isTerminal(), mut file) ?? { return false; };
+    var environment = environmentBlock(session, start) ?? { return false; };
+    let keep = makePipe(true) ?? { return false; };
+    let give = makePipe(false) ?? { return false; };
+    var output = keep;
+    var input = give;
+    var good = false;
+    if (session.isTerminal() && !start.program.sftp) {
+        let t = session.wanted.take() ?? { return false; };
+        let make = consoleCall() ?? { return false; };
+        let size = coordinates(t.columns, t.rows);
+        var console = 0 as *mut void;
+        if (makeConsole(make, size, input.theirs, output.theirs, mut console) == false) {
+            return false;
+        }
+        session.console = Some(PseudoConsole { console: console, closing: Owned.none() });
+        // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+        let ends = [console];
+        good = launch(mut session, start, file.view(), line.view(), mut environment, 0x20016, ends[..], false);
+    } else {
+        let e = makePipe(true) ?? { return false; };
+        var errors = e;
+        input.theirs.inherited(true);
+        output.theirs.inherited(true);
+        errors.theirs.inherited(true);
+        // PROC_THREAD_ATTRIBUTE_HANDLE_LIST: it inherits these and no other.
+        let streams = [input.theirs.h, output.theirs.h, errors.theirs.h];
+        good = launch(mut session, start, file.view(), line.view(), mut environment, 0x20002, streams[..], true);
+        session.errors = Some(Pipe.of(replace(mut errors.ours, Owned.none())));
+    }
+    if (!good) {
+        session.console = null;
+        session.errors = null;
+        return false;
+    }
+    session.input = Some(Pipe.of(replace(mut input.ours, Owned.none())));
+    session.output = Some(Pipe.of(replace(mut output.ours, Owned.none())));
+    session.started = true;
+    return true;
+}
+
+/// Safety: the pipes' ends are open; the console takes copies of them.
+fn makeConsole(
+    make: extern "C" fn(u32, *mut void, *mut void, CULong, *mut *mut void) -> i32,
+    size: u32,
+    input: borrow Owned,
+    output: borrow Owned,
+    console: borrow mut *mut void,
+) -> bool {
+    var made = 0 as *mut void;
+    let result = unsafe { make(size, input.h, output.h, 0, borrow mut made as *mut *mut void) };
+    console = made;
+    return result >= 0 && !made.isNull();
+}
+
+/// Starts a program, as the user, in a job of its own. `attribute` is the one startup attribute, whose value is `value`
+/// itself for a console and a list of handles otherwise; `streams` are the program's three.
+/// Safety: every pointer is to memory that lives past the call it is given to, with the size it is given with.
+fn launch(
+    session: borrow mut Session,
+    start: borrow Start,
+    file: StringView,
+    line: StringView,
+    environment: borrow mut Vector<u16>,
+    attribute: usize,
+    value: Slice<*mut void>,
+    streams: bool,
+) -> bool {
+    let at = if (streams) value.ptr as *mut void else value[0];
+    var list = Attribute.of(attribute, at, value.length * 8) ?? { return false; };
+    let none = 0 as *mut void;
+    var startup = Startup.of(
+        list.ptr(), if (streams) value[0] else none, if (streams) value[1] else none, if (streams) value[2] else none,
+    );
+    var started = Started { process: none, thread: none, processId: 0, threadId: 0 };
+    let wideFile = Wide.of(file);
+    var wideLine = Wide.of(line);
+    let home = Wide.of(start.account.home.view());
+    let quiet = if (streams) low(CREATE_NO_WINDOW) else 0;
+    let flags =
+        (low(CREATE_UNICODE_ENVIRONMENT) | low(EXTENDED_STARTUPINFO_PRESENT) | low(CREATE_SUSPENDED) | quiet) as CULong;
+    let block = environment.viewMut().ptr as *mut void;
+    let lineAt = wideLine.units.viewMut().ptr;
+    let nobody = 0 as *mut SECURITY_ATTRIBUTES;
+    let from = borrow mut startup as *mut Startup as *mut STARTUPINFOW;
+    let into = borrow mut started as *mut Started as *mut PROCESS_INFORMATION;
+    let inherit = if (streams) 1 else 0;
+    let made = unsafe { if (start.account.same) CreateProcessW(
+        wideFile.ptr(), lineAt, nobody, nobody, inherit, flags, block, home.ptr(), from, into,
+    ) else CreateProcessAsUserW(
+        start.account.token.h, wideFile.ptr(), lineAt, nobody, nobody, inherit, flags, block, home.ptr(), from, into,
+    ) };
+    let why = lastError();
+    if (made == 0) {
+        var text = String.create();
+        text.format($"{file} cannot be started: error {why}");
+        logLine(text.view());
+        return false;
+    }
+    session.process = Owned { h: started.process };
+    let thread = Owned { h: started.thread };
+    session.job = Owned { h: unsafe { CreateJobObjectW(nobody, 0 as *u16) } };
+    unsafe {
+        if (session.job.isOpen()) {
+            AssignProcessToJobObject(session.job.h, session.process.h);
+        }
+        ResumeThread(thread.h);
+    }
+    return true;
+}
+
+/// Starts this program's `line` for a connection. Its standard input is a pipe on which it finds what the system needs to
+/// know the socket by in the new process, and its standard error is this one's.
+/// Safety: every pointer is to memory that lives past the call it is given to, with the size it is given with; the
+/// handles named are inherited copies, and this process's own stay its own.
+fn startApart(line: StringView, client: borrow Socket) -> bool {
+    var reader = 0 as *mut void;
+    var writer = 0 as *mut void;
+    let nobody = 0 as *mut SECURITY_ATTRIBUTES;
+    let piped = unsafe { CreatePipe(
+        borrow mut reader as *mut *mut void,
+        borrow mut writer as *mut *mut void,
+        nobody,
+        4096,
+    ) };
+    if (piped == 0) {
+        return false;
+    }
+    let input = Owned { h: reader };
+    let tell = Owned { h: writer };
+    input.inherited(true);
+    let errors = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let hasLog = !errors.isNull() && errors as usize != INVALID;
+    if (hasLog) {
+        unsafe { SetHandleInformation(errors, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); }
+    }
+    let none = 0 as *mut void;
+    var inherited = [input.h, errors];
+    let count: usize = if (hasLog) 16 else 8;
+    let at = borrow mut inherited[0] as *mut *mut void as *mut void;
+    var list = Attribute.of(0x20002, at, count) ?? { return false; };
+    var startup = Startup.of(list.ptr(), input.h, none, if (hasLog) errors else none);
+    var started = Started { process: none, thread: none, processId: 0, threadId: 0 };
+    let file = Wide.of(programPath().view());
+    var wideLine = Wide.of(line);
+    let flags = (low(EXTENDED_STARTUPINFO_PRESENT) | low(CREATE_NO_WINDOW)) as CULong;
+    let made = unsafe { CreateProcessW(
+        file.ptr(), wideLine.units.viewMut().ptr, nobody, nobody, 1, flags, none, 0 as *u16,
+        borrow mut startup as *mut Startup as *mut STARTUPINFOW,
+        borrow mut started as *mut Started as *mut PROCESS_INFORMATION,
+    ) };
+    if (made == 0) {
+        return false;
+    }
+    let process = Owned { h: started.process };
+    let thread = Owned { h: started.thread };
+    var info = [0u32; 157];
+    let into = borrow mut info[0] as *mut u32 as *mut WSAPROTOCOL_INFOW;
+    var moved: CULong = 0;
+    let told = unsafe { WSADuplicateSocketW(client.n, started.processId as CULong, into) == 0 &&
+        WriteFile(
+            tell.h, borrow info[0] as *u32 as *void, 628, borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+        ) != 0 };
+    if (!told) {
+        unsafe { TerminateProcess(process.h, 255); }
+    }
+    return told && thread.isOpen();
+}

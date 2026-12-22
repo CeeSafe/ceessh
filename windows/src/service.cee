@@ -1,0 +1,194 @@
+// Running as a Windows service: `ceesshd -I` adds it, `ceesshd -U` takes it away, and the system starts `ceesshd -W`.
+
+@header("windows.h")
+extern "C" {
+    struct SC_HANDLE__;
+    struct SERVICE_STATUS_HANDLE__;
+    @ctype("SERVICE_STATUS")
+    struct SERVICE_STATUS;
+    @ctype("SERVICE_TABLE_ENTRYW")
+    struct SERVICE_TABLE_ENTRYW;
+    const SC_MANAGER_ALL_ACCESS: CULong;
+    const SERVICE_ALL_ACCESS: CULong;
+    const SERVICE_WIN32_OWN_PROCESS: CULong;
+    const SERVICE_AUTO_START: CULong;
+    const SERVICE_ERROR_NORMAL: CULong;
+    const SERVICE_CONTROL_STOP: CULong;
+    const SERVICE_CONTROL_SHUTDOWN: CULong;
+    const FILE_APPEND_DATA: CULong;
+    const FILE_SHARE_READ: CULong;
+    const FILE_SHARE_WRITE: CULong;
+    const OPEN_ALWAYS: CULong;
+    @cvalue("sizeof(SERVICE_STATUS)")
+    const SERVICE_STATUS_SIZE: usize = 28;
+    @cvalue("sizeof(SERVICE_TABLE_ENTRYW)")
+    const SERVICE_ENTRY_SIZE: usize = 16;
+
+    fn OpenSCManagerW(machine: *u16, database: *u16, access: CULong) -> *mut SC_HANDLE__;
+    fn OpenServiceW(manager: *mut SC_HANDLE__, name: *u16, access: CULong) -> *mut SC_HANDLE__;
+    fn CreateServiceW(
+        manager: *mut SC_HANDLE__,
+        name: *u16,
+        shown: *u16,
+        access: CULong,
+        kind: CULong,
+        start: CULong,
+        severity: CULong,
+        program: *u16,
+        group: *u16,
+        tag: *mut CULong,
+        dependencies: *u16,
+        account: *u16,
+        password: *u16,
+    ) -> *mut SC_HANDLE__;
+    fn DeleteService(service: *mut SC_HANDLE__) -> i32;
+    fn StartServiceCtrlDispatcherW(table: *SERVICE_TABLE_ENTRYW) -> i32;
+    fn RegisterServiceCtrlHandlerW(
+        name: *u16,
+        handler: extern "C" fn(CULong),
+    ) -> *mut SERVICE_STATUS_HANDLE__;
+    fn SetServiceStatus(handle: *mut SERVICE_STATUS_HANDLE__, status: *mut SERVICE_STATUS) -> i32;
+}
+
+const SERVICE_NAME: StringView = "ceesshd";
+
+/// `SERVICE_STATUS`.
+@repr(C)
+struct ServiceStatus {
+    kind: u32;
+    state: u32;
+    accepted: u32;
+    exitCode: u32;
+    ownCode: u32;
+    checkPoint: u32;
+    hint: u32;
+}
+
+/// `SERVICE_TABLE_ENTRYW`.
+@repr(C)
+struct ServiceEntry {
+    name: *mut u16;
+    entry: extern "C" fn(CULong, *mut *mut u16);
+}
+
+/// The service's own handle, and the event that tells the listener to stop: set before the system can send a control.
+static mut SERVICE: *mut SERVICE_STATUS_HANDLE__ = 0 as *mut SERVICE_STATUS_HANDLE__;
+static mut STOP: *mut void = 0 as *mut void;
+
+/// The states are `SERVICE_STOPPED`, 1, `SERVICE_STOP_PENDING`, 3, and `SERVICE_RUNNING`, 4.
+/// Safety: the handle is the one the system gave this service, and the status is read during the call.
+fn tellState(state: u32, exitCode: u32) {
+    var s = ServiceStatus {
+        kind: low(SERVICE_WIN32_OWN_PROCESS),
+        state: state,
+        accepted: if (state == 4) 5 else 0, // stop and shutdown
+        exitCode: exitCode,
+        ownCode: 0,
+        checkPoint: 0,
+        hint: 0,
+    };
+    unsafe { SetServiceStatus(SERVICE, borrow mut s as *mut ServiceStatus as *mut SERVICE_STATUS); }
+}
+
+/// Safety: the event is made before the handler is registered, and never closed.
+@callback
+fn serviceControl(control: CULong) {
+    if (low(control) == low(SERVICE_CONTROL_STOP) || low(control) == low(SERVICE_CONTROL_SHUTDOWN)) {
+        tellState(3, 0);
+        unsafe { SetEvent(STOP); }
+    }
+}
+
+/// Safety: as `serviceControl`; the system calls this once, on a thread of its own.
+@callback
+fn serviceMain(count: CULong, arguments: *mut *mut u16) {
+    let name = Wide.of(SERVICE_NAME);
+    unsafe {
+        STOP = CreateEventW(0 as *mut SECURITY_ATTRIBUTES, 1, 0, 0 as *u16);
+        SERVICE = RegisterServiceCtrlHandlerW(name.ptr(), serviceControl);
+    }
+    tellState(4, 0);
+    let good = runListener(unsafe { STOP });
+    tellState(1, if (good) 0 else 1);
+}
+
+/// Hands this process to the system as a service, whose log is a file.
+/// Safety: the table ends with an empty entry, and lives until the service has ended.
+fn runService() -> never {
+    openLog();
+    let name = Wide.of(SERVICE_NAME);
+    let table = [
+        ServiceEntry { name: name.ptr() as *mut u16, entry: serviceMain },
+        ServiceEntry { name: 0 as *mut u16, entry: 0 as extern "C" fn(CULong, *mut *mut u16) },
+    ];
+    if (unsafe { StartServiceCtrlDispatcherW(borrow table[0] as *ServiceEntry as *SERVICE_TABLE_ENTRYW) } == 0) {
+        die("-W is for the system to start this program as a service");
+    }
+    Process.exit(0);
+}
+
+/// Makes `logs\ceesshd.log` standard error. Its folder is this program's, which only administrators can change.
+/// Safety: the text lives through the call; the handle is standard error's from here to the end.
+fn openLog() {
+    if (isSystem() && !makeDataFolder()) {
+        return; // others could have made the log a way to another file
+    }
+    let _ = Directory.create(dataPath("logs").view());
+    let path = Wide.of(dataPath("logs\\ceesshd.log").view());
+    let share = (low(FILE_SHARE_READ) | low(FILE_SHARE_WRITE)) as CULong;
+    unsafe {
+        let log = CreateFileW(
+            path.ptr(), FILE_APPEND_DATA, share, 0 as *mut SECURITY_ATTRIBUTES, OPEN_ALWAYS, 0, 0 as *mut void,
+        );
+        SetStdHandle(STD_ERROR_HANDLE, log);
+    }
+}
+
+/// Adds the service, which the system starts by itself from the next start on.
+/// Safety: the texts live through the calls; the handles are closed with the process.
+fn installService() -> never {
+    var line = String.create();
+    quoted(mut line, programPath().view());
+    line.append(" -W");
+    let name = Wide.of(SERVICE_NAME);
+    let shown = Wide.of("ceessh SSH server");
+    let command = Wide.of(line.view());
+    let none = 0 as *u16;
+    let manager = unsafe { OpenSCManagerW(none, none, SC_MANAGER_ALL_ACCESS) };
+    if (!manager.isNull() && !makeDataFolder()) {
+        die(
+            "the folder ssh in ProgramData can be changed by others than administrators: correct its permissions first",
+        );
+    }
+    let made = !manager.isNull() && !unsafe { CreateServiceW(
+        manager, name.ptr(), shown.ptr(), SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL, command.ptr(), none, 0 as *mut CULong, none, none, none,
+    ) }.isNull();
+    let why = lastError();
+    if (!made) {
+        var text = String.create();
+        text.format($"the service cannot be added: error {why} (this needs an administrator)");
+        die(text.view());
+    }
+    Console.writeLine("Added the service ceesshd. `net start ceesshd` starts it.");
+    Process.exit(0);
+}
+
+/// Safety: as `installService`.
+fn removeService() -> never {
+    let name = Wide.of(SERVICE_NAME);
+    let none = 0 as *u16;
+    let manager = unsafe { OpenSCManagerW(none, none, SC_MANAGER_ALL_ACCESS) };
+    var gone = false;
+    if (!manager.isNull()) {
+        let service = unsafe { OpenServiceW(manager, name.ptr(), SERVICE_ALL_ACCESS) };
+        gone = !service.isNull() && unsafe { DeleteService(service) } != 0;
+    }
+    let why = lastError();
+    if (!gone) {
+        var text = String.create();
+        text.format($"the service cannot be removed: error {why}");
+        die(text.view());
+    }
+    Process.exit(0);
+}

@@ -43,7 +43,8 @@ bcrypt-pbkdf. New system code: pseudo-terminals, switching user, ConPTY and the 
 
 ## 4. Order of work
 
-Each stage ends with something that runs and is tested against stock clients.
+Each stage ends with something that runs and is tested against stock clients. Stages 1 to 4 are built; what is left of 3
+and 4 is CosmoOS on AArch64 and a real Windows machine.
 
 1. **Log in and run a command, on Linux.** Version exchange, strict key exchange (the Terrapin fix), Curve25519, Ed25519
    host key and logins, ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC, rekeying, commands, shells on a terminal, exit
@@ -94,6 +95,9 @@ Each stage ends with something that runs and is tested against stock clients.
   `copy-data`, `home-directory`, `users-groups-by-id`; `internal-sftp` with `-R`, `-d` and `-u` [2]
 - [ ] `internal-sftp` with `ChrootDirectory` [6], its log of transfers (`-f`, `-l`) [5], `-P` and `-p` [9]
 - [ ] `ForceCommand`, `PermitTTY`, `PermitUserRC`, `Banner`, message of the day [5]; last login and login records [9]
+
+- [x] CosmoOS package and service [3]; Windows: ConPTY terminals, sessions as the user who logged in,
+  `administrators_authorized_keys`, the service, SFTP on its drives [4]
 
 **Forwarding** [7]
 - [ ] Local, remote, Unix sockets, agent, X11; `PermitOpen`, `PermitListen`, `GatewayPorts`, `DisableForwarding`

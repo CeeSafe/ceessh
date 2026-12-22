@@ -445,13 +445,8 @@ impl Connection {
             SessionRequest.Shell => { return this.start(id, null); }
             SessionRequest.Command(c) => { return this.start(id, Some(c)); }
             SessionRequest.Subsystem(name) => {
-                for (known in this.config.subsystems.view()) {
-                    if (known.name.view() == name.view()) {
-                        let c = known.command.clone();
-                        return this.start(id, Some(c));
-                    }
-                }
-                return false;
+                let c = subsystemCommand(this.config, name.view()) ?? { return false; };
+                return this.start(id, Some(c));
             }
             SessionRequest.Resize(columns, rows, width, height) => {
                 if (!s.isTerminal() || !s.input.isOpen()) {
@@ -471,39 +466,21 @@ impl Connection {
         if (s.started) {
             return false;
         }
-        let forced = if (this.config.forceCommand.length > 0) this.config.forceCommand.view()
-            else this.grant.asBorrow()!.command.view();
-        var command: StringView? = match (borrow asked) {
-            Some(c) => Some(c.view()),
-            null => null,
-        };
-        if (forced.length > 0) {
-            match (command) {
-                Some(c) => {
-                    s.names.push(String.from("SSH_ORIGINAL_COMMAND"));
-                    s.values.push(String.from(c));
-                }
-                null => {}
-            }
-            command = Some(forced);
-        }
-        // `internal-sftp`, with options or none, is the server in this program.
-        var sftp = false;
-        match (command) {
+        let program = programFor(this.config, this.grant.asBorrow()!, asked);
+        match (borrow program.replaced) {
             Some(c) => {
-                let words = c.splitOnce(" ");
-                let first = match (words) { Some(h) => h.left, null => c };
-                if (first == "internal-sftp") {
-                    sftp = true;
-                    command = Some(match (words) { Some(h) => h.right, null => "" });
-                }
+                s.names.push(String.from("SSH_ORIGINAL_COMMAND"));
+                s.values.push(c.clone());
             }
             null => {}
         }
         let start = Start {
             account: this.account.asBorrow()!,
-            command: command,
-            sftp: sftp,
+            command: match (borrow program.command) {
+                Some(c) => Some(c.view()),
+                null => null,
+            },
+            sftp: program.sftp,
             client: borrow this.client,
             server: borrow this.here,
         };

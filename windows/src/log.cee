@@ -1,0 +1,16 @@
+// The log: lines on standard error, which a service's is a file.
+
+/// One line, with the process it is about.
+/// Safety: the bytes are readable for the call; a line that cannot be written is lost.
+fn logLine(text: StringView) {
+    let pid = low(unsafe { GetCurrentProcessId() });
+    var line = String.create();
+    line.format($"ceesshd[{pid}]: {text}\r\n");
+    var moved: CULong = 0;
+    unsafe {
+        WriteFile(
+            GetStdHandle(STD_ERROR_HANDLE), line.view().bytes().ptr as *void, truncate<u32>(line.length) as CULong,
+            borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+        );
+    }
+}

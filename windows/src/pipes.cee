@@ -1,0 +1,165 @@
+// Pipes to and from the programs. The program's end waits, as programs expect; this end does not: the system does each
+// read or write by itself and sets an event when it is done.
+
+import ceessh;
+
+/// The most one read or write moves.
+const PIPE_CHUNK: usize = 64 * 1024;
+
+/// The two ends of a new pipe.
+struct PipePair {
+    ours: Owned;
+    theirs: Owned;
+}
+
+/// A pipe that we read (`inbound`) or write.
+/// Safety: the names live through the calls, and the security attributes are read during them.
+fn makePipe(inbound: bool) -> PipePair? {
+    // A name of 128 random bits, which must be new, so that no other program can have made the pipe first.
+    var random = [0u8; 16];
+    if (Random.fill(mut random[..]).isErr()) {
+        return null;
+    }
+    var name = String.from("\\\\.\\pipe\\ceesshd-");
+    for (b in random) {
+        name.format($"{b:02x}");
+    }
+    let wide = Wide.of(name.view());
+    let direction = if (inbound) PIPE_ACCESS_INBOUND else PIPE_ACCESS_OUTBOUND;
+    let mode = low(direction) | low(FILE_FLAG_OVERLAPPED) | low(FILE_FLAG_FIRST_PIPE_INSTANCE);
+    let size = truncate<u32>(PIPE_CHUNK) as CULong;
+    let ours = Owned { h: unsafe { CreateNamedPipeW(
+        wide.ptr(), mode as CULong, PIPE_REJECT_REMOTE_CLIENTS, 1, size, size, 0, 0 as *mut SECURITY_ATTRIBUTES,
+    ) } };
+    if (!ours.isOpen()) {
+        return null;
+    }
+    let access = if (inbound) GENERIC_WRITE else GENERIC_READ;
+    let theirs = Owned {
+        h: unsafe { CreateFileW(
+            wide.ptr(),
+            access,
+            0,
+            0 as *mut SECURITY_ATTRIBUTES,
+            OPEN_EXISTING,
+            0,
+            0 as *mut void,
+        ) },
+    };
+    if (!theirs.isOpen()) {
+        return null;
+    }
+    return PipePair { ours: ours, theirs: theirs };
+}
+
+/// This end of a pipe, with the one operation that is under way on it.
+struct Pipe {
+    handle: Owned;
+    event: Owned;
+    over: Box<Overlapped>;
+    /// What the system reads into, or writes from: never moved or resized while `busy`.
+    buffer: Vector<u8>;
+    /// The bytes read and not yet taken.
+    from: usize;
+    to: usize;
+    busy: bool;
+    /// The other end is gone, and everything it wrote was read.
+    ended: bool;
+
+    /// Ends the operation under way before the memory it uses goes.
+    /// Safety: the handle, and the record the operation was started with, are still there.
+    drop {
+        if (this.busy) {
+            let over = recordOf(mut this.over);
+            var moved: CULong = 0;
+            unsafe {
+                CancelIoEx(this.handle.h, over);
+                GetOverlappedResult(this.handle.h, over, borrow mut moved as *mut CULong, 1);
+            }
+        }
+    }
+
+    fn of(handle: Owned) -> Pipe {
+        let event = Owned.event();
+        let e = event.h;
+        var buffer = Vector<u8>.create();
+        buffer.resize(PIPE_CHUNK, 0);
+        return Pipe {
+            handle: handle,
+            event: event,
+            over: Box.create(Overlapped { internal: 0, internalHigh: 0, offset: 0, offsetHigh: 0, event: e }),
+            buffer: buffer,
+            from: 0,
+            to: 0,
+            busy: false,
+            ended: false,
+        };
+    }
+
+    /// Starts reading, unless a read is under way or what the last one brought is still here.
+    /// Safety: the buffer and the record stay where they are until the read is done, as their owner's `drop` sees to.
+    fn read(borrow mut this) {
+        if (this.busy || this.ended || this.from < this.to) {
+            return;
+        }
+        let over = recordOf(mut this.over);
+        let into = this.buffer.viewMut().ptr as *mut void;
+        let ok = unsafe { ReadFile(this.handle.h, into, truncate<u32>(PIPE_CHUNK) as CULong, 0 as *mut CULong, over) };
+        if (ok != 0 || lastError() == low(ERROR_IO_PENDING)) {
+            this.busy = true;
+        } else {
+            this.ended = true;
+        }
+    }
+
+    /// Starts writing the first bytes of `bytes`, and says how many; 0 while a write is under way.
+    /// Safety: as `read`.
+    fn write(borrow mut this, bytes: Slice<u8>) -> usize {
+        if (this.busy || this.ended || bytes.length == 0) {
+            return 0;
+        }
+        let n = if (bytes.length > PIPE_CHUNK) PIPE_CHUNK else bytes.length;
+        this.buffer[..n].copyFrom(bytes[..n]);
+        let over = recordOf(mut this.over);
+        let from = this.buffer.view().ptr as *void;
+        let ok = unsafe { WriteFile(this.handle.h, from, truncate<u32>(n) as CULong, 0 as *mut CULong, over) };
+        if (ok != 0 || lastError() == low(ERROR_IO_PENDING)) {
+            this.busy = true;
+        } else {
+            this.ended = true;
+        }
+        return n;
+    }
+
+    /// Sees whether the operation under way is done; false while it is not.
+    /// Safety: the record is the operation's own.
+    fn settle(borrow mut this) -> bool {
+        if (!this.busy) {
+            return true;
+        }
+        var moved: CULong = 0;
+        let over = recordOf(mut this.over);
+        if (unsafe { GetOverlappedResult(this.handle.h, over, borrow mut moved as *mut CULong, 0) } == 0) {
+            if (lastError() == low(ERROR_IO_INCOMPLETE)) {
+                return false;
+            }
+            this.busy = false;
+            this.ended = true;
+            return true;
+        }
+        this.busy = false;
+        this.from = 0;
+        this.to = low(moved) as usize;
+        return true;
+    }
+
+    /// What was read and not yet taken.
+    fn waiting(borrow this) -> Slice<u8> => this.buffer[this.from..this.to];
+
+    fn take(borrow mut this, count: usize) {
+        this.from += count;
+    }
+}
+
+/// The operation's record, as the system's functions take it. A box's contents do not move.
+fn recordOf(over: borrow mut Overlapped) -> *mut OVERLAPPED => over as *mut Overlapped as *mut OVERLAPPED;

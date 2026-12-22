@@ -9,3 +9,16 @@ Found while writing ceessh, with ceesafec 0.95.118.
    Linux's `struct termios` (`unix/src/terminal.cee`).
 3. **No sources for one system only.** A `[target.OS]` table takes `links` but not `sources`, and a `@cfg` block may hold no
    struct or constant, so Unix and Windows code must be two packages.
+4. **No condition for the C library.** `ioctl`'s second parameter is `unsigned long` in glibc and `int` in musl, and
+   `@cfg("__GLIBC__")` is refused as a reserved name, so one declaration cannot suit both. In use here:
+   `syscall(SYS_ioctl, …)` on Linux.
+5. **The runtime includes `<linux/vm_sockets.h>` without `__has_include`**, so the emitted C does not build where the
+   kernel's headers are not installed beside musl's. In use here: a small header of our own (`dist/include`).
+6. **Files on Windows.** `File.status`, `Directory.entries`, the times, links and permissions of `lib/std` are
+   "unsupported" there. In use here: Win32's functions (`windows/src/files.cee`).
+7. **The C for Windows cannot be made on Linux.** `CLong` and `CULong` have the width they have where ceesafec runs, so the
+   C emitted on Linux asserts 64 bits, and Windows has 32. In use here: `ceesafec.exe` under Wine (`tools/windows.sh`).
+8. **No C enum and no struct by value in `extern "C"`.** Windows has functions with either (`GetTokenInformation`,
+   `CreatePseudoConsole`). In use here: `GetProcAddress` and a function type with plain integers (`windows/src/calls.cee`).
+9. **`File.write` first tries `send`** and goes on to `write` only when that says ENOTSOCK. A system whose `send` says
+   anything else for a file (CosmoOS said EBADF, until fixed) cannot write one.

@@ -2,28 +2,6 @@
 
 import ceessh;
 
-/// What the account database calls a user; empty if it does not know.
-/// Safety: the record is the C library's, valid until the next call; its text is copied at once.
-fn userName(id: u32) -> String {
-    let p = unsafe { getpwuid(id) };
-    return if (p.isNull()) String.create() else unsafe { copyText(Ptr.toBorrow(p).pw_name) };
-}
-
-/// Safety: as `userName`.
-fn groupName(id: u32) -> String {
-    let p = unsafe { getgrgid(id) };
-    return if (p.isNull()) String.create() else unsafe { copyText(Ptr.toBorrow(p).gr_name) };
-}
-
-/// Safety: `Account.from` copies the record at once.
-fn homeOf(name: StringView) -> String? {
-    let a = if (name.length == 0) unsafe { Account.from(getpwuid(geteuid())) } else Account.named(name);
-    return match (a) {
-        Some(found) => Some(found.home),
-        null => null,
-    };
-}
-
 /// Safety: `umask` and `signal` take and give plain values, and the path lives through `chdir`.
 fn serveSftp() -> never {
     var readOnly = false;
@@ -53,7 +31,7 @@ fn serveSftp() -> never {
         }
     }
     unsafe { signal(SIGPIPE, ignoreSignal()); }
-    var server = SftpServer.create(SftpAccounts { userName: userName, groupName: groupName, home: homeOf }, readOnly);
+    var server = SftpServer.create(UnixFiles {}, readOnly);
     let input = Fd { n: 0 };
     let output = Fd { n: 1 };
     var chunk = Vector<u8>.create();

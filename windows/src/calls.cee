@@ -1,0 +1,80 @@
+// Functions found by name when they are needed: those that take a C enum or a small struct by value, which CeeSafe's
+// declarations cannot spell as the headers do, and those that older systems lack. Each type here is the function's
+// documented one, with an enum as the integer it is and `COORD` as the 32 bits it is passed in.
+
+@header("windows.h")
+extern "C" {
+    struct HINSTANCE__;
+    fn LoadLibraryW(name: *u16) -> *mut HINSTANCE__;
+    fn GetProcAddress(module: *mut HINSTANCE__, name: *CChar) -> extern "C" fn() -> isize;
+}
+
+/// The address of `name` in a library of the system's; 0 if there is none.
+/// Safety: the name ends in a zero; the library, one of the system's own, is never unloaded.
+fn systemCall(library: StringView, name: StringView) -> usize {
+    let wide = Wide.of(library);
+    var n = Vector<u8>.create();
+    n.extend(name.bytes());
+    n.push(0);
+    let module = unsafe { LoadLibraryW(wide.ptr()) };
+    if (module.isNull()) {
+        return 0;
+    }
+    return unsafe { GetProcAddress(module, n.view().ptr as *CChar) } as usize;
+}
+
+/// `GetTokenInformation(token, class, into, size, needed)`.
+fn tokenCall() -> (extern "C" fn(*mut void, i32, *mut void, CULong, *mut CULong) -> i32)? {
+    let a = systemCall("advapi32.dll", "GetTokenInformation");
+    return if (a == 0) null
+        else Some(a as extern "C" fn(*mut void, i32, *mut void, CULong, *mut CULong) -> i32);
+}
+
+/// `LookupAccountNameW(system, name, sid, sidSize, domain, domainSize, use)`.
+fn lookupCall() -> (extern "C" fn(*u16, *u16, *mut void, *mut CULong, *mut u16, *mut CULong, *mut i32) -> i32)? {
+    let a = systemCall("advapi32.dll", "LookupAccountNameW");
+    return if (a == 0) null
+        else Some(a as extern "C" fn(*u16, *u16, *mut void, *mut CULong, *mut u16, *mut CULong, *mut i32) -> i32);
+}
+
+/// `GetNamedSecurityInfoW(name, type, parts, owner, group, list, auditList, descriptor)`.
+fn securityCall() -> (extern "C" fn(*u16, i32, CULong, *mut *mut void, *mut void, *mut *mut ACL, *mut void, *mut *mut void,) -> CULong)? {
+    let a = systemCall("advapi32.dll", "GetNamedSecurityInfoW");
+    return if (a == 0) null else Some(
+        a as extern "C" fn(*u16, i32, CULong, *mut *mut void, *mut void, *mut *mut ACL, *mut void, *mut *mut void,) -> CULong,
+    );
+}
+
+/// `DuplicateTokenEx(token, access, attributes, level, type, copy)`.
+fn duplicateCall() -> (extern "C" fn(*mut void, CULong, *mut void, i32, i32, *mut *mut void) -> i32)? {
+    let a = systemCall("advapi32.dll", "DuplicateTokenEx");
+    return if (a == 0) null
+        else Some(a as extern "C" fn(*mut void, CULong, *mut void, i32, i32, *mut *mut void) -> i32);
+}
+
+/// `LsaLogonUser(lsa, origin, type, package, information, size, groups, source, profile, profileSize, id, token,
+/// quotas, substatus)`.
+fn logonCall() -> (extern "C" fn(*mut void, *mut void, i32, CULong, *mut void, CULong, *mut void, *mut void, *mut *mut void, *mut CULong, *mut void, *mut *mut void, *mut void, *mut CLong,) -> CLong)? {
+    let a = systemCall("secur32.dll", "LsaLogonUser");
+    return if (a == 0) null else Some(
+        a as extern "C" fn(*mut void, *mut void, i32, CULong, *mut void, CULong, *mut void, *mut void, *mut *mut void, *mut CULong, *mut void, *mut *mut void, *mut void, *mut CLong,) -> CLong,
+    );
+}
+
+/// `CreatePseudoConsole(size, input, output, flags, console)`: Windows 10 1809 and later.
+fn consoleCall() -> (extern "C" fn(u32, *mut void, *mut void, CULong, *mut *mut void) -> i32)? {
+    let a = systemCall("kernel32.dll", "CreatePseudoConsole");
+    return if (a == 0) null else Some(a as extern "C" fn(u32, *mut void, *mut void, CULong, *mut *mut void) -> i32);
+}
+
+/// `ResizePseudoConsole(console, size)`.
+fn resizeCall() -> (extern "C" fn(*mut void, u32) -> i32)? {
+    let a = systemCall("kernel32.dll", "ResizePseudoConsole");
+    return if (a == 0) null else Some(a as extern "C" fn(*mut void, u32) -> i32);
+}
+
+/// `ClosePseudoConsole(console)`.
+fn closeConsoleCall() -> (extern "C" fn(*mut void))? {
+    let a = systemCall("kernel32.dll", "ClosePseudoConsole");
+    return if (a == 0) null else Some(a as extern "C" fn(*mut void));
+}

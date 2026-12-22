@@ -43,7 +43,7 @@ const ATTR_EXTENDED: u32 = 0x80000000;
 
 /// The status codes of SSH_FXP_STATUS.
 @derive(Equal)
-enum SftpStatus {
+public enum SftpStatus {
     Ok,
     Eof,
     NoSuchFile,
@@ -75,44 +75,32 @@ impl SftpStatus {
     };
 }
 
-/// Why a request was not done.
-struct SftpFailure {
-    status: SftpStatus;
-}
-
-fn failed(e: IoError) -> SftpFailure => SftpFailure {
-    status: match (e) {
-        // As OpenSSH's: a loop of links and a handle not open for this lead nowhere either.
-        IoError.NotFound | IoError.NotDirectory | IoError.SymbolicLink | IoError.BadDescriptor => SftpStatus.NoSuchFile,
-        IoError.PermissionDenied => SftpStatus.PermissionDenied,
-        IoError.InvalidInput => SftpStatus.BadMessage,
-        IoError.Unsupported => SftpStatus.Unsupported,
-        _ => SftpStatus.Failure,
-    },
-};
-
-/// `r` with its error as an SFTP failure.
-fn io<T>(r: Result<T, IoError>) -> Result<T, SftpFailure> => match (r) {
-    Ok(v) => Ok(v),
-    Err(e) => Err(failed(e)),
+/// What a system's error is in the protocol, as OpenSSH's server says it: a loop of links and a handle not open for
+/// this lead nowhere either.
+public fn sftpStatus(e: IoError) -> SftpStatus => match (e) {
+    IoError.NotFound | IoError.NotDirectory | IoError.SymbolicLink | IoError.BadDescriptor => SftpStatus.NoSuchFile,
+    IoError.PermissionDenied => SftpStatus.PermissionDenied,
+    IoError.InvalidInput => SftpStatus.BadMessage,
+    IoError.Unsupported => SftpStatus.Unsupported,
+    _ => SftpStatus.Failure,
 };
 
 /// A field that is missing or malformed.
-fn field<T>(r: Result<T, SshError>) -> Result<T, SftpFailure> => match (r) {
+fn field<T>(r: Result<T, SshError>) -> Result<T, SftpStatus> => match (r) {
     Ok(v) => Ok(v),
-    Err(_) => Err(SftpFailure { status: SftpStatus.BadMessage }),
+    Err(_) => Err(SftpStatus.BadMessage),
 };
 
-fn refused(status: SftpStatus) -> Result<void, SftpFailure> => Err(SftpFailure { status: status });
+fn refused(status: SftpStatus) -> Result<void, SftpStatus> => Err(status);
 
 /// The attributes a client gives (draft §5). Null for one it did not give.
-struct SftpAttributes {
-    size: u64?;
-    user: u32?;
-    group: u32?;
-    permissions: u32?;
-    accessed: u32?;
-    modified: u32?;
+public struct SftpAttributes {
+    public size: u64?;
+    public user: u32?;
+    public group: u32?;
+    public permissions: u32?;
+    public accessed: u32?;
+    public modified: u32?;
 
     fn read(r: borrow mut Reader) -> Result<SftpAttributes, SshError> {
         let flags = r.u32()?;
@@ -148,31 +136,97 @@ struct SftpAttributes {
     }
 }
 
-struct OpenFile {
-    file: File;
-    path: OsString;
-    /// Opened with SSH_FXF_APPEND: writes go to the end, whatever offset they name.
-    appends: bool;
+/// What a file is and when it changed, as the protocol tells it.
+public struct SftpStat {
+    public size: u64;
+    public user: u32;
+    public group: u32;
+    /// Unix's mode: the kind of file (`S_IFMT`) and its permissions.
+    public mode: u32;
+    public links: u32;
+    /// Seconds since 1970.
+    public accessed: i64;
+    public modified: i64;
+}
+
+/// How SSH_FXP_OPEN opens a file.
+public struct SftpOpen {
+    public reads: bool;
+    public writes: bool;
+    /// Writes go to the end, whatever offset they name.
+    public appends: bool;
+    public creates: bool;
+    public truncates: bool;
+    /// With `creates`: only if there was none.
+    public exclusive: bool;
+    /// The permissions of a file that is made.
+    public permissions: u32;
+}
+
+/// The file system of `statvfs`, in its words.
+public struct SftpVolume {
+    public blockSize: u64;
+    public fragmentSize: u64;
+    public blocks: u64;
+    public freeBlocks: u64;
+    public availableBlocks: u64;
+    public files: u64;
+    public freeFiles: u64;
+    public nameMax: u64;
+}
+
+/// The files the server serves. Paths are bytes as the protocol has them, with `/` between names and no zero byte; an
+/// empty one was `.`.
+public interface SftpFiles {
+    type Open;
+
+    fn open(borrow this, path: Slice<u8>, how: borrow SftpOpen) -> Result<Self.Open, SftpStatus>;
+    /// Reads at an offset; 0 at the end.
+    fn read(borrow this, file: borrow mut Self.Open, at: u64, into: SliceMut<u8>) -> Result<usize, SftpStatus>;
+    /// Writes everything at an offset, or at the end for a file opened to append.
+    fn write(borrow this, file: borrow mut Self.Open, at: u64, bytes: Slice<u8>) -> Result<void, SftpStatus>;
+    fn sync(borrow this, file: borrow mut Self.Open) -> Result<void, SftpStatus>;
+    fn statOpen(borrow this, file: borrow Self.Open) -> Result<SftpStat, SftpStatus>;
+    fn changeOpen(borrow this, file: borrow mut Self.Open, to: borrow SftpAttributes) -> Result<void, SftpStatus>;
+    /// The file a path names, or the link itself unless `follow`.
+    fn stat(borrow this, path: Slice<u8>, follow: bool) -> Result<SftpStat, SftpStatus>;
+    fn change(borrow this, path: Slice<u8>, to: borrow SftpAttributes, follow: bool) -> Result<void, SftpStatus>;
+    /// The names in a directory, without `.` and `..`.
+    fn list(borrow this, path: Slice<u8>) -> Result<Vector<Vector<u8>>, SftpStatus>;
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, SftpStatus>;
+    fn makeDirectory(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, SftpStatus>;
+    fn removeDirectory(borrow this, path: Slice<u8>) -> Result<void, SftpStatus>;
+    /// The path made absolute, with its links, `.` and `..` resolved. The last name need not exist: a client asks so
+    /// for a file it is about to make.
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus>;
+    /// Unless `replace`, a file at `to` is left as it is, and that is a failure.
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>, replace: bool) -> Result<void, SftpStatus>;
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus>;
+    /// Makes a symbolic link at `path` that says `target`.
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, SftpStatus>;
+    fn hardLink(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, SftpStatus>;
+    fn volume(borrow this, path: Slice<u8>) -> Result<SftpVolume, SftpStatus>;
+    /// The name of a user's, or a group's, number; empty for one without.
+    fn userName(borrow this, id: u32) -> String;
+    fn groupName(borrow this, id: u32) -> String;
+    /// The home directory of a user by name, or of this process's user for an empty one.
+    fn home(borrow this, user: StringView) -> Vector<u8>?;
+}
+
+struct OpenFile<F: SftpFiles> {
+    file: F.Open;
+    path: Vector<u8>;
 }
 
 struct OpenDirectory {
-    path: OsString;
-    entries: Vector<DirectoryEntry>;
+    path: Vector<u8>;
+    names: Vector<Vector<u8>>;
     at: usize;
 }
 
-enum SftpHandle {
-    File(OpenFile),
+enum SftpHandle<F: SftpFiles> {
+    File(OpenFile<F>),
     Directory(OpenDirectory),
-}
-
-/// What the server asks the system about accounts.
-public struct SftpAccounts {
-    /// The name of a user's, or a group's, number; empty for one without.
-    public userName: fn(u32) -> String;
-    public groupName: fn(u32) -> String;
-    /// The home directory of a user by name, or of this process's user for an empty one.
-    public home: fn(StringView) -> String?;
 }
 
 /// What a turn came to.
@@ -184,25 +238,25 @@ public enum SftpTurn {
     Broken,
 }
 
-public struct SftpServer {
-    accounts: SftpAccounts;
+public struct SftpServer<F: SftpFiles> {
+    files: F;
     readOnly: bool;
     input: Vector<u8>;
     /// How much of `input` has been answered.
     at: usize;
     output: Vector<u8>;
-    handles: Vector<SftpHandle?>;
+    handles: Vector<SftpHandle<F>?>;
     started: bool;
 }
 
-impl SftpServer {
-    public fn create(accounts: SftpAccounts, readOnly: bool) -> SftpServer => SftpServer {
-        accounts: accounts,
+impl<F: SftpFiles> SftpServer<F> {
+    public fn create(files: F, readOnly: bool) -> SftpServer<F> => SftpServer {
+        files: files,
         readOnly: readOnly,
         input: Vector<u8>.create(),
         at: 0,
         output: Vector<u8>.create(),
-        handles: Vector<SftpHandle?>.create(),
+        handles: Vector<SftpHandle<F>?>.create(),
         started: false,
     };
 
@@ -257,7 +311,7 @@ impl SftpServer {
         let Ok(id) = r.u32() else { return false; };
         match (this.perform(kind, id, mut r)) {
             Ok() => {}
-            Err(f) => { this.status(id, f.status); }
+            Err(status) => { this.status(id, status); }
         }
         return true;
     }
@@ -292,13 +346,13 @@ impl SftpServer {
         this.reply(m.view());
     }
 
-    fn done(borrow mut this, id: u32) -> Result<void, SftpFailure> {
+    fn done(borrow mut this, id: u32) -> Result<void, SftpStatus> {
         this.status(id, SftpStatus.Ok);
         return Ok();
     }
 
     /// Does one request and replies to it; a failure is for the caller to reply with.
-    fn perform(borrow mut this, kind: u8, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+    fn perform(borrow mut this, kind: u8, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
         match (kind) {
             FXP_OPEN => { return this.open(id, r); }
             FXP_CLOSE => {
@@ -310,7 +364,7 @@ impl SftpServer {
             FXP_WRITE => { return this.write(id, r); }
             FXP_STAT | FXP_LSTAT => {
                 let path = pathIn(r)?;
-                let s = io(if (kind == FXP_STAT) File.status(path.view()) else File.linkStatus(path.view()))?;
+                let s = this.files.stat(path.view(), kind == FXP_STAT)?;
                 var m = Vector<u8>.create();
                 m.push(FXP_ATTRS);
                 m.pushBE(id);
@@ -321,8 +375,8 @@ impl SftpServer {
             FXP_FSTAT => {
                 let i = this.handle(r)?;
                 let s = match (this.handles[i].asBorrow()!) {
-                    SftpHandle.File(f) => io(FileMetadata.status(f.file))?,
-                    SftpHandle.Directory(d) => io(File.status(d.path.view()))?,
+                    SftpHandle.File(f) => this.files.statOpen(f.file)?,
+                    SftpHandle.Directory(d) => this.files.stat(d.path.view(), true)?,
                 };
                 var m = Vector<u8>.create();
                 m.push(FXP_ATTRS);
@@ -335,59 +389,59 @@ impl SftpServer {
                 let path = pathIn(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
-                setAttributes(path.view(), a, true)?;
+                this.files.change(path.view(), a, true)?;
                 return this.done(id);
             }
             FXP_FSETSTAT => {
                 let i = this.handle(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
-                match (this.handles[i].asBorrow()!) {
-                    SftpHandle.File(f) => { setFileAttributes(f, a)?; }
-                    SftpHandle.Directory(d) => { setAttributes(d.path.view(), a, true)?; }
+                match (this.handles[i].asBorrowMut()!) {
+                    SftpHandle.File(f) => { this.files.changeOpen(mut f.file, a)?; }
+                    SftpHandle.Directory(d) => { this.files.change(d.path.view(), a, true)?; }
                 }
                 return this.done(id);
             }
             FXP_OPENDIR => {
                 let path = pathIn(r)?;
-                let entries = io(Directory.entries(path.view()))?;
-                return this.give(id, SftpHandle.Directory(OpenDirectory { path: path, entries: entries, at: 0 }));
+                let names = this.files.list(path.view())?;
+                return this.give(id, SftpHandle<F>.Directory(OpenDirectory { path: path, names: names, at: 0 }));
             }
             FXP_READDIR => { return this.readDirectory(id, r); }
             FXP_REMOVE => {
                 let path = pathIn(r)?;
                 this.mayWrite()?;
-                io(File.remove(path.view()))?;
+                this.files.remove(path.view())?;
                 return this.done(id);
             }
             FXP_MKDIR => {
                 let path = pathIn(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
-                io(Directory.createWith(path.view(), (a.permissions ?? 0o777) & 0o777))?;
+                this.files.makeDirectory(path.view(), (a.permissions ?? 0o777) & 0o777)?;
                 return this.done(id);
             }
             FXP_RMDIR => {
                 let path = pathIn(r)?;
                 this.mayWrite()?;
-                io(Directory.remove(path.view()))?;
+                this.files.removeDirectory(path.view())?;
                 return this.done(id);
             }
             FXP_REALPATH => {
                 let path = pathIn(r)?;
-                let real = io(realPath(path.view()))?;
+                let real = this.files.real(path.view())?;
                 return this.name(id, real.view());
             }
             FXP_RENAME => {
                 let from = pathIn(r)?;
                 let to = pathIn(r)?;
                 this.mayWrite()?;
-                renameWithoutReplacing(from.view(), to.view())?;
+                this.files.rename(from.view(), to.view(), false)?;
                 return this.done(id);
             }
             FXP_READLINK => {
                 let path = pathIn(r)?;
-                let target = io(File.readSymbolicLink(path.view()))?;
+                let target = this.files.readLink(path.view())?;
                 return this.name(id, target.view());
             }
             FXP_SYMLINK => {
@@ -395,7 +449,7 @@ impl SftpServer {
                 let target = pathIn(r)?;
                 let path = pathIn(r)?;
                 this.mayWrite()?;
-                io(File.createSymbolicLink(target.view(), path.view()))?;
+                this.files.makeLink(target.view(), path.view())?;
                 return this.done(id);
             }
             FXP_EXTENDED => { return this.extended(id, r); }
@@ -403,11 +457,11 @@ impl SftpServer {
         }
     }
 
-    fn mayWrite(borrow this) -> Result<void, SftpFailure> =>
+    fn mayWrite(borrow this) -> Result<void, SftpStatus> =>
         if (this.readOnly) refused(SftpStatus.PermissionDenied) else Ok();
 
     /// A new handle, and the reply that names it.
-    fn give(borrow mut this, id: u32, handle: SftpHandle) -> Result<void, SftpFailure> {
+    fn give(borrow mut this, id: u32, handle: SftpHandle<F>) -> Result<void, SftpStatus> {
         var i: usize = 0;
         while (i < this.handles.length && this.handles[i].isSome()) {
             i += 1;
@@ -431,40 +485,32 @@ impl SftpServer {
     }
 
     /// The place of the open handle that a request names.
-    fn handle(borrow this, r: borrow mut Reader) -> Result<usize, SftpFailure> {
+    fn handle(borrow this, r: borrow mut Reader) -> Result<usize, SftpStatus> {
         let name = field(r.string())?;
         if (name.length != 4) {
-            return Err(SftpFailure { status: SftpStatus.Failure });
+            return Err(SftpStatus.Failure);
         }
         let i = name.readBE<u32>(0) as usize;
         if (i >= this.handles.length || this.handles[i].isNull()) {
-            return Err(SftpFailure { status: SftpStatus.Failure });
+            return Err(SftpStatus.Failure);
         }
         return Ok(i);
     }
 
-    fn openFile(borrow mut this, r: borrow mut Reader) -> Result<borrow mut OpenFile, SftpFailure> {
-        let i = this.handle(r)?;
-        return match (this.handles[i].asBorrowMut()!) {
-            SftpHandle.File(f) => Ok(f),
-            SftpHandle.Directory(_) => Err(SftpFailure { status: SftpStatus.Failure }),
-        };
-    }
-
     /// SSH_FXP_NAME with one name.
-    fn name(borrow mut this, id: u32, path: OsStringView) -> Result<void, SftpFailure> {
+    fn name(borrow mut this, id: u32, path: Slice<u8>) -> Result<void, SftpStatus> {
         var m = Vector<u8>.create();
         m.push(FXP_NAME);
         m.pushBE(id);
         m.pushBE(1u32);
-        Wire.string(mut m, path.bytes());
-        Wire.string(mut m, path.bytes());
+        Wire.string(mut m, path);
+        Wire.string(mut m, path);
         m.pushBE(0u32); // no attributes
         this.reply(m.view());
         return Ok();
     }
 
-    fn open(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+    fn open(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
         let path = pathIn(r)?;
         let flags = field(r.u32())?;
         let a = field(SftpAttributes.read(r))?;
@@ -474,19 +520,21 @@ impl SftpServer {
         if (writes || appends || (flags & 0x38) != 0) {
             this.mayWrite()?;
         }
-        var o = OpenOptions.of();
-        if (reads || !writes) { o = o.read(); }
-        if (writes) { o = o.write(); }
-        if (writes && appends) { o = o.append(); }
-        if ((flags & 8) != 0) { o = o.create((a.permissions ?? 0o666) & 0o777); }
-        if ((flags & 0x10) != 0) { o = o.truncate(); }
-        if ((flags & 0x20) != 0) { o = o.exclusive(); }
-        let file = io(File.openWith(path.view(), o))?;
-        return this.give(id, SftpHandle.File(OpenFile { file: file, path: path, appends: appends }));
+        let how = SftpOpen {
+            reads: reads || !writes,
+            writes: writes,
+            appends: writes && appends,
+            creates: (flags & 8) != 0,
+            truncates: (flags & 0x10) != 0,
+            exclusive: (flags & 0x20) != 0,
+            permissions: (a.permissions ?? 0o666) & 0o777,
+        };
+        let file = this.files.open(path.view(), how)?;
+        return this.give(id, SftpHandle<F>.File(OpenFile<F> { file: file, path: path }));
     }
 
-    fn read(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
-        let f = this.openFile(r)?;
+    fn read(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
+        let i = this.handle(r)?;
         let offset = field(r.u64())?;
         let asked = field(r.u32())? as usize;
         let most = if (asked < SFTP_MAX_DATA) asked else SFTP_MAX_DATA;
@@ -496,7 +544,7 @@ impl SftpServer {
         m.pushBE(id);
         m.pushBE(0u32);
         m.resize(9 + most, 0);
-        let n = io(f.file.readAt(borrow mut m[9..], offset))?;
+        let n = this.files.read(mut fileAt(mut this.handles, i)?.file, offset, borrow mut m[9..])?;
         if (n == 0 && most > 0) {
             return refused(SftpStatus.Eof);
         }
@@ -506,26 +554,21 @@ impl SftpServer {
         return Ok();
     }
 
-    fn write(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
-        let f = this.openFile(r)?;
+    fn write(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
+        let i = this.handle(r)?;
         let offset = field(r.u64())?;
         let data = field(r.string())?;
-        if (f.appends) {
-            io(f.file.write(data))?;
-        } else {
-            io(f.file.writeAt(data, offset))?;
-        }
+        this.files.write(mut fileAt(mut this.handles, i)?.file, offset, data)?;
         return this.done(id);
     }
 
-    fn readDirectory(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+    fn readDirectory(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
         let i = this.handle(r)?;
-        let accounts = this.accounts;
         let d = match (this.handles[i].asBorrowMut()!) {
             SftpHandle.Directory(d) => d,
             SftpHandle.File(_) => { return refused(SftpStatus.Failure); }
         };
-        if (d.at >= d.entries.length + 2) {
+        if (d.at >= d.names.length + 2) {
             return refused(SftpStatus.Eof);
         }
         var m = Vector<u8>.create();
@@ -534,21 +577,24 @@ impl SftpServer {
         m.pushBE(0u32);
         var count: u32 = 0;
         // `.` and `..` first, then the entries; a hundred at a time.
-        while (d.at < d.entries.length + 2 && count < 100 && m.length < SFTP_MAX_DATA / 2) {
+        while (d.at < d.names.length + 2 && count < 100 && m.length < SFTP_MAX_DATA / 2) {
             let name = match (d.at) {
-                0 => OsStringView.fromText("."),
-                1 => OsStringView.fromText(".."),
-                k => d.entries[k - 2].name.view(),
+                0 => ".".bytes(),
+                1 => "..".bytes(),
+                k => d.names[k - 2].view(),
             };
             d.at += 1;
             var path = d.path.clone();
-            path.appendByte('/');
-            path.appendBytes(name.bytes());
-            let Ok(s) = File.linkStatus(path.view()) else { continue; }; // removed since the directory was read
-            Wire.string(mut m, name.bytes());
-            Wire.string(mut m, longName(accounts, name, s).view());
+            if (path.view() != "/".bytes()) { path.push('/'); }
+            path.extend(name);
+            let Ok(s) = this.files.stat(path.view(), false) else { continue; }; // removed since the directory was read
+            Wire.string(mut m, name);
+            Wire.string(mut m, longName(this.files, name, s).view());
             putAttributes(mut m, s);
             count += 1;
+        }
+        if (count == 0) {
+            return Err(SftpStatus.Eof);
         }
         m.writeBE(5, count);
         this.reply(m.view());
@@ -556,18 +602,18 @@ impl SftpServer {
     }
 
     /// SSH_FXP_EXTENDED (draft §8): OpenSSH's extensions.
-    fn extended(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+    fn extended(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
         match (field(r.text())?) {
             "posix-rename@openssh.com" => {
                 let from = pathIn(r)?;
                 let to = pathIn(r)?;
                 this.mayWrite()?;
-                io(File.rename(from.view(), to.view()))?;
+                this.files.rename(from.view(), to.view(), true)?;
                 return this.done(id);
             }
             "statvfs@openssh.com" => {
                 let path = pathIn(r)?;
-                return this.volume(id, io(Directory.volume(path.view()))?);
+                return this.volume(id, this.files.volume(path.view())?);
             }
             "fstatvfs@openssh.com" => {
                 let i = this.handle(r)?;
@@ -575,25 +621,25 @@ impl SftpServer {
                     SftpHandle.File(f) => f.path.clone(),
                     SftpHandle.Directory(d) => d.path.clone(),
                 };
-                return this.volume(id, io(Directory.volume(path.view()))?);
+                return this.volume(id, this.files.volume(path.view())?);
             }
             "hardlink@openssh.com" => {
                 let from = pathIn(r)?;
                 let to = pathIn(r)?;
                 this.mayWrite()?;
-                io(File.linkWith(from.view(), to.view(), PathOptions.of()))?;
+                this.files.hardLink(from.view(), to.view())?;
                 return this.done(id);
             }
             "fsync@openssh.com" => {
-                let f = this.openFile(r)?;
-                io(f.file.syncAll())?;
+                let i = this.handle(r)?;
+                this.files.sync(mut fileAt(mut this.handles, i)?.file)?;
                 return this.done(id);
             }
             "lsetstat@openssh.com" => {
                 let path = pathIn(r)?;
                 let a = field(SftpAttributes.read(r))?;
                 this.mayWrite()?;
-                setAttributes(path.view(), a, false)?;
+                this.files.change(path.view(), a, false)?;
                 return this.done(id);
             }
             "limits@openssh.com" => {
@@ -610,13 +656,13 @@ impl SftpServer {
             "expand-path@openssh.com" => {
                 let path = pathIn(r)?;
                 let whole = this.expandHome(path.view())?;
-                let real = io(realPath(whole.view()))?;
+                let real = this.files.real(whole.view())?;
                 return this.name(id, real.view());
             }
             "home-directory" => {
                 let user = field(r.text())?;
-                let home = this.accounts.home(user) ?? { return refused(SftpStatus.Failure); };
-                let real = io(realPath(home.view()))?;
+                let home = this.files.home(user) ?? { return refused(SftpStatus.Failure); };
+                let real = this.files.real(home.view())?;
                 return this.name(id, real.view());
             }
             "copy-data" => { return this.copyData(id, r); }
@@ -626,8 +672,8 @@ impl SftpServer {
                 var m = Vector<u8>.create();
                 m.push(FXP_EXTENDED_REPLY);
                 m.pushBE(id);
-                Wire.string(mut m, namesOf(users, this.accounts.userName).view());
-                Wire.string(mut m, namesOf(groups, this.accounts.groupName).view());
+                Wire.string(mut m, namesOf(this.files, users, false).view());
+                Wire.string(mut m, namesOf(this.files, groups, true).view());
                 this.reply(m.view());
                 return Ok();
             }
@@ -635,7 +681,7 @@ impl SftpServer {
         }
     }
 
-    fn volume(borrow mut this, id: u32, v: VolumeStatus) -> Result<void, SftpFailure> {
+    fn volume(borrow mut this, id: u32, v: SftpVolume) -> Result<void, SftpStatus> {
         var m = Vector<u8>.create();
         m.push(FXP_EXTENDED_REPLY);
         m.pushBE(id);
@@ -650,20 +696,20 @@ impl SftpServer {
     }
 
     /// `~`, `~/x`, `~user` and `~user/x` as paths; another path as it is.
-    fn expandHome(borrow this, path: OsStringView) -> Result<OsString, SftpFailure> {
-        let b = path.bytes();
-        if (b.length == 0 || b[0] != '~') {
-            return Ok(path.toOsString());
+    fn expandHome(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> {
+        var out = Vector<u8>.create();
+        if (path.length == 0 || path[0] != '~') {
+            out.extend(path);
+            return Ok(out);
         }
-        let slash = b.indexOfByte('/') ?? b.length;
-        let user = StringView.fromUtf8(b[1..slash]) ?? { return Err(SftpFailure { status: SftpStatus.NoSuchFile }); };
-        let home = this.accounts.home(user) ?? { return Err(SftpFailure { status: SftpStatus.NoSuchFile }); };
-        var out = OsString.fromString(home);
-        out.appendBytes(b[slash..]);
+        let slash = path.indexOfByte('/') ?? path.length;
+        let user = StringView.fromUtf8(path[1..slash]) ?? { return Err(SftpStatus.NoSuchFile); };
+        out = this.files.home(user) ?? { return Err(SftpStatus.NoSuchFile); };
+        out.extend(path[slash..]);
         return Ok(out);
     }
 
-    fn copyData(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpFailure> {
+    fn copyData(borrow mut this, id: u32, r: borrow mut Reader) -> Result<void, SftpStatus> {
         let from = this.handle(r)?;
         var readAt = field(r.u64())?;
         var left = field(r.u64())?;
@@ -678,23 +724,11 @@ impl SftpServer {
         chunk.resize(SFTP_MAX_DATA, 0);
         while (whole || left > 0) {
             let most = if (whole || left > SFTP_MAX_DATA as u64) SFTP_MAX_DATA else truncate<usize>(left);
-            let n = match (this.handles[from].asBorrowMut()!) {
-                SftpHandle.File(f) => io(f.file.readAt(borrow mut chunk[..most], readAt))?,
-                SftpHandle.Directory(_) => { return refused(SftpStatus.Failure); }
-            };
+            let n = this.files.read(mut fileAt(mut this.handles, from)?.file, readAt, borrow mut chunk[..most])?;
             if (n == 0) {
                 break;
             }
-            match (this.handles[to].asBorrowMut()!) {
-                SftpHandle.File(f) => {
-                    if (f.appends) {
-                        io(f.file.write(chunk[..n]))?;
-                    } else {
-                        io(f.file.writeAt(chunk[..n], writeAt))?;
-                    }
-                }
-                SftpHandle.Directory(_) => { return refused(SftpStatus.Failure); }
-            }
+            this.files.write(mut fileAt(mut this.handles, to)?.file, writeAt, chunk[..n])?;
             readAt = readAt.wrappingAdd(n as u64);
             writeAt = writeAt.wrappingAdd(n as u64);
             left = left.saturatingSub(n as u64);
@@ -703,227 +737,78 @@ impl SftpServer {
     }
 }
 
+/// The open file at `i`; a directory there is a failure.
+fn fileAt<F: SftpFiles>(
+    handles: borrow mut Vector<SftpHandle<F>?>,
+    i: usize,
+) -> Result<borrow mut OpenFile<F>, SftpStatus> =>
+    match (handles[i].asBorrowMut()!) {
+        SftpHandle.File(f) => Ok(f),
+        SftpHandle.Directory(_) => Err(SftpStatus.Failure),
+    };
+
 /// A path in a request. An empty one is the current directory; a zero byte could make it another path in C.
-fn pathIn(r: borrow mut Reader) -> Result<OsString, SftpFailure> {
+fn pathIn(r: borrow mut Reader) -> Result<Vector<u8>, SftpStatus> {
     let b = field(r.string())?;
     if (b.indexOfByte(0).isSome()) {
-        return Err(SftpFailure { status: SftpStatus.NoSuchFile });
+        return Err(SftpStatus.NoSuchFile);
     }
-    return Ok(OsString.copyOf(if (b.length == 0) ".".bytes() else b));
+    var out = Vector<u8>.create();
+    out.extend(if (b.length == 0) ".".bytes() else b);
+    return Ok(out);
 }
 
-/// Unix's mode: the kind of file and its permissions.
-fn modeOf(s: borrow FileStatus) -> u32 => s.permissions | (match (s.kind) {
-    FileKind.File => 0o100000u32,
-    FileKind.Directory => 0o040000,
-    FileKind.SymbolicLink => 0o120000,
-    FileKind.Fifo => 0o010000,
-    FileKind.Socket => 0o140000,
-    FileKind.CharacterDevice => 0o020000,
-    FileKind.BlockDevice => 0o060000,
-    FileKind.Other => 0,
-});
-
-fn putAttributes(m: borrow mut Vector<u8>, s: borrow FileStatus) {
+fn putAttributes(m: borrow mut Vector<u8>, s: borrow SftpStat) {
     m.pushBE(ATTR_SIZE | ATTR_OWNER | ATTR_PERMISSIONS | ATTR_TIMES);
     m.pushBE(s.size);
     m.pushBE(s.user);
     m.pushBE(s.group);
-    m.pushBE(modeOf(s));
-    m.pushBE(saturatingTruncate<u32>(s.accessed.seconds));
-    m.pushBE(saturatingTruncate<u32>(s.modified.seconds));
-}
-
-fn timeOf(seconds: u32) -> FileTime => FileTime.At(UnixTime { seconds: seconds as i64, nanoseconds: 0 });
-
-/// SSH_FXP_SETSTAT: each attribute given, in OpenSSH's order. A link itself is changed unless `follow`.
-fn setAttributes(path: OsStringView, a: SftpAttributes, follow: bool) -> Result<void, SftpFailure> {
-    match (a.size) {
-        Some(n) => {
-            if (!follow) {
-                return refused(SftpStatus.BadMessage);
-            }
-            var f = io(File.openWith(path, OpenOptions.of().write()))?;
-            io(f.setLength(n))?;
-        }
-        null => {}
-    }
-    match (a.permissions) {
-        Some(mode) => { io(if (follow) File.setPermissions(path, mode) else File.setLinkPermissions(path, mode))?; }
-        null => {}
-    }
-    match (a.modified) {
-        Some(t) => { io(File.setTimes(path, timeOf(a.accessed ?? t), timeOf(t), follow))?; }
-        null => {}
-    }
-    match (a.user) {
-        Some(u) => { io(File.setOwner(path, Some(u), a.group, follow))?; }
-        null => {}
-    }
-    return Ok();
-}
-
-/// SSH_FXP_FSETSTAT. The library changes an open file's length and times, but its mode and owner only by a path, so
-/// those are changed only while the path still names the open file.
-fn setFileAttributes(f: borrow OpenFile, a: SftpAttributes) -> Result<void, SftpFailure> {
-    match (a.modified) {
-        Some(t) => { io(FileMetadata.setTimes(f.file, timeOf(a.accessed ?? t), timeOf(t)))?; }
-        null => {}
-    }
-    let rest = SftpAttributes {
-        size: a.size,
-        user: a.user,
-        group: a.group,
-        permissions: a.permissions,
-        accessed: null,
-        modified: null,
-    };
-    if (rest.size.isNull() && rest.user.isNull() && rest.permissions.isNull()) {
-        return Ok();
-    }
-    let open = io(FileMetadata.status(f.file))?;
-    let named = io(File.status(f.path.view()))?;
-    if (open.inode != named.inode || open.device != named.device) {
-        return refused(SftpStatus.Failure);
-    }
-    return setAttributes(f.path.view(), rest, true);
-}
-
-/// SSH_FXP_RENAME (draft §6.5): an existing file is not replaced. A link is made and the old name removed, so that
-/// nothing can take the new name in between; where there are no hard links, and for directories, it is looked for.
-fn renameWithoutReplacing(from: OsStringView, to: OsStringView) -> Result<void, SftpFailure> {
-    let s = io(File.linkStatus(from))?;
-    if (s.kind is FileKind.File) {
-        match (File.linkWith(from, to, PathOptions.of())) {
-            Ok() => { return io(File.remove(from)); }
-            Err(IoError.AlreadyExists) => { return refused(SftpStatus.Failure); }
-            Err(_) => {}
-        }
-    }
-    if (File.linkStatus(to).isOk()) {
-        return refused(SftpStatus.Failure);
-    }
-    return io(File.rename(from, to));
-}
-
-/// `path` made absolute, with its symbolic links, `.` and `..` resolved. The last name need not exist, as for
-/// OpenSSH's: a client asks so for a file it is about to make.
-fn realPath(path: OsStringView) -> Result<OsString, IoError> {
-    var done = OsString.create();
-    var rest = path.toOsString();
-    if (path.bytes().length == 0 || path.bytes()[0] != '/') {
-        done = Directory.currentOs()?;
-        if (done.view().bytes() == "/".bytes()) {
-            done.clear();
-        }
-    }
-    var links = 0;
-    loop {
-        let r = rest.view().bytes();
-        var from: usize = 0;
-        while (from < r.length && r[from] == '/') {
-            from += 1;
-        }
-        if (from == r.length) {
-            break;
-        }
-        var to = from;
-        while (to < r.length && r[to] != '/') {
-            to += 1;
-        }
-        let name = OsString.copyOf(r[from..to]);
-        let after = OsString.copyOf(r[to..]);
-        rest = after;
-        if (name.view().bytes() == ".".bytes()) {
-            continue;
-        }
-        if (name.view().bytes() == "..".bytes()) {
-            let cut = done.view().bytes().lastIndexOf("/".bytes()) ?? 0;
-            done = OsString.copyOf(done.view().bytes()[..cut]);
-            continue;
-        }
-        var next = done.clone();
-        next.appendByte('/');
-        next.appendBytes(name.view().bytes());
-        let last = rest.view().bytes().length == 0;
-        match (File.linkStatus(next.view())) {
-            Err(IoError.NotFound) => {
-                if (!last) {
-                    return Err(IoError.NotFound);
-                }
-                done = next;
-            }
-            Err(e) => { return Err(e); }
-            Ok(s) => {
-                match (s.kind) {
-                    FileKind.SymbolicLink => {
-                        links += 1;
-                        if (links > 40) {
-                            return Err(IoError.SymbolicLink);
-                        }
-                        var target = File.readSymbolicLink(next.view())?;
-                        if (target.view().bytes().startsWith("/".bytes())) {
-                            done.clear();
-                        }
-                        target.appendBytes(rest.view().bytes());
-                        rest = target;
-                    }
-                    FileKind.Directory => { done = next; }
-                    _ => {
-                        if (!last) {
-                            return Err(IoError.NotDirectory);
-                        }
-                        done = next;
-                    }
-                }
-            }
-        }
-    }
-    if (done.view().bytes().length == 0) {
-        done.appendByte('/');
-    }
-    return Ok(done);
+    m.pushBE(s.mode);
+    m.pushBE(saturatingTruncate<u32>(s.accessed));
+    m.pushBE(saturatingTruncate<u32>(s.modified));
 }
 
 /// The names of a list of numbers, each a `string`.
-fn namesOf(numbers: Slice<u8>, name: fn(u32) -> String) -> Vector<u8> {
+fn namesOf<F: SftpFiles>(files: borrow F, numbers: Slice<u8>, groups: bool) -> Vector<u8> {
     var out = Vector<u8>.create();
     var at: usize = 0;
     while (at + 4 <= numbers.length) {
-        Wire.string(mut out, name(numbers.readBE<u32>(at)).view().bytes());
+        let id = numbers.readBE<u32>(at);
+        let name = if (groups) files.groupName(id) else files.userName(id);
+        Wire.string(mut out, name.view().bytes());
         at += 4;
     }
     return out;
 }
 
 /// The line `ls -l` would show, which clients print as it is.
-fn longName(accounts: SftpAccounts, name: OsStringView, s: borrow FileStatus) -> Vector<u8> {
+fn longName<F: SftpFiles>(files: borrow F, name: Slice<u8>, s: borrow SftpStat) -> Vector<u8> {
     var line = String.create();
-    line.append(match (s.kind) {
-        FileKind.File => "-",
-        FileKind.Directory => "d",
-        FileKind.SymbolicLink => "l",
-        FileKind.Fifo => "p",
-        FileKind.Socket => "s",
-        FileKind.CharacterDevice => "c",
-        FileKind.BlockDevice => "b",
-        FileKind.Other => "?",
+    line.append(match (s.mode & 0o170000) {
+        0o100000 => "-",
+        0o040000 => "d",
+        0o120000 => "l",
+        0o010000 => "p",
+        0o140000 => "s",
+        0o020000 => "c",
+        0o060000 => "b",
+        _ => "?",
     });
     let letters = "rwxrwxrwx".bytes();
     for (i in 0usize..9) {
-        let set = (s.permissions >> truncate<u32>(8 - i)) & 1 == 1;
+        let set = (s.mode >> truncate<u32>(8 - i)) & 1 == 1;
         // The set-user, set-group and sticky bits show in the execute places.
-        let special = i % 3 == 2 && (s.permissions >> truncate<u32>(11 - i / 3)) & 1 == 1;
+        let special = i % 3 == 2 && (s.mode >> truncate<u32>(11 - i / 3)) & 1 == 1;
         let mark: u8 = if (i == 8) 't' else 's';
         line.appendAscii(if (special) (if (set) mark else mark - 32) else if (set) letters[i] else '-');
     }
-    let user = nameOr(accounts.userName(s.user), s.user);
-    let group = nameOr(accounts.groupName(s.group), s.group);
-    let when = shortDate(s.modified.seconds);
+    let user = nameOr(files.userName(s.user), s.user);
+    let group = nameOr(files.groupName(s.group), s.group);
+    let when = shortDate(s.modified);
     line.format($" {s.links:>4} {user:<8} {group:<8} {s.size:>8} {when} ");
     var out = Vector<u8>.create();
     out.extend(line.view().bytes());
-    out.extend(name.bytes());
+    out.extend(name);
     return out;
 }
 

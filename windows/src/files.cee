@@ -1,0 +1,582 @@
+// The files of the SFTP server on Windows. A path of the protocol is `/C:/Users/me/file`; `/` holds the drives. A
+// relative one starts from the current directory. Network paths and devices are not reached this way.
+
+import ceessh;
+
+@header("winsock2.h", "windows.h", "winioctl.h")
+extern "C" {
+    @ctype("BY_HANDLE_FILE_INFORMATION")
+    struct BY_HANDLE_FILE_INFORMATION;
+    @ctype("WIN32_FIND_DATAW")
+    struct WIN32_FIND_DATAW;
+    @ctype("FILETIME")
+    struct FILETIME;
+
+    const FILE_READ_ATTRIBUTES: CULong;
+    const FILE_WRITE_ATTRIBUTES: CULong;
+    const FILE_SHARE_DELETE: CULong;
+    const FILE_FLAG_BACKUP_SEMANTICS: CULong;
+    const FILE_FLAG_OPEN_REPARSE_POINT: CULong;
+    const TRUNCATE_EXISTING: CULong;
+    const FSCTL_GET_REPARSE_POINT: CULong;
+    @cvalue("sizeof(BY_HANDLE_FILE_INFORMATION)")
+    const FILE_INFORMATION_SIZE: usize = 52;
+    @cvalue("sizeof(WIN32_FIND_DATAW)")
+    const FIND_DATA_SIZE: usize = 592;
+    @cvalue("offsetof(WIN32_FIND_DATAW, cFileName)")
+    const FIND_NAME_OFFSET: usize = 44;
+
+    fn GetFileInformationByHandle(file: *mut void, into: *mut BY_HANDLE_FILE_INFORMATION) -> i32;
+    fn SetFileTime(file: *mut void, made: *FILETIME, accessed: *FILETIME, modified: *FILETIME) -> i32;
+    fn SetFileAttributesW(path: *u16, attributes: CULong) -> i32;
+    fn GetFileAttributesW(path: *u16) -> CULong;
+    fn FlushFileBuffers(file: *mut void) -> i32;
+    fn DeleteFileW(path: *u16) -> i32;
+    fn CreateDirectoryW(path: *u16, security: *mut SECURITY_ATTRIBUTES) -> i32;
+    fn RemoveDirectoryW(path: *u16) -> i32;
+    fn MoveFileExW(from: *u16, to: *u16, flags: CULong) -> i32;
+    fn CreateHardLinkW(path: *u16, existing: *u16, security: *mut SECURITY_ATTRIBUTES) -> i32;
+    fn CreateSymbolicLinkW(path: *u16, target: *u16, flags: CULong) -> u8;
+    fn FindFirstFileW(path: *u16, into: *mut WIN32_FIND_DATAW) -> *mut void;
+    fn FindNextFileW(find: *mut void, into: *mut WIN32_FIND_DATAW) -> i32;
+    fn FindClose(find: *mut void) -> i32;
+    fn GetLogicalDrives() -> CULong;
+    fn DeviceIoControl(
+        file: *mut void,
+        code: CULong,
+        from: *mut void,
+        fromSize: CULong,
+        into: *mut void,
+        intoSize: CULong,
+        moved: *mut CULong,
+        over: *mut OVERLAPPED,
+    ) -> i32;
+}
+
+const ATTRIBUTE_READ_ONLY: u32 = 1;
+const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const NO_ATTRIBUTES: u32 = 0xFFFFFFFF;
+
+/// Seconds from 1601, where Windows' clock starts, to 1970.
+const EPOCH: i64 = 11644473600;
+
+/// Whether a path names a file or a directory.
+/// Safety: the text lives through the call.
+fn exists(path: StringView) -> bool => low(unsafe { GetFileAttributesW(Wide.of(path).ptr()) }) != NO_ATTRIBUTES;
+
+/// The status for the system's last error.
+fn failure() -> SftpStatus => match (lastError()) {
+    2 | 3 | 15 | 53 | 67 | 123 | 161 | 267 | 4390 => SftpStatus.NoSuchFile,
+    5 | 19 | 1314 => SftpStatus.PermissionDenied,
+    1 | 50 => SftpStatus.Unsupported,
+    _ => SftpStatus.Failure,
+};
+
+fn done(ok: bool) -> Result<void, SftpStatus> => if (ok) Ok() else Err(failure());
+
+/// A path of the protocol as a drive's: `C:` and the names under it, `.` and `..` resolved. Null for `/`, above the
+/// drives.
+struct Place {
+    drive: u8;
+    names: Vector<String>;
+
+    fn of(path: Slice<u8>) -> Result<Place?, SftpStatus> {
+        let text = StringView.fromUtf8(path) ?? { return Err(SftpStatus.NoSuchFile); };
+        var names = Vector<String>.create();
+        if (!text.startsWith("/") && !text.startsWith("\\")) {
+            let Ok(here) = Directory.current() else { return Err(SftpStatus.Failure); };
+            if (text.length < 2 || text[1] != ':') { step(mut names, here.view())?; }
+        } else if (text.length > 1 && (text[1] == '/' || text[1] == '\\')) {
+            return Err(SftpStatus.NoSuchFile); // `//server` and `\\.\device`
+        }
+        step(mut names, text)?;
+        if (names.length == 0) {
+            return Ok(null);
+        }
+        let drive = names.remove(0);
+        if (drive.length != 2 || drive.view()[1] != ':' || !isLetter(drive.view()[0])) {
+            return Err(SftpStatus.NoSuchFile);
+        }
+        return Ok(Some(Place { drive: drive.view()[0], names: names }));
+    }
+
+    /// For the system: `\\?\C:\Users\me`, in which no name is special and none is too long.
+    fn wide(borrow this) -> Wide => Wide.of(this.text("\\\\?\\", "\\").view());
+
+    /// For the protocol: `/C:/Users/me`.
+    fn shown(borrow this) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        out.extend(this.text("/", "/").view().bytes());
+        return out;
+    }
+
+    fn text(borrow this, before: StringView, between: StringView) -> String {
+        var out = String.from(before);
+        out.appendAscii(this.drive);
+        out.append(":");
+        if (this.names.length == 0) { out.append(between); }
+        for (n in this.names.view()) {
+            out.append(between);
+            out.append(n.view());
+        }
+        return out;
+    }
+}
+
+fn isLetter(c: u8) -> bool => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+
+/// Follows the names of a path from `names`, the first of which is a drive.
+fn step(names: borrow mut Vector<String>, path: StringView) -> Result<void, SftpStatus> {
+    var rest = path;
+    while (rest.length > 0) {
+        var end: usize = 0;
+        while (end < rest.length && rest[end] != '/' && rest[end] != '\\') { end += 1; }
+        let name = rest[..end];
+        rest = if (end < rest.length) rest[end + 1..] else "";
+        if (name == "" || name == ".") {
+            continue;
+        }
+        if (name == "..") {
+            if (names.length > 0) { let _ = names.remove(names.length - 1); }
+            continue;
+        }
+        // A `:` elsewhere names another stream of a file; the others cannot be in a name.
+        if (names.length > 0) {
+            for (c in name.bytes()) {
+                if (c < 32 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+                    return Err(SftpStatus.NoSuchFile);
+                }
+            }
+        }
+        names.push(String.from(name));
+    }
+    return Ok();
+}
+
+/// A path that must be under a drive.
+fn placed(path: Slice<u8>) -> Result<Wide, SftpStatus> => match (Place.of(path)?) {
+    Some(p) => Ok(p.wide()),
+    null => Err(SftpStatus.PermissionDenied),
+};
+
+struct WindowsFiles {}
+
+struct OpenedFile {
+    file: Owned;
+    appends: bool;
+}
+
+/// Opens what a path names, a directory too, for `access` to its attributes; a link itself unless `follow`.
+/// Safety: the text lives through the call.
+fn openNamed(path: borrow Wide, access: CULong, follow: bool) -> Result<Owned, SftpStatus> {
+    let flags = low(FILE_FLAG_BACKUP_SEMANTICS) | (if (follow) 0 else low(FILE_FLAG_OPEN_REPARSE_POINT));
+    let file = Owned { h: unsafe { CreateFileW(
+        path.ptr(), access, shareAll(), 0 as *mut SECURITY_ATTRIBUTES, OPEN_EXISTING, flags as CULong,
+        0 as *mut void,
+    ) } };
+    return if (file.isOpen()) Ok(file) else Err(failure());
+}
+
+fn shareAll() -> CULong =>
+    (low(FILE_SHARE_READ) | low(FILE_SHARE_WRITE) | low(FILE_SHARE_DELETE)) as CULong;
+
+/// Safety: `BY_HANDLE_FILE_INFORMATION` is thirteen 32-bit numbers.
+fn statOf(file: borrow Owned, link: bool) -> Result<SftpStat, SftpStatus> {
+    var n = [0u32; 13];
+    let into = borrow mut n[0] as *mut u32 as *mut BY_HANDLE_FILE_INFORMATION;
+    if (unsafe { GetFileInformationByHandle(file.h, into) } == 0) {
+        return Err(failure());
+    }
+    // Attributes, made, accessed and modified (low and high), the volume, the size (high and low), links, the index.
+    let writes: u32 = if ((n[0] & ATTRIBUTE_READ_ONLY) != 0) 0 else 0o200;
+    let isLink = link && (n[0] & ATTRIBUTE_REPARSE_POINT) != 0 && linkTarget(file).isSome();
+    let mode = if (isLink) 0o120777u32
+        else if ((n[0] & ATTRIBUTE_DIRECTORY) != 0) 0o040755u32
+        else 0o100444u32 | writes;
+    return Ok(SftpStat {
+        size: (n[8] as u64 << 32) | n[9] as u64,
+        user: 0,
+        group: 0,
+        mode: mode,
+        links: n[10],
+        accessed: seconds(n[3], n[4]),
+        modified: seconds(n[5], n[6]),
+    });
+}
+
+fn seconds(lower: u32, upper: u32) -> i64 =>
+    truncate<i64>(((upper as u64 << 32) | lower as u64) / 10000000) - EPOCH;
+
+/// `FILETIME`.
+@repr(C)
+struct Time {
+    lower: u32;
+    upper: u32;
+}
+
+fn timeOf(unix: u32) -> Time {
+    let t = (unix as u64 + truncate<u64>(EPOCH)) * 10000000;
+    return Time { lower: truncate<u32>(t), upper: truncate<u32>(t >> 32) };
+}
+
+/// What a symbolic link or a junction says; null for another kind of file.
+/// Safety: the buffer's size is given.
+fn linkTarget(file: borrow Owned) -> String? {
+    var room = Vector<u64>.create();
+    room.resize(2048, 0);
+    var moved: CULong = 0;
+    let ok = unsafe { DeviceIoControl(
+        file.h, FSCTL_GET_REPARSE_POINT, 0 as *mut void, 0, room.viewMut().ptr as *mut void, 16384,
+        borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+    ) };
+    if (ok == 0) {
+        return null;
+    }
+    // REPARSE_DATA_BUFFER: the tag, two lengths, then where the real and the shown name are, in bytes, and for a
+    // symbolic link its flags.
+    let tag = truncate<u32>(room[0]);
+    let names: usize = if (tag == 0xA000000C) 20 else if (tag == 0xA0000003) 16 else { return null; };
+    let from = names + truncate<usize>((room[1] >> 32) & 0xFFFF);
+    let length = truncate<usize>(room[1] >> 48);
+    if (from + length > low(moved) as usize) {
+        return null;
+    }
+    var units = Vector<u16>.create();
+    for (i in 0..length / 2) {
+        let byte = from + 2 * i;
+        units.push(truncate<u16>(room[byte / 8] >> truncate<u32>(byte % 8 * 8)));
+    }
+    return Some(textOf(units.view()));
+}
+
+/// Moves up to a megabyte between a file and memory, at `offset`.
+fn placeIn(offset: u64) -> Overlapped => Overlapped {
+    internal: 0,
+    internalHigh: 0,
+    offset: truncate<u32>(offset),
+    offsetHigh: truncate<u32>(offset >> 32),
+    event: 0 as *mut void,
+};
+
+/// Safety: `SetFileInformationByHandle` with FileEndOfFileInfo, 6, reads one 64-bit number.
+fn setLength(file: borrow Owned, length: u64) -> Result<void, SftpStatus> {
+    let a = systemCall("kernel32.dll", "SetFileInformationByHandle");
+    if (a == 0) {
+        return Err(SftpStatus.Unsupported);
+    }
+    let set = a as extern "C" fn(*mut void, i32, *mut void, u32) -> i32;
+    var n = length;
+    return done(unsafe { set(file.h, 6, borrow mut n as *mut u64 as *mut void, 8) } != 0);
+}
+
+/// Safety: the two times are read during the call.
+fn setTimes(file: borrow Owned, a: borrow SftpAttributes) -> Result<void, SftpStatus> {
+    let modified = a.modified ?? { return Ok(); };
+    let m = timeOf(modified);
+    let r = timeOf(a.accessed ?? modified);
+    return done(
+        unsafe { SetFileTime(
+            file.h,
+            0 as *FILETIME,
+            borrow r as *Time as *FILETIME,
+            borrow m as *Time as *FILETIME,
+        ) } != 0,
+    );
+}
+
+impl SftpFiles for WindowsFiles {
+    type Open = OpenedFile;
+
+    /// Safety: the text lives through the call.
+    fn open(borrow this, path: Slice<u8>, how: borrow SftpOpen) -> Result<OpenedFile, SftpStatus> {
+        let p = placed(path)?;
+        var access: u32 = low(FILE_READ_ATTRIBUTES) | low(FILE_WRITE_ATTRIBUTES);
+        if (!how.writes) { access = 0; }
+        if (how.reads) { access = access | low(GENERIC_READ); }
+        // Without the right to write, only to append, every write goes to the end.
+        if (how.writes) { access = access | (if (how.appends) low(FILE_APPEND_DATA) else low(GENERIC_WRITE)); }
+        let disposition = if (how.creates && how.exclusive) CREATE_NEW
+            else if (how.creates) OPEN_ALWAYS
+            else OPEN_EXISTING;
+        let file = Owned { h: unsafe { CreateFileW(
+            p.ptr(), access as CULong, shareAll(), 0 as *mut SECURITY_ATTRIBUTES, disposition, 0,
+            0 as *mut void,
+        ) } };
+        if (!file.isOpen()) {
+            return Err(failure());
+        }
+        if (how.truncates && how.writes) {
+            setLength(file, 0)?;
+        }
+        return Ok(OpenedFile { file: file, appends: how.appends });
+    }
+
+    /// Safety: the slice is that many writable bytes, and the record lives, for the call, which waits.
+    fn read(borrow this, file: borrow mut OpenedFile, offset: u64, into: SliceMut<u8>) -> Result<usize, SftpStatus> {
+        var at = placeIn(offset);
+        var moved: CULong = 0;
+        let ok = unsafe { ReadFile(
+            file.file.h, into.ptr as *mut void, truncate<u32>(into.length) as CULong, borrow mut moved as *mut CULong,
+            recordOf(mut at),
+        ) };
+        if (ok == 0) {
+            return if (lastError() == 38) Ok(0) else Err(failure()); // ERROR_HANDLE_EOF
+        }
+        return Ok(low(moved) as usize);
+    }
+
+    /// Safety: as `read`.
+    fn write(borrow this, file: borrow mut OpenedFile, offset: u64, bytes: Slice<u8>) -> Result<void, SftpStatus> {
+        var done: usize = 0;
+        while (done < bytes.length) {
+            let rest = bytes[done..];
+            var at = placeIn(if (file.appends) 0xFFFFFFFFFFFFFFFF else offset.wrappingAdd(done as u64));
+            var moved: CULong = 0;
+            let ok = unsafe { WriteFile(
+                file.file.h, rest.ptr as *void, truncate<u32>(rest.length) as CULong, borrow mut moved as *mut CULong,
+                recordOf(mut at),
+            ) };
+            if (ok == 0 || low(moved) == 0) {
+                return Err(failure());
+            }
+            done += low(moved) as usize;
+        }
+        return Ok();
+    }
+
+    /// Safety: the file is open.
+    fn sync(borrow this, file: borrow mut OpenedFile) -> Result<void, SftpStatus> =>
+        done(unsafe { FlushFileBuffers(file.file.h) } != 0);
+
+    fn statOpen(borrow this, file: borrow OpenedFile) -> Result<SftpStat, SftpStatus> => statOf(file.file, false);
+
+    /// Permissions of an open file are left as they are: only a path can change the read-only mark.
+    fn changeOpen(borrow this, file: borrow mut OpenedFile, a: borrow SftpAttributes) -> Result<void, SftpStatus> {
+        match (a.size) {
+            Some(n) => { setLength(file.file, n)?; }
+            null => {}
+        }
+        return setTimes(file.file, a);
+    }
+
+    fn stat(borrow this, path: Slice<u8>, follow: bool) -> Result<SftpStat, SftpStatus> {
+        let place = Place.of(path)? ?? {
+            return Ok(SftpStat { size: 0, user: 0, group: 0, mode: 0o040755, links: 1, accessed: 0, modified: 0 });
+        };
+        return statOf(openNamed(place.wide(), FILE_READ_ATTRIBUTES, follow)?, !follow);
+    }
+
+    /// Safety: the text lives through the calls.
+    fn change(borrow this, path: Slice<u8>, a: borrow SftpAttributes, follow: bool) -> Result<void, SftpStatus> {
+        let p = placed(path)?;
+        if (a.user.isSome()) {
+            return Err(SftpStatus.Unsupported);
+        }
+        match (a.size) {
+            Some(n) => { setLength(openNamed(p, GENERIC_WRITE, follow)?, n)?; }
+            null => {}
+        }
+        if (a.modified.isSome()) {
+            setTimes(openNamed(p, FILE_WRITE_ATTRIBUTES, follow)?, a)?;
+        }
+        match (a.permissions) {
+            Some(mode) => {
+                let have = low(unsafe { GetFileAttributesW(p.ptr()) });
+                if (have == NO_ATTRIBUTES) {
+                    return Err(failure());
+                }
+                // Of a mode, Windows keeps whether anyone may write; for a directory the mark means something else.
+                if ((have & ATTRIBUTE_DIRECTORY) == 0) {
+                    let want = if ((mode & 0o222) == 0) have | ATTRIBUTE_READ_ONLY else have & ~ATTRIBUTE_READ_ONLY;
+                    return done(unsafe { SetFileAttributesW(p.ptr(), want as CULong) } != 0);
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// Safety: `WIN32_FIND_DATAW` is 592 bytes, with a name of up to 260 units at 44.
+    fn list(borrow this, path: Slice<u8>) -> Result<Vector<Vector<u8>>, SftpStatus> {
+        var out = Vector<Vector<u8>>.create();
+        let place = Place.of(path)? ?? {
+            let drives = low(unsafe { GetLogicalDrives() });
+            for (i in 0u32..26) {
+                if (((drives >> i) & 1) != 0) {
+                    var name = Vector<u8>.create();
+                    name.push('A' + truncate<u8>(i));
+                    name.push(':');
+                    out.push(name);
+                }
+            }
+            return Ok(out);
+        };
+        var pattern = place.text("\\\\?\\", "\\");
+        if (!pattern.view().endsWith("\\")) { pattern.append("\\"); }
+        pattern.append("*");
+        var room = [0u32; 148];
+        let into = borrow mut room[0] as *mut u32 as *mut WIN32_FIND_DATAW;
+        let find = unsafe { FindFirstFileW(Wide.of(pattern.view()).ptr(), into) };
+        if (find as usize == INVALID) {
+            return Err(failure());
+        }
+        loop {
+            var units = Vector<u16>.create();
+            for (i in 0usize..260) {
+                let word = room[11 + i / 2];
+                units.push(if (i % 2 == 0) truncate<u16>(word) else truncate<u16>(word >> 16));
+            }
+            let name = textOf(units.view());
+            if (name.view() != "." && name.view() != "..") {
+                var bytes = Vector<u8>.create();
+                bytes.extend(name.view().bytes());
+                out.push(bytes);
+            }
+            if (unsafe { FindNextFileW(find, into) } == 0) {
+                break;
+            }
+        }
+        unsafe { FindClose(find); }
+        return Ok(out);
+    }
+
+    /// Safety: the text lives through the calls.
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> {
+        let p = placed(path)?;
+        let have = low(unsafe { GetFileAttributesW(p.ptr()) });
+        let both = ATTRIBUTE_DIRECTORY | ATTRIBUTE_REPARSE_POINT;
+        if (have != NO_ATTRIBUTES && (have & both) == both) {
+            return done(unsafe { RemoveDirectoryW(p.ptr()) } != 0); // a link to a directory
+        }
+        return done(unsafe { DeleteFileW(p.ptr()) } != 0);
+    }
+
+    /// Safety: the text lives through the call.
+    fn makeDirectory(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, SftpStatus> {
+        let p = placed(path)?;
+        return done(unsafe { CreateDirectoryW(p.ptr(), 0 as *mut SECURITY_ATTRIBUTES) } != 0);
+    }
+
+    /// Safety: the text lives through the call.
+    fn removeDirectory(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> {
+        let p = placed(path)?;
+        return done(unsafe { RemoveDirectoryW(p.ptr()) } != 0);
+    }
+
+    /// Links are left as they are, as Windows' own OpenSSH leaves them.
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> {
+        var place = Place.of(path)? ?? {
+            var root = Vector<u8>.create();
+            root.push('/');
+            return Ok(root);
+        };
+        let shown = place.shown();
+        if (place.names.length > 0) {
+            let _ = place.names.remove(place.names.length - 1);
+            let _ = openNamed(place.wide(), FILE_READ_ATTRIBUTES, true)?;
+        }
+        return Ok(shown);
+    }
+
+    /// Safety: the texts live through the call.
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>, replace: bool) -> Result<void, SftpStatus> {
+        let f = placed(from)?;
+        let t = placed(to)?;
+        return done(unsafe { MoveFileExW(f.ptr(), t.ptr(), if (replace) 1 else 0) } != 0);
+    }
+
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> {
+        let file = openNamed(placed(path)?, FILE_READ_ATTRIBUTES, false)?;
+        let target = linkTarget(file) ?? { return Err(SftpStatus.BadMessage); };
+        var out = Vector<u8>.create();
+        let t = target.view();
+        if (t.length > 1 && t[1] == ':') { out.push('/'); }
+        for (c in t.bytes()) {
+            out.push(if (c == '\\') '/' else c);
+        }
+        return Ok(out);
+    }
+
+    /// Safety: the texts live through the calls.
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, SftpStatus> {
+        let p = placed(path)?;
+        let said = StringView.fromUtf8(target) ?? { return Err(SftpStatus.NoSuchFile); };
+        var text = String.create();
+        if (said.startsWith("/")) {
+            let place = Place.of(target)? ?? { return Err(SftpStatus.Failure); };
+            text = place.text("", "\\");
+        } else {
+            for (c in said.bytes()) { text.appendUtf8([if (c == '/') '\\' else c][..]); }
+        }
+        // Windows keeps in the link whether it is a directory's: what it names now decides.
+        var from = Vector<u8>.create();
+        if (!said.startsWith("/")) {
+            from.extend(path[..(path.lastIndexOf("/".bytes()) ?? 0)]);
+            if (from.length > 0) { from.push('/'); }
+        }
+        from.extend(target);
+        let isDirectory = match (this.stat(from.view(), true)) {
+            Ok(s) => (s.mode & 0o170000) == 0o040000,
+            Err(_) => false,
+        };
+        // Also for a user without the right to make links, where the system's developer mode lets them.
+        let flags: u32 = if (isDirectory) 3 else 2;
+        return done(unsafe { CreateSymbolicLinkW(p.ptr(), Wide.of(text.view()).ptr(), flags as CULong) } != 0);
+    }
+
+    /// Safety: the texts live through the call.
+    fn hardLink(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, SftpStatus> {
+        let f = placed(from)?;
+        let t = placed(to)?;
+        return done(unsafe { CreateHardLinkW(t.ptr(), f.ptr(), 0 as *mut SECURITY_ATTRIBUTES) } != 0);
+    }
+
+    /// Safety: `GetDiskFreeSpaceExW` writes three 64-bit numbers.
+    fn volume(borrow this, path: Slice<u8>) -> Result<SftpVolume, SftpStatus> {
+        let p = placed(path)?;
+        let a = systemCall("kernel32.dll", "GetDiskFreeSpaceExW");
+        if (a == 0) {
+            return Err(SftpStatus.Unsupported);
+        }
+        let get = a as extern "C" fn(*u16, *mut u64, *mut u64, *mut u64) -> i32;
+        var mine = 0u64;
+        var all = 0u64;
+        var free = 0u64;
+        done(
+            unsafe { get(
+                p.ptr(),
+                borrow mut mine as *mut u64,
+                borrow mut all as *mut u64,
+                borrow mut free as *mut u64,
+            ) } != 0,
+        )?;
+        return Ok(SftpVolume {
+            blockSize: 4096,
+            fragmentSize: 4096,
+            blocks: all / 4096,
+            freeBlocks: free / 4096,
+            availableBlocks: mine / 4096,
+            files: 0,
+            freeFiles: 0,
+            nameMax: 255,
+        });
+    }
+
+    /// Files here have no numbers for their owners.
+    fn userName(borrow this, id: u32) -> String => String.from("-");
+
+    fn groupName(borrow this, id: u32) -> String => String.from("-");
+
+    /// Only the user's own home is known to them.
+    fn home(borrow this, user: StringView) -> Vector<u8>? {
+        if (user.length > 0 && !currentUser().view().equalsIgnoreAsciiCase(user)) {
+            return null;
+        }
+        let home = Environment.variable("USERPROFILE") ?? { return null; };
+        var out = Vector<u8>.create();
+        out.push('/');
+        for (c in home.bytes()) { out.push(if (c == '\\') '/' else c); }
+        return Some(out);
+    }
+}

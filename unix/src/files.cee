@@ -1,0 +1,299 @@
+// The files of the SFTP server: the system's, with this process's rights.
+
+import ceessh;
+
+struct UnixFiles {}
+
+struct OpenedFile {
+    file: File;
+    path: OsString;
+    appends: bool;
+}
+
+/// `r` with its error in the protocol's words.
+fn io<T>(r: Result<T, IoError>) -> Result<T, SftpStatus> => match (r) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(sftpStatus(e)),
+};
+
+fn at(path: Slice<u8>) -> OsStringView => OsStringView.fromBytes(path);
+
+fn bytesOf(path: OsString) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.extend(path.view().bytes());
+    return out;
+}
+
+fn statOf(s: borrow FileStatus) -> SftpStat => SftpStat {
+    size: s.size,
+    user: s.user,
+    group: s.group,
+    mode: modeOf(s),
+    links: saturatingTruncate<u32>(s.links),
+    accessed: s.accessed.seconds,
+    modified: s.modified.seconds,
+};
+
+impl SftpFiles for UnixFiles {
+    type Open = OpenedFile;
+
+    fn open(borrow this, path: Slice<u8>, how: borrow SftpOpen) -> Result<OpenedFile, SftpStatus> {
+        var o = OpenOptions.of();
+        if (how.reads) { o = o.read(); }
+        if (how.writes) { o = o.write(); }
+        if (how.appends) { o = o.append(); }
+        if (how.creates) { o = o.create(how.permissions); }
+        if (how.truncates) { o = o.truncate(); }
+        if (how.exclusive) { o = o.exclusive(); }
+        let file = io(File.openWith(at(path), o))?;
+        return Ok(OpenedFile { file: file, path: at(path).toOsString(), appends: how.appends });
+    }
+
+    fn read(borrow this, file: borrow mut OpenedFile, offset: u64, into: SliceMut<u8>) -> Result<usize, SftpStatus> =>
+        io(file.file.readAt(into, offset));
+
+    fn write(borrow this, file: borrow mut OpenedFile, offset: u64, bytes: Slice<u8>) -> Result<void, SftpStatus> =>
+        io(if (file.appends) file.file.write(bytes) else file.file.writeAt(bytes, offset));
+
+    fn sync(borrow this, file: borrow mut OpenedFile) -> Result<void, SftpStatus> => io(file.file.syncAll());
+
+    fn statOpen(borrow this, file: borrow OpenedFile) -> Result<SftpStat, SftpStatus> =>
+        Ok(statOf(io(FileMetadata.status(file.file))?));
+
+    /// The library changes an open file's times, but its length, mode and owner only by a path or a file opened for
+    /// writing, so those are changed only while the path still names the open file.
+    fn changeOpen(borrow this, file: borrow mut OpenedFile, a: borrow SftpAttributes) -> Result<void, SftpStatus> {
+        match (a.modified) {
+            Some(t) => { io(FileMetadata.setTimes(file.file, timeOf(a.accessed ?? t), timeOf(t)))?; }
+            null => {}
+        }
+        if (a.size.isNull() && a.user.isNull() && a.permissions.isNull()) {
+            return Ok();
+        }
+        let open = io(FileMetadata.status(file.file))?;
+        let named = io(File.status(file.path.view()))?;
+        if (open.inode != named.inode || open.device != named.device) {
+            return Err(SftpStatus.Failure);
+        }
+        let rest = SftpAttributes {
+            size: a.size,
+            user: a.user,
+            group: a.group,
+            permissions: a.permissions,
+            accessed: null,
+            modified: null,
+        };
+        return setAttributes(file.path.view(), rest, true);
+    }
+
+    fn stat(borrow this, path: Slice<u8>, follow: bool) -> Result<SftpStat, SftpStatus> =>
+        Ok(statOf(io(if (follow) File.status(at(path)) else File.linkStatus(at(path)))?));
+
+    fn change(borrow this, path: Slice<u8>, a: borrow SftpAttributes, follow: bool) -> Result<void, SftpStatus> =>
+        setAttributes(at(path), a, follow);
+
+    fn list(borrow this, path: Slice<u8>) -> Result<Vector<Vector<u8>>, SftpStatus> {
+        var out = Vector<Vector<u8>>.create();
+        for (name in io(Directory.listOs(at(path)))?.view()) {
+            out.push(bytesOf(name.clone()));
+        }
+        return Ok(out);
+    }
+
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> => io(File.remove(at(path)));
+
+    fn makeDirectory(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, SftpStatus> =>
+        io(Directory.createWith(at(path), permissions));
+
+    fn removeDirectory(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> => io(Directory.remove(at(path)));
+
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> => Ok(bytesOf(io(realPath(at(path)))?));
+
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>, replace: bool) -> Result<void, SftpStatus> =>
+        if (replace) io(File.rename(at(from), at(to))) else renameWithoutReplacing(at(from), at(to));
+
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> =>
+        Ok(bytesOf(io(File.readSymbolicLink(at(path)))?));
+
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, SftpStatus> =>
+        io(File.createSymbolicLink(at(target), at(path)));
+
+    fn hardLink(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, SftpStatus> =>
+        io(File.linkWith(at(from), at(to), PathOptions.of()));
+
+    fn volume(borrow this, path: Slice<u8>) -> Result<SftpVolume, SftpStatus> {
+        let v = io(Directory.volume(at(path)))?;
+        return Ok(SftpVolume {
+            blockSize: v.blockSize,
+            fragmentSize: v.fragmentSize,
+            blocks: v.blocks,
+            freeBlocks: v.freeBlocks,
+            availableBlocks: v.availableBlocks,
+            files: v.files,
+            freeFiles: v.freeFiles,
+            nameMax: v.nameMax,
+        });
+    }
+
+    /// Safety: the record is the C library's, valid until the next call; its text is copied at once.
+    fn userName(borrow this, id: u32) -> String {
+        let p = unsafe { getpwuid(id) };
+        return if (p.isNull()) String.create() else unsafe { copyText(Ptr.toBorrow(p).pw_name) };
+    }
+
+    /// Safety: as `userName`.
+    fn groupName(borrow this, id: u32) -> String {
+        let p = unsafe { getgrgid(id) };
+        return if (p.isNull()) String.create() else unsafe { copyText(Ptr.toBorrow(p).gr_name) };
+    }
+
+    fn home(borrow this, user: StringView) -> Vector<u8>? {
+        let home = homeOf(user) ?? { return null; };
+        return Some(bytesOf(OsString.fromString(home)));
+    }
+}
+
+/// Safety: `Account.from` copies the record at once.
+fn homeOf(name: StringView) -> String? {
+    let a = if (name.length == 0) unsafe { Account.from(getpwuid(geteuid())) } else Account.named(name);
+    return match (a) {
+        Some(found) => Some(found.home),
+        null => null,
+    };
+}
+
+/// Unix's mode: the kind of file and its permissions.
+fn modeOf(s: borrow FileStatus) -> u32 => s.permissions | (match (s.kind) {
+    FileKind.File => 0o100000u32,
+    FileKind.Directory => 0o040000,
+    FileKind.SymbolicLink => 0o120000,
+    FileKind.Fifo => 0o010000,
+    FileKind.Socket => 0o140000,
+    FileKind.CharacterDevice => 0o020000,
+    FileKind.BlockDevice => 0o060000,
+    FileKind.Other => 0,
+});
+
+fn timeOf(seconds: u32) -> FileTime => FileTime.At(UnixTime { seconds: seconds as i64, nanoseconds: 0 });
+/// SSH_FXP_SETSTAT: each attribute given, in OpenSSH's order. A link itself is changed unless `follow`.
+fn setAttributes(path: OsStringView, a: borrow SftpAttributes, follow: bool) -> Result<void, SftpStatus> {
+    match (a.size) {
+        Some(n) => {
+            if (!follow) {
+                return Err(SftpStatus.BadMessage);
+            }
+            var f = io(File.openWith(path, OpenOptions.of().write()))?;
+            io(f.setLength(n))?;
+        }
+        null => {}
+    }
+    match (a.permissions) {
+        Some(mode) => { io(if (follow) File.setPermissions(path, mode) else File.setLinkPermissions(path, mode))?; }
+        null => {}
+    }
+    match (a.modified) {
+        Some(t) => { io(File.setTimes(path, timeOf(a.accessed ?? t), timeOf(t), follow))?; }
+        null => {}
+    }
+    match (a.user) {
+        Some(u) => { io(File.setOwner(path, Some(u), a.group, follow))?; }
+        null => {}
+    }
+    return Ok();
+}
+
+/// SSH_FXP_RENAME (draft §6.5): an existing file is not replaced. A link is made and the old name removed, so that
+/// nothing can take the new name in between; where there are no hard links, and for directories, it is looked for.
+fn renameWithoutReplacing(from: OsStringView, to: OsStringView) -> Result<void, SftpStatus> {
+    let s = io(File.linkStatus(from))?;
+    if (s.kind is FileKind.File) {
+        match (File.linkWith(from, to, PathOptions.of())) {
+            Ok() => { return io(File.remove(from)); }
+            Err(IoError.AlreadyExists) => { return Err(SftpStatus.Failure); }
+            Err(_) => {}
+        }
+    }
+    if (File.linkStatus(to).isOk()) {
+        return Err(SftpStatus.Failure);
+    }
+    return io(File.rename(from, to));
+}
+
+/// `path` made absolute, with its symbolic links, `.` and `..` resolved. The last name need not exist, as for
+/// OpenSSH's: a client asks so for a file it is about to make.
+fn realPath(path: OsStringView) -> Result<OsString, IoError> {
+    var done = OsString.create();
+    var rest = path.toOsString();
+    if (path.bytes().length == 0 || path.bytes()[0] != '/') {
+        done = Directory.currentOs()?;
+        if (done.view().bytes() == "/".bytes()) {
+            done.clear();
+        }
+    }
+    var links = 0;
+    loop {
+        let r = rest.view().bytes();
+        var from: usize = 0;
+        while (from < r.length && r[from] == '/') {
+            from += 1;
+        }
+        if (from == r.length) {
+            break;
+        }
+        var to = from;
+        while (to < r.length && r[to] != '/') {
+            to += 1;
+        }
+        let name = OsString.copyOf(r[from..to]);
+        let after = OsString.copyOf(r[to..]);
+        rest = after;
+        if (name.view().bytes() == ".".bytes()) {
+            continue;
+        }
+        if (name.view().bytes() == "..".bytes()) {
+            let cut = done.view().bytes().lastIndexOf("/".bytes()) ?? 0;
+            done = OsString.copyOf(done.view().bytes()[..cut]);
+            continue;
+        }
+        var next = done.clone();
+        next.appendByte('/');
+        next.appendBytes(name.view().bytes());
+        let last = rest.view().bytes().length == 0;
+        match (File.linkStatus(next.view())) {
+            Err(IoError.NotFound) => {
+                if (!last) {
+                    return Err(IoError.NotFound);
+                }
+                done = next;
+            }
+            Err(e) => { return Err(e); }
+            Ok(s) => {
+                match (s.kind) {
+                    FileKind.SymbolicLink => {
+                        links += 1;
+                        if (links > 40) {
+                            return Err(IoError.SymbolicLink);
+                        }
+                        var target = File.readSymbolicLink(next.view())?;
+                        if (target.view().bytes().startsWith("/".bytes())) {
+                            done.clear();
+                        }
+                        target.appendBytes(rest.view().bytes());
+                        rest = target;
+                    }
+                    FileKind.Directory => { done = next; }
+                    _ => {
+                        if (!last) {
+                            return Err(IoError.NotDirectory);
+                        }
+                        done = next;
+                    }
+                }
+            }
+        }
+    }
+    if (done.view().bytes().length == 0) {
+        done.appendByte('/');
+    }
+    return Ok(done);
+}

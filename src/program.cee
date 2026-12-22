@@ -1,0 +1,50 @@
+// What a session runs: the client's wish, or what the key or the configuration puts in its place.
+
+public struct Program {
+    /// Null for a login shell; the options of the SFTP server when `sftp`.
+    public command: String?;
+    /// The SFTP server in this program (`internal-sftp`), not a command for the user's shell.
+    public sftp: bool;
+    /// What the client asked for when something else runs, for `SSH_ORIGINAL_COMMAND`.
+    public replaced: String?;
+}
+
+/// The program for a session whose client asked for `asked` (null for a shell).
+public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?) -> Program {
+    let forced = if (config.forceCommand.length > 0) config.forceCommand.view() else grant.command.view();
+    if (forced.length == 0) {
+        return programOf(asked, null);
+    }
+    return programOf(Some(String.from(forced)), asked);
+}
+
+fn programOf(command: String?, replaced: String?) -> Program {
+    match (command) {
+        Some(c) => {
+            let words = c.splitOnce(" ");
+            let first = match (words) {
+                Some(h) => h.left,
+                null => c.view(),
+            };
+            if (first == "internal-sftp") {
+                let options = match (words) {
+                    Some(h) => String.from(h.right),
+                    null => String.create(),
+                };
+                return Program { command: Some(options), sftp: true, replaced: replaced };
+            }
+            return Program { command: Some(c), sftp: false, replaced: replaced };
+        }
+        null => { return Program { command: null, sftp: false, replaced: replaced }; }
+    }
+}
+
+/// The program for a `subsystem` request; null if there is no such subsystem.
+public fn subsystemCommand(config: borrow Config, name: StringView) -> String? {
+    for (known in config.subsystems.view()) {
+        if (known.name.view() == name) {
+            return Some(known.command.clone());
+        }
+    }
+    return null;
+}

@@ -1,0 +1,589 @@
+// The user who logs in: who they are, which keys may, and the token their programs run with.
+//
+// As a service this program is the system's own account, and gets a token for a user without their password (S4U). Run
+// by a user, it serves that user alone.
+
+import ceessh;
+
+@header("winsock2.h", "windows.h", "ntsecapi.h", "sddl.h", "aclapi.h", "userenv.h")
+extern "C" {
+    @ctype("LSA_STRING")
+    struct LSA_STRING;
+    @ctype("TOKEN_SOURCE")
+    struct TOKEN_SOURCE;
+    @ctype("TOKEN_GROUPS")
+    struct TOKEN_GROUPS;
+    @ctype("LUID")
+    struct LUID;
+    @ctype("QUOTA_LIMITS")
+    struct QUOTA_LIMITS;
+    @ctype("ACL")
+    struct ACL {
+        AceCount: u16;
+    }
+    @ctype("PROFILEINFOW")
+    struct PROFILEINFOW;
+
+    const TOKEN_ALL_ACCESS: CULong;
+    const TOKEN_QUERY: CULong;
+    const TOKEN_DUPLICATE: CULong;
+    const MAXIMUM_ALLOWED: CULong;
+    const ERROR_ALREADY_EXISTS: CULong;
+    @cvalue("sizeof(TOKEN_SOURCE)")
+    const TOKEN_SOURCE_SIZE: usize = 16;
+    @cvalue("sizeof(QUOTA_LIMITS)")
+    const QUOTA_LIMITS_SIZE: usize = 48;
+    @cvalue("sizeof(MSV1_0_S4U_LOGON)")
+    const S4U_LOGON_SIZE: usize = 40;
+    @cvalue("sizeof(PROFILEINFOW)")
+    const PROFILE_SIZE: usize = 56;
+
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *u16,
+        revision: CULong,
+        descriptor: *mut *mut void,
+        size: *mut CULong,
+    ) -> i32;
+    fn OpenProcessToken(process: *mut void, access: CULong, token: *mut *mut void) -> i32;
+    fn GetUserNameW(into: *mut u16, count: *mut CULong) -> i32;
+    fn ConvertSidToStringSidW(sid: *mut void, text: *mut *mut u16) -> i32;
+    fn ImpersonateLoggedOnUser(token: *mut void) -> i32;
+    fn RevertToSelf() -> i32;
+    fn GetAce(list: *mut ACL, index: CULong, ace: *mut *mut void) -> i32;
+    fn GetUserProfileDirectoryW(token: *mut void, into: *mut u16, count: *mut CULong) -> i32;
+    fn LoadUserProfileW(token: *mut void, profile: *mut PROFILEINFOW) -> i32;
+    fn UnloadUserProfile(token: *mut void, profile: *mut void) -> i32;
+    fn LsaRegisterLogonProcess(name: *mut LSA_STRING, handle: *mut *mut void, mode: *mut CULong) -> CLong;
+    fn LsaLookupAuthenticationPackage(lsa: *mut void, name: *mut LSA_STRING, package: *mut CULong) -> CLong;
+    fn LsaFreeReturnBuffer(buffer: *mut void) -> CLong;
+    fn LsaDeregisterLogonProcess(lsa: *mut void) -> CLong;
+}
+
+/// The groups whose members may change anything here in any case: the system and the administrators.
+const SYSTEM_SID: StringView = "S-1-5-18";
+const ADMINISTRATORS_SID: StringView = "S-1-5-32-544";
+
+/// What of a file, other than reading, an access mask allows: writing, deleting, and changing its owner or its list.
+const WRITES: u32 = 0x500D0056;
+const READS: u32 = 0x90000001;
+
+/// The path of a file of this program's, under `C:\ProgramData\ssh`.
+fn dataPath(name: StringView) -> String {
+    var out = String.from(Environment.variable("ProgramData") ?? "C:\\ProgramData");
+    out.append("\\ssh\\");
+    out.append(name);
+    return out;
+}
+
+/// A user's profile, loaded while this connection's programs may need it.
+struct Profile {
+    token: *mut void;
+    handle: *mut void;
+
+    /// Safety: both are what `LoadUserProfileW` took and gave; the token is closed after this.
+    drop {
+        if (!this.handle.isNull()) {
+            unsafe { UnloadUserProfile(this.token, this.handle); }
+        }
+    }
+}
+
+struct Account {
+    name: String;
+    sid: String;
+    home: String;
+    administrator: bool;
+    /// The user is the one this program runs as, so nothing needs a token.
+    same: bool;
+    profile: Profile;
+    token: Owned;
+
+    /// The account called `name`, or null; also when this program may not act for it.
+    fn named(name: StringView) -> Account? {
+        let me = currentUser();
+        if (me.view().equalsIgnoreAsciiCase(name)) {
+            let token = ownToken() ?? { return null; };
+            return Account.of(name, token, true);
+        }
+        let token = tokenFor(name) ?? { return null; };
+        return Account.of(name, token, false);
+    }
+
+    /// Safety: the buffers' sizes are given, in UTF-16 units.
+    fn of(name: StringView, token: Owned, same: bool) -> Account? {
+        let sid = tokenUser(token) ?? { return null; };
+        var room = Vector<u16>.create();
+        room.resize(1024, 0);
+        var count: CULong = 1024;
+        let at = room.viewMut().ptr;
+        if (unsafe { GetUserProfileDirectoryW(token.h, at, borrow mut count as *mut CULong) } == 0) {
+            return null;
+        }
+        let home = textOf(room.view());
+        let administrator = isAdministrator(token);
+        return Account {
+            name: String.from(name),
+            sid: sid,
+            home: home,
+            administrator: administrator,
+            same: same,
+            profile: Profile { token: token.h, handle: 0 as *mut void },
+            token: token,
+        };
+    }
+
+    /// Whether the configuration lets this account log in at all. `PermitRootLogin` is about the administrators here.
+    fn allowed(borrow this, config: borrow Config) -> bool {
+        if (this.administrator && !this.same && config.rootLogin == RootLogin.No) {
+            return false;
+        }
+        return config.admits(this.name.view());
+    }
+
+    /// What the key `blob` may do here; null if it may not log in. When this program serves every user, the keys of an
+    /// administrator are in a file that only administrators can change: a program of theirs without their rights could
+    /// otherwise give itself them.
+    fn grant(borrow this, config: borrow Config, blob: Slice<u8>) -> Grant? {
+        if (!config.publicKeys) {
+            return null;
+        }
+        if (this.administrator && !this.same) {
+            let path = dataPath("administrators_authorized_keys");
+            if (!safeFile(path.view(), "", config.strictModes)) {
+                return null;
+            }
+            let text = readText(path.view()) ?? { return null; };
+            return this.permit(config, findKey(text.view(), blob));
+        }
+        for (pattern in config.authorizedKeysFiles.view()) {
+            let path = this.expand(pattern.view()) ?? { continue; };
+            let text = this.readOwn(path.view(), config.strictModes) ?? { continue; };
+            match (findKey(text.view(), blob)) {
+                Some(g) => { return this.permit(config, Some(g)); }
+                null => {}
+            }
+        }
+        return null;
+    }
+
+    fn permit(borrow this, config: borrow Config, grant: Grant?) -> Grant? {
+        let g = grant ?? { return null; };
+        if (this.administrator && config.rootLogin == RootLogin.ForcedCommandsOnly && g.command.length == 0) {
+            return null;
+        }
+        return Some(g);
+    }
+
+    /// `%h`, `%u` and `%%` in a path, which is under the home directory unless it is absolute.
+    fn expand(borrow this, pattern: StringView) -> String? {
+        var out = String.create();
+        if (!pattern.startsWith("/") && !pattern.startsWith("%h") && !pattern.startsWith("\\") &&
+            !(pattern.length > 1 && pattern[1] == ':')) {
+            out.append(this.home.view());
+            out.append("\\");
+        }
+        var rest = pattern;
+        loop {
+            let halves = rest.splitOnce("%") ?? { break; };
+            out.append(halves.left);
+            if (halves.right.length == 0) {
+                return null;
+            }
+            match (halves.right[0]) {
+                'h' => { out.append(this.home.view()); }
+                'u' => { out.append(this.name.view()); }
+                '%' => { out.append("%"); }
+                _ => { return null; }
+            }
+            rest = halves.right[1..];
+        }
+        out.append(rest);
+        return out;
+    }
+
+    /// The text of a file, read with this account's rights; null if there is none, or if `strict` and someone else
+    /// could have written it (`StrictModes`).
+    /// Safety: the token is open; a thread that cannot be itself again must not go on.
+    fn readOwn(borrow this, path: StringView, strict: bool) -> String? {
+        if (!this.same && unsafe { ImpersonateLoggedOnUser(this.token.h) } == 0) {
+            return null;
+        }
+        var text: String? = null;
+        if (safeFile(path, this.sid.view(), strict)) {
+            text = readText(path);
+        }
+        if (!this.same && unsafe { RevertToSelf() } == 0) {
+            logLine("cannot restore privileges");
+            Process.exit(255);
+        }
+        return text;
+    }
+
+    /// Loads the user's registry, which their programs expect. Without it they still run.
+    /// Safety: `PROFILEINFOW`'s 56 bytes, with its size and the name first; the name lives through the call.
+    fn loadProfile(borrow mut this) {
+        if (this.same || !this.profile.handle.isNull()) {
+            return;
+        }
+        let name = Wide.of(this.name.view());
+        var info = ProfileInfo {
+            size: 56,
+            flags: 1, // PI_NOUI
+            user: name.ptr() as *mut u16,
+            path: 0 as *mut u16,
+            defaultPath: 0 as *mut u16,
+            server: 0 as *mut u16,
+            policy: 0 as *mut u16,
+            profile: 0 as *mut void,
+        };
+        if (unsafe { LoadUserProfileW(this.token.h, borrow mut info as *mut ProfileInfo as *mut PROFILEINFOW) } != 0) {
+            this.profile.handle = info.profile;
+        }
+    }
+}
+
+/// `PROFILEINFOW`.
+@repr(C)
+struct ProfileInfo {
+    size: u32;
+    flags: u32;
+    user: *mut u16;
+    path: *mut u16;
+    defaultPath: *mut u16;
+    server: *mut u16;
+    policy: *mut u16;
+    profile: *mut void;
+}
+
+/// Safety: the buffer's size is given.
+fn currentUser() -> String {
+    var room = [0u16; 512];
+    var count: CULong = 512;
+    if (unsafe { GetUserNameW(borrow mut room[0] as *mut u16, borrow mut count as *mut CULong) } == 0) {
+        return String.create();
+    }
+    return textOf(room[..]);
+}
+
+/// Safety: the call writes one handle.
+fn ownToken() -> Owned? {
+    var token = 0 as *mut void;
+    let access = (low(TOKEN_QUERY) | low(TOKEN_DUPLICATE)) as CULong;
+    if (unsafe { OpenProcessToken(GetCurrentProcess(), access, borrow mut token as *mut *mut void) } == 0) {
+        return null;
+    }
+    return Some(Owned { h: token });
+}
+
+/// Whether this program is the system's own account, which can act for every user.
+fn isSystem() -> bool {
+    let token = ownToken() ?? { return false; };
+    let sid = tokenUser(token) ?? { return false; };
+    return sid.view() == SYSTEM_SID;
+}
+
+/// A security identifier as text.
+/// Safety: `sid` is a live one; the text is the system's, copied and freed.
+unsafe fn sidText(sid: *mut void) -> String {
+    var text = 0 as *mut u16;
+    if (ConvertSidToStringSidW(sid, borrow mut text as *mut *mut u16) == 0) {
+        return String.create();
+    }
+    let out = textAt(text);
+    LocalFree(text as *mut void);
+    return out;
+}
+
+/// What a token says of `kind`, in aligned memory. The numbers are `TOKEN_INFORMATION_CLASS`'s.
+/// Safety: the first call only asks for the size; the second has a buffer of it.
+fn tokenInformation(token: borrow Owned, kind: i32) -> Vector<u64>? {
+    var size: CULong = 0;
+    let get = tokenCall() ?? { return null; };
+    unsafe { get(token.h, kind, 0 as *mut void, 0, borrow mut size as *mut CULong); }
+    if (low(size) == 0) {
+        return null;
+    }
+    var room = Vector<u64>.create();
+    room.resize((low(size) as usize + 7) / 8, 0);
+    let at = room.viewMut().ptr as *mut void;
+    if (unsafe { get(token.h, kind, at, size, borrow mut size as *mut CULong) } == 0) {
+        return null;
+    }
+    return Some(room);
+}
+
+/// Safety: `TOKEN_USER` begins with a pointer to the identifier, which is in the same memory.
+fn tokenUser(token: borrow Owned) -> String? {
+    let room = tokenInformation(token, 1) ?? { return null; };
+    let text = unsafe { sidText(truncate<usize>(room[0]) as *mut void) };
+    return if (text.length == 0) null else Some(text);
+}
+
+/// Whether the token's groups hold the administrators', in use or held back until the user consents.
+/// Safety: `TOKEN_GROUPS` is a count and that many pairs of a pointer, into the same memory, and attributes.
+fn isAdministrator(token: borrow Owned) -> bool {
+    let room = tokenInformation(token, 2) ?? { return true; };
+    let count = truncate<u32>(room[0]) as usize;
+    for (i in 0..count) {
+        if (unsafe { sidText(truncate<usize>(room[1 + 2 * i]) as *mut void) }.view() == ADMINISTRATORS_SID) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether only the system, the administrators and `sid` can change the file at `path`; and, for `secret`, read it.
+/// Safety: the lists are in the descriptor the call allocates, which is freed after the last use.
+fn onlyTrusted(path: StringView, sid: StringView, secret: bool) -> bool {
+    let wide = Wide.of(path);
+    var owner = 0 as *mut void;
+    var list = 0 as *mut ACL;
+    var descriptor = 0 as *mut void;
+    let get = securityCall() ?? { return false; };
+    let got = unsafe { get(
+        wide.ptr(), 1, 5, borrow mut owner as *mut *mut void, 0 as *mut void, borrow mut list as *mut *mut ACL,
+        0 as *mut void, borrow mut descriptor as *mut *mut void,
+    ) };
+    if (low(got) != 0) {
+        return false;
+    }
+    let good = unsafe { listTrusts(owner, list, sid, secret) };
+    unsafe { LocalFree(descriptor); }
+    return good;
+}
+
+fn isTrusted(who: StringView, sid: StringView) -> bool =>
+    who == SYSTEM_SID || who == ADMINISTRATORS_SID || (sid.length > 0 && who == sid);
+
+/// Safety: `owner` and `list` are a live descriptor's. An entry is its type, flags and size, a mask at 4, and, for the
+/// plain types, an identifier at 8.
+unsafe fn listTrusts(owner: *mut void, list: *mut ACL, sid: StringView, secret: bool) -> bool {
+    if (!isTrusted(sidText(owner).view(), sid) || list.isNull()) {
+        return false; // no list at all lets everyone do everything
+    }
+    let refused = if (secret) WRITES | READS else WRITES;
+    for (i in 0..Ptr.toBorrow(list).AceCount as u32) {
+        var entry = 0 as *mut void;
+        if (GetAce(list, i as CULong, borrow mut entry as *mut *mut void) == 0) {
+            return false;
+        }
+        let kind = (entry as *mut u8).read();
+        let flags = (entry as *mut u8).add(1).read();
+        let mask = (entry as *mut u32).add(1).read();
+        if (kind == 1 || (flags & 8) != 0 || (mask & refused) == 0) {
+            continue; // it takes away, or is only for files made in the folder, or allows nothing that matters
+        }
+        if (kind != 0 || !isTrusted(sidText((entry as *mut u8).add(8) as *mut void).view(), sid)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether the file and the folder it is in are trusted; a line in the log if not.
+fn safeFile(path: StringView, sid: StringView, strict: bool) -> bool {
+    if (!strict) {
+        return true;
+    }
+    if (!exists(path)) {
+        return false;
+    }
+    let slash = path.lastIndexOf("\\") ?? path.lastIndexOf("/") ?? 0;
+    if (onlyTrusted(path, sid, false) && onlyTrusted(path[..slash], sid, false)) {
+        return true;
+    }
+    var line = String.create();
+    line.format($"others can change {path}: not used");
+    logLine(line.view());
+    return false;
+}
+
+/// Whether the system's own account may go by the file at `path`: nobody but the system and the administrators can change
+/// it, or put another in its place. A program that a user runs for themselves goes by what they give it.
+fn mayGoBy(path: StringView) -> bool => !isSystem() || safeFile(path, "", true);
+
+/// Makes this program's folder in ProgramData, which everyone can read, and only the system and the administrators
+/// change. ProgramData itself lets every user add files, so a folder that is there already must be such a one too.
+/// Safety: the descriptor is the system's, freed after the folder is made.
+fn makeDataFolder() -> bool {
+    let full = dataPath("x");
+    let path = full.view()[..full.length - 2];
+    let rights = Wide.of("O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;AU)");
+    var descriptor = 0 as *mut void;
+    let made = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        rights.ptr(), 1, borrow mut descriptor as *mut *mut void, 0 as *mut CULong,
+    ) };
+    if (made == 0) {
+        return false;
+    }
+    var security = SecurityAttributes { length: 24, descriptor: descriptor, inherit: 0 };
+    let ok = unsafe { CreateDirectoryW(
+        Wide.of(path).ptr(), borrow mut security as *mut SecurityAttributes as *mut SECURITY_ATTRIBUTES,
+    ) };
+    let why = lastError();
+    unsafe { LocalFree(descriptor); }
+    return ok != 0 || (why == low(ERROR_ALREADY_EXISTS) && onlyTrusted(path, "", false));
+}
+
+/// A whole small text file; null if it cannot be read or is not UTF-8.
+fn readText(path: StringView) -> String? {
+    let Ok(var file) = File.open(path) else { return null; };
+    var bytes = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    loop {
+        let Ok(n) = file.read(mut chunk[..]) else { return null; };
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(chunk[..n]);
+        if (bytes.length > 1024 * 1024) {
+            return null;
+        }
+    }
+    return match (String.fromUtf8(bytes)) {
+        Ok(t) => Some(t),
+        Err(_) => null,
+    };
+}
+
+/// `LSA_STRING`.
+@repr(C)
+struct LsaText {
+    length: u16;
+    maximum: u16;
+    text: *u8;
+}
+
+/// `UNICODE_STRING`.
+@repr(C)
+struct WideText {
+    length: u16;
+    maximum: u16;
+    text: *mut u16;
+}
+
+/// `MSV1_0_S4U_LOGON`, and `KERB_S4U_LOGON`, which is laid out the same.
+@repr(C)
+struct S4uLogon {
+    message: u32;
+    flags: u32;
+    user: WideText;
+    domain: WideText;
+}
+
+/// A token for a user of this computer or its domain, without their password. Only the system's own account may ask.
+/// Safety: every buffer's size is given, and all of them live through the calls that use them.
+fn tokenFor(name: StringView) -> Owned? {
+    if (!isSystem()) {
+        return null;
+    }
+    // Which domain the account is in: this computer's own name for a local one.
+    let wide = Wide.of(name);
+    var sid = [0u64; 16];
+    var sidSize: CULong = 128;
+    var domain = [0u16; 256];
+    var domainSize: CULong = 256;
+    var kind: i32 = 0;
+    let lookup = lookupCall() ?? { return null; };
+    let found = unsafe { lookup(
+        0 as *u16, wide.ptr(), borrow mut sid[0] as *mut u64 as *mut void, borrow mut sidSize as *mut CULong,
+        borrow mut domain[0] as *mut u16, borrow mut domainSize as *mut CULong, borrow mut kind as *mut i32,
+    ) };
+    if (found == 0 || kind != 1) {
+        return null; // SidTypeUser alone
+    }
+    let domainName = textOf(domain[..]);
+    let here = Environment.variable("COMPUTERNAME") ?? "";
+    let local = domainName.view().equalsIgnoreAsciiCase(here);
+
+    var lsa = 0 as *mut void;
+    var mode: CULong = 0;
+    var program = lsaText("ceesshd");
+    let registered = unsafe { LsaRegisterLogonProcess(
+        borrow mut program as *mut LsaText as *mut LSA_STRING, borrow mut lsa as *mut *mut void,
+        borrow mut mode as *mut CULong,
+    ) };
+    if (truncate<i32>(registered) != 0) {
+        logLine("the system's logon service refused this program");
+        return null;
+    }
+    var packageName = lsaText(if (local) "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0" else "Kerberos");
+    var package: CULong = 0;
+    let known = unsafe { LsaLookupAuthenticationPackage(
+        lsa, borrow mut packageName as *mut LsaText as *mut LSA_STRING, borrow mut package as *mut CULong,
+    ) };
+    let token = if (truncate<i32>(known) == 0) logOn(lsa, package, name, domainName.view()) else null;
+    unsafe { LsaDeregisterLogonProcess(lsa); }
+    return token;
+}
+
+/// `text` must live as long as what is made of it.
+fn lsaText(text: StringView) -> LsaText {
+    let n = truncate<u16>(text.length);
+    return LsaText { length: n, maximum: n, text: text.bytes().ptr };
+}
+
+/// Safety: as `tokenFor`. The names are in the same memory as the message, after it, as the call needs.
+fn logOn(lsa: *mut void, package: CULong, name: StringView, domain: StringView) -> Owned? {
+    let user = Wide.of(name);
+    let realm = Wide.of(domain);
+    let userBytes = (user.units.length - 1) * 2;
+    let realmBytes = (realm.units.length - 1) * 2;
+    let size = 40 + userBytes + realmBytes;
+    var room = Vector<u64>.create();
+    room.resize((size + 7) / 8, 0);
+    let base = room.viewMut().ptr as *mut u8;
+    let texts = unsafe { base.add(40) } as *mut u16;
+    unsafe {
+        for (i in 0..userBytes / 2) {
+            texts.add(i).write(user.units[i]);
+        }
+        for (i in 0..realmBytes / 2) {
+            texts.add(userBytes / 2 + i).write(realm.units[i]);
+        }
+        (base as *mut S4uLogon).write(S4uLogon {
+            message: 12, // MsV1_0S4ULogon and KerbS4ULogon
+            flags: 0,
+            user: WideText { length: truncate<u16>(userBytes), maximum: truncate<u16>(userBytes), text: texts },
+            domain: WideText {
+                length: truncate<u16>(realmBytes),
+                maximum: truncate<u16>(realmBytes),
+                text: texts.add(userBytes / 2),
+            },
+        });
+    }
+    var origin = lsaText("ceesshd");
+    // TOKEN_SOURCE: eight letters and a number.
+    var source = [0u64; 2];
+    source[0] = 0x6468737365656363;
+    var profile = 0 as *mut void;
+    var profileSize: CULong = 0;
+    var logon = [0u64; 1];
+    var token = 0 as *mut void;
+    var quotas = [0u64; 6];
+    var why: CLong = 0;
+    let call = logonCall() ?? { return null; };
+    let status = unsafe { call(
+        lsa, borrow mut origin as *mut LsaText as *mut void, 3, package, base as *mut void,
+        truncate<u32>(size) as CULong, 0 as *mut void, borrow mut source[0] as *mut u64 as *mut void,
+        borrow mut profile as *mut *mut void, borrow mut profileSize as *mut CULong,
+        borrow mut logon[0] as *mut u64 as *mut void, borrow mut token as *mut *mut void,
+        borrow mut quotas[0] as *mut u64 as *mut void, borrow mut why as *mut CLong,
+    ) };
+    if (!profile.isNull()) {
+        unsafe { LsaFreeReturnBuffer(profile); }
+    }
+    if (truncate<i32>(status) != 0) {
+        let code = truncate<u32>(truncate<i32>(status));
+        var line = String.create();
+        line.format($"no token for {name}: the system says 0x{code:08x}");
+        logLine(line.view());
+        return null;
+    }
+    let first = Owned { h: token };
+    // A network logon's token is for acting as the user; starting programs needs a primary one.
+    var primary = 0 as *mut void;
+    let duplicate = duplicateCall() ?? { return null; };
+    let ok = unsafe { duplicate(first.h, MAXIMUM_ALLOWED, 0 as *mut void, 2, 1, borrow mut primary as *mut *mut void) };
+    return if (ok == 0) null else Some(Owned { h: primary });
+}

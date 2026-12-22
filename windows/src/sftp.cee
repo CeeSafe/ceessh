@@ -1,0 +1,87 @@
+// The SFTP server on standard input and output: `internal-sftp`, and `ceesshd -S`.
+
+import ceessh;
+
+fn serveSftp() -> never {
+    var readOnly = false;
+    var i: usize = 2;
+    while (i < Process.argumentCount()) {
+        let option = Process.argument(i) ?? { usage(); };
+        i += 1;
+        if (option == "-R") {
+            readOnly = true;
+            continue;
+        }
+        let value = Process.argument(i) ?? { usage(); };
+        i += 1;
+        match (option) {
+            "-d" => {
+                let to = Wide.of(if (value == "%d") Environment.variable("USERPROFILE") ?? "" else value);
+                if (!setDirectory(to)) { die("the start directory cannot be opened"); }
+            }
+            // OpenSSH's logging options, and a mask that Windows has no use for.
+            "-f" | "-l" | "-u" => {}
+            _ => { usage(); }
+        }
+    }
+    var server = SftpServer.create(WindowsFiles {}, readOnly);
+    var chunk = Vector<u8>.create();
+    chunk.resize(256 * 1024, 0);
+    loop {
+        match (server.turn()) {
+            SftpTurn.Broken => { Process.exit(1); }
+            SftpTurn.Answered => { if (server.replies().length < 256 * 1024) { continue; } }
+            SftpTurn.Waiting => {}
+        }
+        if (server.replies().length > 0) {
+            if (!writeAll(server.replies())) {
+                Process.exit(1);
+            }
+            server.sent();
+            continue;
+        }
+        let n = readSome(mut chunk[..]);
+        if (n == 0) {
+            Process.exit(0);
+        }
+        server.receive(chunk[..n]);
+    }
+}
+
+@header("windows.h")
+extern "C" {
+    fn SetCurrentDirectoryW(path: *u16) -> i32;
+}
+
+/// Safety: the text lives through the call.
+fn setDirectory(path: borrow Wide) -> bool => unsafe { SetCurrentDirectoryW(path.ptr()) } != 0;
+
+/// Reads standard input, waiting for the first bytes; 0 at its end.
+/// Safety: the slice is that many writable bytes for the call.
+fn readSome(into: SliceMut<u8>) -> usize {
+    var moved: CULong = 0;
+    let ok = unsafe { ReadFile(
+        GetStdHandle(STD_INPUT_HANDLE), into.ptr as *mut void, truncate<u32>(into.length) as CULong,
+        borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+    ) };
+    return if (ok == 0) 0 else low(moved) as usize;
+}
+
+/// Safety: the slice is that many readable bytes for each call.
+fn writeAll(bytes: Slice<u8>) -> bool {
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let rest = bytes[at..];
+        let n = if (rest.length > 1024 * 1024) 1024 * 1024 else rest.length;
+        var moved: CULong = 0;
+        let ok = unsafe { WriteFile(
+            GetStdHandle(STD_OUTPUT_HANDLE), rest.ptr as *void, truncate<u32>(n) as CULong,
+            borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+        ) };
+        if (ok == 0 || low(moved) == 0) {
+            return false;
+        }
+        at += low(moved) as usize;
+    }
+    return true;
+}

@@ -1,0 +1,398 @@
+// The system's functions this program calls, and safe names for them. This file, `pipes.cee`, `account.cee` and
+// `session.cee` hold the program's `unsafe`.
+//
+// `DWORD` is `CULong`: C's `unsigned long`, 32 bits here.
+
+@header("winsock2.h", "ws2tcpip.h", "windows.h", "sddl.h", "aclapi.h", "userenv.h")
+extern "C" {
+    @ctype("OVERLAPPED")
+    struct OVERLAPPED;
+    @ctype("SECURITY_ATTRIBUTES")
+    struct SECURITY_ATTRIBUTES;
+    @ctype("STARTUPINFOW")
+    struct STARTUPINFOW;
+    @ctype("PROCESS_INFORMATION")
+    struct PROCESS_INFORMATION;
+    struct sockaddr;
+    @ctype("WSADATA")
+    struct WSADATA;
+    @ctype("WSAPROTOCOL_INFOW")
+    struct WSAPROTOCOL_INFOW;
+    @ctype("WSANETWORKEVENTS")
+    struct WSANETWORKEVENTS;
+    @ctype("ADDRINFOW")
+    struct ADDRINFOW {
+        ai_flags: i32;
+        ai_family: i32;
+        ai_socktype: i32;
+        ai_protocol: i32;
+        ai_addrlen: usize;
+        ai_addr: *mut sockaddr;
+        ai_next: *mut ADDRINFOW;
+    }
+
+    const ERROR_IO_PENDING: CULong;
+    const ERROR_IO_INCOMPLETE: CULong;
+    const ERROR_PIPE_CONNECTED: CULong;
+    const WAIT_TIMEOUT: CULong;
+    const STILL_ACTIVE: CULong;
+    const STD_INPUT_HANDLE: CULong;
+    const STD_OUTPUT_HANDLE: CULong;
+    const STD_ERROR_HANDLE: CULong;
+    const GENERIC_READ: CULong;
+    const GENERIC_WRITE: CULong;
+    const OPEN_EXISTING: CULong;
+    const HANDLE_FLAG_INHERIT: CULong;
+    const PIPE_ACCESS_INBOUND: CULong;
+    const PIPE_ACCESS_OUTBOUND: CULong;
+    const FILE_FLAG_OVERLAPPED: CULong;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: CULong;
+    const PIPE_REJECT_REMOTE_CLIENTS: CULong;
+    const AF_UNSPEC: i32;
+    const AF_INET6: i32;
+    const SOCK_STREAM: i32;
+    const AI_PASSIVE: i32;
+    const NI_NUMERICHOST: i32;
+    const NI_NUMERICSERV: i32;
+    const SOL_SOCKET: i32;
+    const SO_KEEPALIVE: i32;
+    const SO_EXCLUSIVEADDRUSE: i32;
+    const IPPROTO_TCP: i32;
+    const IPPROTO_IPV6: i32;
+    const IPV6_V6ONLY: i32;
+    const TCP_NODELAY: i32;
+    const FD_READ: i32;
+    const FD_WRITE: i32;
+    const FD_CLOSE: i32;
+    const FD_ACCEPT: i32;
+    const WSAEWOULDBLOCK: i32;
+    const WSAEADDRINUSE: i32;
+    const WSAEACCES: i32;
+    // The C compiler checks that the structs below are these sizes.
+    @cvalue("sizeof(OVERLAPPED)")
+    const OVERLAPPED_SIZE: usize = 32;
+    @cvalue("sizeof(SECURITY_ATTRIBUTES)")
+    const SECURITY_ATTRIBUTES_SIZE: usize = 24;
+    @cvalue("sizeof(WSANETWORKEVENTS)")
+    const NETWORK_EVENTS_SIZE: usize = 44;
+    @cvalue("sizeof(WSAPROTOCOL_INFOW)")
+    const PROTOCOL_INFO_SIZE: usize = 628;
+    @cvalue("sizeof(ADDRINFOW)")
+    const ADDRINFO_SIZE: usize = 48;
+    @cvalue("sizeof(struct sockaddr_storage)")
+    const STORAGE_SIZE: usize = 128;
+
+    fn GetLastError() -> CULong;
+    fn SetLastError(code: CULong);
+    fn CloseHandle(handle: *mut void) -> i32;
+    fn GetCurrentProcessId() -> CULong;
+    fn GetCurrentProcess() -> *mut void;
+    fn GetTickCount64() -> u64;
+    fn GetStdHandle(which: CULong) -> *mut void;
+    fn SetStdHandle(which: CULong, handle: *mut void) -> i32;
+    fn SetHandleInformation(handle: *mut void, mask: CULong, flags: CULong) -> i32;
+    fn CreateEventW(security: *mut SECURITY_ATTRIBUTES, manual: i32, set: i32, name: *u16) -> *mut void;
+    fn SetEvent(event: *mut void) -> i32;
+    fn ResetEvent(event: *mut void) -> i32;
+    fn WaitForMultipleObjects(count: CULong, handles: **mut void, all: i32, timeout: CULong) -> CULong;
+    fn WaitForSingleObject(handle: *mut void, timeout: CULong) -> CULong;
+    fn CreateNamedPipeW(
+        name: *u16,
+        mode: CULong,
+        pipeMode: CULong,
+        instances: CULong,
+        outSize: CULong,
+        inSize: CULong,
+        timeout: CULong,
+        security: *mut SECURITY_ATTRIBUTES,
+    ) -> *mut void;
+    fn CreateFileW(
+        name: *u16,
+        access: CULong,
+        share: CULong,
+        security: *mut SECURITY_ATTRIBUTES,
+        disposition: CULong,
+        flags: CULong,
+        template: *mut void,
+    ) -> *mut void;
+    fn ReadFile(handle: *mut void, into: *mut void, count: CULong, moved: *mut CULong, over: *mut OVERLAPPED) -> i32;
+    fn WriteFile(handle: *mut void, from: *void, count: CULong, moved: *mut CULong, over: *mut OVERLAPPED) -> i32;
+    fn GetOverlappedResult(handle: *mut void, over: *mut OVERLAPPED, moved: *mut CULong, wait: i32) -> i32;
+    fn CancelIoEx(handle: *mut void, over: *mut OVERLAPPED) -> i32;
+    fn LocalFree(memory: *mut void) -> *mut void;
+
+    fn WSAStartup(version: u16, data: *mut WSADATA) -> i32;
+    fn WSAGetLastError() -> i32;
+    fn WSAEventSelect(socket: usize, event: *mut void, events: CLong) -> i32;
+    fn WSAEnumNetworkEvents(socket: usize, event: *mut void, events: *mut WSANETWORKEVENTS) -> i32;
+    fn WSADuplicateSocketW(socket: usize, process: CULong, into: *mut WSAPROTOCOL_INFOW) -> i32;
+    fn WSASocketW(
+        family: i32,
+        kind: i32,
+        protocol: i32,
+        info: *mut WSAPROTOCOL_INFOW,
+        group: u32,
+        flags: CULong,
+    ) -> usize;
+    const WSA_FLAG_OVERLAPPED: CULong;
+    fn CreatePipe(
+        reader: *mut *mut void,
+        writer: *mut *mut void,
+        security: *mut SECURITY_ATTRIBUTES,
+        size: CULong,
+    ) -> i32;
+    fn socket(family: i32, kind: i32, protocol: i32) -> usize;
+    fn closesocket(socket: usize) -> i32;
+    fn bind(socket: usize, address: *sockaddr, length: i32) -> i32;
+    fn listen(socket: usize, backlog: i32) -> i32;
+    fn accept(socket: usize, address: *mut sockaddr, length: *mut i32) -> usize;
+    fn recv(socket: usize, into: *mut CChar, count: i32, flags: i32) -> i32;
+    fn send(socket: usize, from: *CChar, count: i32, flags: i32) -> i32;
+    fn shutdown(socket: usize, how: i32) -> i32;
+    fn setsockopt(socket: usize, level: i32, name: i32, value: *CChar, length: i32) -> i32;
+    fn getpeername(socket: usize, address: *mut sockaddr, length: *mut i32) -> i32;
+    fn getsockname(socket: usize, address: *mut sockaddr, length: *mut i32) -> i32;
+    fn GetAddrInfoW(host: *u16, service: *u16, hints: *ADDRINFOW, found: *mut *mut ADDRINFOW) -> i32;
+    fn FreeAddrInfoW(found: *mut ADDRINFOW);
+    fn getnameinfo(
+        address: *sockaddr,
+        length: i32,
+        host: *mut CChar,
+        hostLength: CULong,
+        service: *mut CChar,
+        serviceLength: CULong,
+        flags: i32,
+    ) -> i32;
+}
+
+/// A `DWORD` in the integer the rest of the program uses.
+fn low(n: CULong) -> u32 => truncate<u32>(n);
+
+const INFINITE: u32 = 0xFFFFFFFF;
+
+/// `INVALID_HANDLE_VALUE`, and `INVALID_SOCKET`: all ones.
+const INVALID: usize = 0xFFFFFFFFFFFFFFFF;
+
+/// `OVERLAPPED`: what the system keeps of an operation under way.
+@repr(C)
+struct Overlapped {
+    internal: usize;
+    internalHigh: usize;
+    offset: u32;
+    offsetHigh: u32;
+    event: *mut void;
+}
+
+/// `SECURITY_ATTRIBUTES`.
+@repr(C)
+struct SecurityAttributes {
+    length: u32;
+    descriptor: *mut void;
+    inherit: i32;
+}
+
+/// A kernel object's handle this program owns, closed when it goes.
+struct Owned {
+    h: *mut void;
+
+    /// Safety: the handle is this value's alone, so nothing else uses or closes it.
+    drop {
+        if (this.isOpen()) {
+            unsafe { CloseHandle(this.h); }
+        }
+    }
+
+    fn none() -> Owned => Owned { h: 0 as *mut void };
+
+    fn isOpen(borrow this) -> bool => !this.h.isNull() && this.h as usize != INVALID;
+
+    fn shut(borrow mut this) {
+        this = Owned.none();
+    }
+
+    /// An event that stays set until it is reset.
+    /// Safety: no name and no security attributes: null pointers.
+    fn event() -> Owned => Owned { h: unsafe { CreateEventW(0 as *mut SECURITY_ATTRIBUTES, 1, 0, 0 as *u16) } };
+
+    /// Lets a program that is started have it, or not.
+    /// Safety: the handle is open.
+    fn inherited(borrow this, yes: bool) {
+        unsafe { SetHandleInformation(this.h, HANDLE_FLAG_INHERIT, if (yes) HANDLE_FLAG_INHERIT else 0); }
+    }
+}
+
+/// Text for the system: UTF-16 and a zero.
+struct Wide {
+    units: Vector<u16>;
+
+    fn of(text: StringView) -> Wide {
+        var u = Vector<u16>.create();
+        for (c in text.chars()) {
+            let n = c.value;
+            if (n >= 0x10000) {
+                u.push(truncate<u16>(0xD800 + ((n - 0x10000) >> 10)));
+                u.push(truncate<u16>(0xDC00 + ((n - 0x10000) & 0x3FF)));
+            } else {
+                u.push(truncate<u16>(n));
+            }
+        }
+        u.push(0);
+        return Wide { units: u };
+    }
+
+    /// The text for a call; it must not outlive this value.
+    fn ptr(borrow this) -> *u16 => this.units.view().ptr;
+}
+
+/// UTF-16 up to a zero or the end, as text; what is not a character becomes U+FFFD.
+fn textOf(units: Slice<u16>) -> String {
+    var out = String.create();
+    var i: usize = 0;
+    while (i < units.length && units[i] != 0) {
+        var n = units[i] as u32;
+        i += 1;
+        if (n >= 0xD800 && n < 0xDC00 && i < units.length && units[i] >= 0xDC00 && units[i] < 0xE000) {
+            n = 0x10000 + ((n - 0xD800) << 10) + (units[i] as u32 - 0xDC00);
+            i += 1;
+        }
+        out.appendChar(if (n >= 0xD800 && n < 0xE000) 0xFFFD else n);
+    }
+    return out;
+}
+
+/// The text at `p`, which the system returned; empty for a null pointer.
+/// Safety: `p` is null or ends in a zero.
+unsafe fn textAt(p: *u16) -> String {
+    if (p.isNull()) {
+        return String.create();
+    }
+    var n: usize = 0;
+    while (p.add(n).read() != 0) {
+        n += 1;
+    }
+    return textOf(Slice.fromRaw(p, n));
+}
+
+/// Milliseconds of a clock that only goes forward.
+/// Safety: it takes nothing and cannot fail.
+fn ticks() -> u64 => unsafe { GetTickCount64() };
+
+/// Safety: as `ticks`.
+fn lastError() -> u32 => low(unsafe { GetLastError() });
+
+/// Waits until one of `handles` is set, or `timeout` milliseconds.
+/// Safety: the pointer and count are the vector's, whose handles are open.
+fn waitAny(handles: borrow Vector<*mut void>, timeout: u32) {
+    unsafe {
+        WaitForMultipleObjects(truncate<u32>(handles.length) as CULong, handles.view().ptr, 0, timeout as CULong);
+    }
+}
+
+/// Safety: the handle is open; a wait of no time only asks.
+fn isSet(handle: borrow Owned) -> bool => unsafe { WaitForSingleObject(handle.h, 0) } == 0;
+
+/// A socket this program owns.
+struct Socket {
+    n: usize;
+
+    /// Safety: the socket is this value's alone.
+    drop {
+        if (this.isOpen()) {
+            unsafe { closesocket(this.n); }
+        }
+    }
+
+    fn isOpen(borrow this) -> bool => this.n != INVALID;
+
+    /// Sets an integer option.
+    /// Safety: the option's value is the four bytes given.
+    fn setOption(borrow this, level: i32, name: i32, value: i32) {
+        var v = value;
+        unsafe { setsockopt(this.n, level, name, borrow v as *i32 as *CChar, 4); }
+    }
+
+    /// From now on calls on the socket do not wait, and `event` is set when one of `events` may go on.
+    /// Safety: the event is open, and outlives the socket.
+    fn select(borrow this, event: borrow Owned, events: i32) -> bool =>
+        unsafe { WSAEventSelect(this.n, event.h, events as CLong) } == 0;
+
+    /// Takes the events that came, and resets `event`.
+    /// Safety: the system writes `WSANETWORKEVENTS`' 44 bytes into 48.
+    fn events(borrow this, event: borrow Owned) -> u32 {
+        var room = [0u32; 12];
+        unsafe {
+            WSAEnumNetworkEvents(this.n, event.h, borrow mut room[0] as *mut u32 as *mut WSANETWORKEVENTS);
+        }
+        return room[0];
+    }
+
+    /// Safety: the slice is that many writable bytes for the call.
+    fn read(borrow this, into: SliceMut<u8>) -> Transfer =>
+        Transfer.of(unsafe { recv(this.n, into.ptr as *mut CChar, truncate<i32>(into.length), 0) });
+
+    /// Safety: the slice is that many readable bytes for the call.
+    fn write(borrow this, bytes: Slice<u8>) -> Transfer {
+        let most = if (bytes.length > 1024 * 1024) 1024 * 1024 else bytes.length;
+        return Transfer.of(unsafe { send(this.n, bytes.ptr as *CChar, truncate<i32>(most), 0) });
+    }
+}
+
+enum Transfer {
+    /// So many bytes; 0 from a read is the end.
+    Moved(usize),
+    /// Nothing now: wait.
+    Later,
+    Failed,
+}
+
+impl Transfer {
+    /// Safety: it takes nothing.
+    fn of(n: i32) -> Transfer {
+        if (n >= 0) {
+            return Transfer.Moved(truncate<usize>(n));
+        }
+        return if (unsafe { WSAGetLastError() } == WSAEWOULDBLOCK) Transfer.Later else Transfer.Failed;
+    }
+}
+
+/// Starts the socket library.
+/// Safety: 512 aligned bytes are more than `WSADATA`.
+fn startSockets() -> bool {
+    var room = [0u64; 64];
+    return unsafe { WSAStartup(0x0202, borrow mut room[0] as *mut u64 as *mut WSADATA) } == 0;
+}
+
+/// A socket's peer or own address and port, in numbers.
+struct Endpoint {
+    host: String;
+    port: String;
+
+    fn unknown() -> Endpoint => Endpoint { host: String.from("UNKNOWN"), port: String.from("0") };
+
+    /// Safety: the address goes into 128 aligned bytes, `sockaddr_storage`'s size, and the names into buffers whose
+    /// lengths are given.
+    fn of(socket: borrow Socket, peer: bool) -> Endpoint {
+        var storage = [0u64; 16];
+        var length: i32 = 128;
+        let address = borrow mut storage[0] as *mut u64 as *mut sockaddr;
+        let size = borrow mut length as *mut i32;
+        let got = unsafe { if (peer) getpeername(socket.n, address, size) else getsockname(socket.n, address, size) };
+        if (got != 0) {
+            return Endpoint.unknown();
+        }
+        var host = [0u8; 256];
+        var port = [0u8; 32];
+        let hostAt = borrow mut host[0] as *mut u8 as *mut CChar;
+        let portAt = borrow mut port[0] as *mut u8 as *mut CChar;
+        let flags = truncate<i32>(truncate<u32>(NI_NUMERICHOST) | truncate<u32>(NI_NUMERICSERV));
+        if (unsafe { getnameinfo(address, length, hostAt, 256, portAt, 32, flags) } != 0) {
+            return Endpoint.unknown();
+        }
+        return Endpoint { host: beforeZero(host[..]), port: beforeZero(port[..]) };
+    }
+}
+
+fn beforeZero(bytes: Slice<u8>) -> String {
+    let end = bytes.indexOfByte(0) ?? bytes.length;
+    return String.from(StringView.fromUtf8(bytes[..end]) ?? "");
+}

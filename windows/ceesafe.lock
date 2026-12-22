@@ -1,0 +1,11 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceessh"
+source = "path+.."
+
+[[package]]
+name = "ceetls"
+source = "git+https://github.com/CeeSafe/ceetls"
+commit = "7b73ff159fa31aa0f3a5e2a993e7ec859346dc1c"
+hash = "sha256:1f027d0f284ab898bbb658ce829cdeb40a9cca7d24cbdcc6a652c9143cacf463"

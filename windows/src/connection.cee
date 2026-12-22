@@ -1,0 +1,425 @@
+// One connection, from the first byte to the last: the protocol between the socket and the sessions' programs.
+
+import ceessh;
+
+/// How much may wait to be sent before the programs' output is left where it is.
+const MAX_OUTPUT: usize = 512 * 1024;
+
+struct Connection {
+    config: Config;
+    keys: Vector<HostKey>;
+    server: Server;
+    socket: Socket;
+    /// Set when the socket has something, or can take something.
+    ready: Owned;
+    /// Whether the socket may have more to read, and may take more; until it says otherwise.
+    readable: bool;
+    writable: bool;
+    client: Endpoint;
+    here: Endpoint;
+    account: Account?;
+    asked: bool;
+    grant: Grant?;
+    sessions: Vector<Session?>;
+}
+
+/// Serves the client on `socket` until it goes. The caller has read the host keys.
+fn serve(config: Config, keys: Vector<HostKey>, socket: Socket) {
+    var algorithms = Algorithms.defaults();
+    algorithms.kex = cloneAll(config.algorithms.kex.view());
+    algorithms.ciphers = cloneAll(config.algorithms.ciphers.view());
+    algorithms.macs = cloneAll(config.algorithms.macs.view());
+    for (k in keys.view()) {
+        algorithms.hostKeys.push(String.from(k.algorithm()));
+    }
+    let limits = config.limits;
+    let Ok(server) = Server.create(algorithms, "ceessh_0.1", limits) else {
+        logLine("no random data");
+        return;
+    };
+    let client = Endpoint.of(socket, true);
+    let here = Endpoint.of(socket, false);
+    socket.setOption(SOL_SOCKET, SO_KEEPALIVE, 1);
+    socket.setOption(IPPROTO_TCP, TCP_NODELAY, 1);
+    let ready = Owned.event();
+    let events = truncate<u32>(FD_READ) | truncate<u32>(FD_WRITE) | truncate<u32>(FD_CLOSE);
+    if (!socket.select(ready, truncate<i32>(events))) {
+        logLine("the connection is not a socket");
+        return;
+    }
+    var c = Connection {
+        config: config,
+        keys: keys,
+        server: server,
+        socket: socket,
+        ready: ready,
+        readable: true,
+        writable: true,
+        client: client,
+        here: here,
+        account: null,
+        asked: false,
+        grant: null,
+        sessions: Vector<Session?>.create(),
+    };
+    c.run();
+}
+
+fn cloneAll(from: Slice<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (s in from) {
+        out.push(s.clone());
+    }
+    return out;
+}
+
+impl Connection {
+    fn note(borrow this, text: StringView) {
+        let host = this.client.host.view();
+        let port = this.client.port.view();
+        var line = String.create();
+        line.format($"{text} from {host} port {port}");
+        logLine(line.view());
+    }
+
+    fn run(borrow mut this) {
+        let deadline = ticks() + this.config.loginGraceSeconds * 1000;
+        var chunk = Vector<u8>.create();
+        chunk.resize(PIPE_CHUNK, 0);
+        var handles = Vector<*mut void>.create();
+        loop {
+            match (this.turn()) {
+                Ok() => {}
+                Err(e) => {
+                    if (e != SshError.Disconnected) {
+                        var why = String.from("connection ended: ");
+                        why.append(e.message());
+                        this.note(why.view());
+                    }
+                    this.server.disconnect(e);
+                    this.flushLast();
+                    return;
+                }
+            }
+            if (!this.flush()) {
+                return;
+            }
+            if (this.readable && this.server.output().length <= MAX_OUTPUT) {
+                match (this.socket.read(chunk.viewMut())) {
+                    Transfer.Moved(0) | Transfer.Failed => { return; }
+                    Transfer.Moved(n) => {
+                        this.server.receive(chunk[..n]);
+                        continue;
+                    }
+                    Transfer.Later => { this.readable = false; }
+                }
+            }
+            var timeout = INFINITE;
+            if (!this.server.loggedIn() && this.config.loginGraceSeconds > 0) {
+                let now = ticks();
+                if (now >= deadline) {
+                    this.note("timeout before authentication");
+                    return;
+                }
+                timeout = saturatingTruncate<u32>(deadline - now);
+            }
+            handles.clear();
+            handles.push(this.ready.h);
+            for (s in this.sessions.view()) {
+                match (s) {
+                    Some(session) => { watch(session, mut handles); }
+                    null => {}
+                }
+            }
+            waitAny(handles, timeout);
+            if (isSet(this.ready)) {
+                let events = this.socket.events(this.ready);
+                if ((events & (truncate<u32>(FD_READ) | truncate<u32>(FD_CLOSE))) != 0) { this.readable = true; }
+                if ((events & truncate<u32>(FD_WRITE)) != 0) { this.writable = true; }
+            }
+        }
+    }
+
+    /// Everything that can be done without waiting.
+    fn turn(borrow mut this) -> Result<void, SshError> {
+        loop {
+            match (this.server.next()?) {
+                Some(e) => { this.handle(e)?; }
+                null => { break; }
+            }
+            if (this.server.output().length > 2 * MAX_OUTPUT && !this.flush()) {
+                return Err(SshError.Disconnected);
+            }
+        }
+        for (i in 0..this.sessions.length) {
+            this.pump(i)?;
+        }
+        return Ok();
+    }
+
+    /// Sends what the socket takes now; false when the client is gone.
+    fn flush(borrow mut this) -> bool {
+        while (this.writable && this.server.output().length > 0) {
+            match (this.socket.write(this.server.output())) {
+                Transfer.Moved(n) => { this.server.sent(n); }
+                Transfer.Later => { this.writable = false; }
+                Transfer.Failed => { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// Sends the last message, for a second at most.
+    fn flushLast(borrow mut this) {
+        var one = Vector<*mut void>.create();
+        one.push(this.ready.h);
+        for (attempt in 0..10) {
+            if (!this.flush() || this.server.output().length == 0) {
+                return;
+            }
+            waitAny(one, 100);
+            let _ = this.socket.events(this.ready);
+            this.writable = true;
+        }
+    }
+
+    /// Moves a session's bytes both ways, and reports its end.
+    fn pump(borrow mut this, i: usize) -> Result<void, SshError> {
+        let id = truncate<u32>(i);
+        let s = this.sessions[i].asBorrowMut() ?? { return Ok(); };
+        if (!s.started) {
+            return Ok();
+        }
+        s.reap();
+        // The client's bytes, to the program.
+        var used: usize = 0;
+        var gone = false;
+        match (s.input.asBorrowMut()) {
+            Some(p) => {
+                if (p.settle()) {
+                    used = p.write(s.pending.view());
+                    // What it has said must reach it before the pipe closes.
+                    gone = p.ended || (s.inputDone && s.pending.length == 0 && !p.busy && !s.isTerminal());
+                }
+            }
+            null => { used = s.pending.length; }
+        }
+        if (gone) {
+            used = s.pending.length;
+            s.input = null;
+        }
+        if (used > 0) {
+            let left = s.pending.length - used;
+            s.pending.copyWithin(used, 0, left);
+            s.pending.truncate(left);
+            this.server.consumed(id, used)?;
+        }
+        // The program's bytes, to the client.
+        if (relay(mut this.server, id, mut s.output, false)?) {
+            s.output = null;
+        }
+        if (relay(mut this.server, id, mut s.errors, true)?) {
+            s.errors = null;
+        }
+        if (s.reported || !s.drained()) {
+            return Ok();
+        }
+        let status = s.ended ?? { return Ok(); };
+        s.reported = true;
+        this.server.eof(id)?;
+        this.server.exitStatus(id, status)?;
+        return this.server.close(id);
+    }
+
+    fn handle(borrow mut this, event: Event) -> Result<void, SshError> {
+        match (event) {
+            Event.HostKey(kind) => {
+                for (k in this.keys.view()) {
+                    if (k.algorithm() == kind.view()) {
+                        return this.server.signExchange(k);
+                    }
+                }
+                return Err(SshError.KeyExchange);
+            }
+            Event.Auth(user, method) => { return this.logIn(user.view(), method); }
+            Event.OpenSession(id) => {
+                while (this.sessions.length <= id as usize) {
+                    this.sessions.push(null);
+                }
+                this.sessions[id as usize] = Some(Session.create());
+                return this.server.accept(id);
+            }
+            Event.Request(id, request) => {
+                let done = this.request(id, request);
+                return this.server.answerRequest(id, done);
+            }
+            Event.Data(id, bytes) => {
+                let s = this.sessions[id as usize].asBorrowMut() ?? { return Ok(); };
+                if (s.inputDone) {
+                    return this.server.consumed(id, bytes.length);
+                }
+                s.pending.extend(bytes.view());
+                return Ok();
+            }
+            Event.Eof(id) => {
+                match (this.sessions[id as usize].asBorrowMut()) {
+                    Some(s) => { s.inputDone = true; }
+                    null => {}
+                }
+                return Ok();
+            }
+            Event.Closed(id) => {
+                this.sessions[id as usize] = null;
+                return Ok();
+            }
+        }
+    }
+
+    fn logIn(borrow mut this, user: StringView, method: AuthMethod) -> Result<void, SshError> {
+        if (!this.asked) {
+            this.asked = true;
+            this.account = Account.named(user);
+            if (!this.config.banner.view().isEmpty()) {
+                match (readText(this.config.banner.view())) {
+                    Some(text) => { this.server.banner(text.view())?; }
+                    null => {}
+                }
+            }
+        }
+        match (method) {
+            AuthMethod.None => { return this.server.answerAuth(AuthAnswer.Failure); }
+            AuthMethod.PublicKey(algorithm, blob, signed) => {
+                let shown = fingerprint(blob.view());
+                let kind = keyTypeOf(algorithm.view());
+                var grant: Grant? = null;
+                match (this.account.asBorrow()) {
+                    Some(a) => { if (a.allowed(this.config)) { grant = a.grant(this.config, blob.view()); } }
+                    null => {}
+                }
+                var line = String.create();
+                if (grant.isNull()) {
+                    line.format($"Failed publickey for {user}: {kind} {shown}");
+                    this.note(line.view());
+                    return this.server.answerAuth(AuthAnswer.Failure);
+                }
+                if (!signed) {
+                    return this.server.answerAuth(AuthAnswer.KeyWouldDo);
+                }
+                this.account.asBorrowMut()!.loadProfile();
+                this.grant = grant;
+                line.format($"Accepted publickey for {user}: {kind} {shown}");
+                this.note(line.view());
+                return this.server.answerAuth(AuthAnswer.Success);
+            }
+        }
+    }
+
+    /// Does what a session request asks; false if it is refused.
+    fn request(borrow mut this, id: u32, request: SessionRequest) -> bool {
+        let s = this.sessions[id as usize].asBorrowMut() ?? { return false; };
+        match (request) {
+            SessionRequest.Terminal(t) => {
+                if (s.started || s.isTerminal() || !this.config.terminals || !this.grant.asBorrow()!.terminal ||
+                    consoleCall().isNull()) {
+                    return false;
+                }
+                s.terminalName = if (t.name.length > 0) t.name.clone() else String.from("dumb");
+                s.wanted = Some(t);
+                return true;
+            }
+            SessionRequest.Environment(name, value) => {
+                if (s.started || s.names.length >= 128 || !this.config.acceptsVariable(name.view())) {
+                    return false;
+                }
+                s.names.push(name);
+                s.values.push(value);
+                return true;
+            }
+            SessionRequest.Shell => { return this.start(id, null); }
+            SessionRequest.Command(c) => { return this.start(id, Some(c)); }
+            SessionRequest.Subsystem(name) => {
+                let c = subsystemCommand(this.config, name.view()) ?? { return false; };
+                return this.start(id, Some(c));
+            }
+            SessionRequest.Resize(columns, rows, _, _) => {
+                match (s.console.asBorrow()) {
+                    Some(c) => {
+                        c.resize(columns, rows);
+                        return true;
+                    }
+                    null => { return false; }
+                }
+            }
+            SessionRequest.Signal(name) => { return s.signal(name.view()); }
+            SessionRequest.Break(_) | SessionRequest.Other(_) => { return false; }
+        }
+    }
+
+    /// Runs what the client asked for, or what the key or the configuration puts in its place.
+    fn start(borrow mut this, id: u32, asked: String?) -> bool {
+        let s = this.sessions[id as usize].asBorrowMut()!;
+        if (s.started) {
+            return false;
+        }
+        let program = programFor(this.config, this.grant.asBorrow()!, asked);
+        match (borrow program.replaced) {
+            Some(c) => {
+                s.names.push(String.from("SSH_ORIGINAL_COMMAND"));
+                s.values.push(c.clone());
+            }
+            null => {}
+        }
+        let start = Start {
+            account: this.account.asBorrow()!,
+            program: borrow program,
+            client: borrow this.client,
+            server: borrow this.here,
+        };
+        return startProgram(mut s, start);
+    }
+}
+
+/// Adds what a session waits for: its pipes' operations, and its program's end.
+fn watch(s: borrow Session, handles: borrow mut Vector<*mut void>) {
+    if (!s.started || handles.length > 58) {
+        return; // the system waits for 64 at most; the rest have their turn at the next event
+    }
+    if (s.ended.isNull()) {
+        handles.push(s.process.h);
+    }
+    watchPipe(s.input.asBorrow(), mut handles);
+    watchPipe(s.output.asBorrow(), mut handles);
+    watchPipe(s.errors.asBorrow(), mut handles);
+}
+
+fn watchPipe(pipe: (borrow Pipe)?, handles: borrow mut Vector<*mut void>) {
+    match (pipe) {
+        Some(p) => { if (p.busy) { handles.push(p.event.h); } }
+        null => {}
+    }
+}
+
+/// Sends what a program wrote, as far as the channel has room; true when it has ended.
+fn relay(server: borrow mut Server, id: u32, from: borrow mut (Pipe?), error: bool) -> Result<bool, SshError> {
+    let p = from.asBorrowMut() ?? { return Ok(false); };
+    // At most a few turns, so that one busy program does not keep the others waiting.
+    for (turn in 0..4) {
+        if (!p.settle()) {
+            return Ok(false);
+        }
+        if (p.waiting().length > 0) {
+            let room = server.room(id);
+            if (room == 0 || server.output().length > MAX_OUTPUT) {
+                return Ok(false);
+            }
+            let n = if (room < p.waiting().length) room else p.waiting().length;
+            server.send(id, p.waiting()[..n], error)?;
+            p.take(n);
+        }
+        if (p.ended) {
+            return Ok(p.waiting().length == 0);
+        }
+        p.read();
+    }
+    return Ok(false);
+}

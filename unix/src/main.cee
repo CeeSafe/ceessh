@@ -58,8 +58,9 @@ fn main() {
             }
         }
     }
+    let usualKeys = o.config.hostKeyFiles.length == 0;
     o.config.finish();
-    let keys = loadKeys(o.config);
+    let keys = loadKeys(o.config, usualKeys);
     if (o.test) {
         return;
     }
@@ -156,11 +157,13 @@ fn makeKey(path: StringView) -> never {
     Process.exit(0);
 }
 
-/// The host keys that can be used, one for each type; the program ends if there is none.
-fn loadKeys(config: borrow Config) -> Vector<HostKey> {
+/// The host keys that can be used, one for each type; the program ends if there is none. The usual files need not all be
+/// there; the ones the configuration names should.
+fn loadKeys(config: borrow Config, usual: bool) -> Vector<HostKey> {
     var keys = Vector<HostKey>.create();
     for (path in config.hostKeyFiles.view()) {
         let Ok(status) = File.status(path.view()) else {
+            if (usual) { continue; }
             var line = String.create();
             line.format($"no host key at {path}");
             logLine(line.view());
