@@ -68,6 +68,9 @@ struct Monitor {
     loggedIn: bool;
     network: i32;
     user: i32;
+    /// To the user's process, which says which terminals it has given out; and those, for the system's records.
+    records: Link?;
+    present: Vector<Presence>;
     /// Closed at the login, which tells the listener that this connection has passed it.
     waiting: Fd;
     arguments: Vector<String>;
@@ -123,6 +126,8 @@ fn serveConnection(
         loggedIn: false,
         network: network,
         user: 0,
+        records: null,
+        present: Vector<Presence>.create(),
         waiting: waiting,
         arguments: arguments,
     };
@@ -138,6 +143,7 @@ fn serveConnection(
             waitpid(m.user, 0 as *mut i32, 0);
         }
     }
+    for (p in m.present.view()) { recordLogout(p); }
     let crashed = (truncate<u32>(ended) & 0x7F) != 0 && truncate<i32>(truncate<u32>(ended) & 0x7F) != SIGTERM;
     if (crashed) {
         m.note("the network process crashed on a connection");
@@ -219,7 +225,7 @@ impl Monitor {
                 }
                 timeout = saturatingTruncate<i32>(deadline - now);
             }
-            let m = this.link.wait(timeout) ?? {
+            let m = this.next(timeout) ?? {
                 if (this.link.ended) {
                     return if (this.loggedIn) END_GOOD else this.failure;
                 }
@@ -236,6 +242,78 @@ impl Monitor {
             if (this.failure == END_REFUSED) {
                 return END_REFUSED;
             }
+        }
+    }
+
+    /// The network process's next message, as `Link.wait`; meanwhile the user's process is answered.
+    fn next(borrow mut this, timeout: i32) -> Message? {
+        let records = this.records.take() ?? { return this.link.wait(timeout); };
+        var from = records;
+        var found: Message? = null;
+        loop {
+            found = this.link.take();
+            if (found.isSome() || this.link.ended) {
+                break;
+            }
+            let told = from.take();
+            match (told) {
+                Some(m) => {
+                    if (!this.record(from, m)) { from.ended = true; }
+                    continue;
+                }
+                null => {}
+            }
+            var both = Vector<PollEntry>.create();
+            both.push(PollEntry { fd: this.link.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
+            // Once it has ended there is nothing to wait for, and -1 is nothing to `poll`.
+            both.push(PollEntry { fd: if (from.ended) -1 else from.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
+            waitFor(mut both, timeout);
+            if (both[0].ready != 0) { this.link.fill(); }
+            if (both[1].ready != 0) { from.fill(); }
+        }
+        this.records = Some(from);
+        return found;
+    }
+
+    /// Puts a terminal of the user's into the system's records, or takes it out. The terminal must be there and the
+    /// user's own, so that they can write nothing about anybody else.
+    fn record(borrow mut this, to: borrow Link, m: Message) -> bool {
+        var r = Reader.of(m.body.view());
+        let Ok(name) = r.text() else { return false; };
+        let login = this.login.asBorrow() ?? { return false; };
+        let account = login.account.asBorrow() ?? { return false; };
+        match (m.kind) {
+            ASK_RECORD => {
+                var before = String.create();
+                match (terminalLine(name, account.user)) {
+                    Some(line) => {
+                        let p = Presence {
+                            line: line,
+                            user: account.name.clone(),
+                            host: login.peer.host.clone(),
+                            address: this.client.host.clone(),
+                        };
+                        if (this.present.length < 1024) {
+                            recordLogin(p);
+                            before = recordLast(account.user, p);
+                            this.present.push(p);
+                        }
+                    }
+                    null => {}
+                }
+                return to.send(REPLY, before.view().bytes(), []);
+            }
+            TELL_GONE => {
+                for (i in 0..this.present.length) {
+                    if (name.startsWith("/dev/") && this.present[i].line.view() == name["/dev/".length..]) {
+                        recordLogout(this.present[i]);
+                        this.present.remove(i);
+                        break;
+                    }
+                }
+                return true;
+            }
+            _ => { return false; }
         }
     }
 
@@ -427,6 +505,14 @@ impl Monitor {
         }
         if (method != "none" && answer != LOGIN_ASKS && answer != LOGIN_WOULD && answer != LOGIN_REFUSED) {
             var line = String.create();
+            if (answer == LOGIN_FAILED && (method == "password" || method == "keyboard-interactive")) {
+                recordFailure(Presence {
+                    line: String.from("ssh:notty"),
+                    user: String.from(user),
+                    host: this.login.asBorrow()!.peer.host.clone(),
+                    address: this.client.host.clone(),
+                });
+            }
             line.append(match (answer) {
                 LOGIN_DONE => "Accepted",
                 LOGIN_PARTLY => "Partial",
@@ -587,6 +673,7 @@ impl Monitor {
         if (!link.send(TELL_SETUP, m.view(), [])) {
             return null;
         }
+        this.records = Some(link);
         return replace(mut ends.left, Fd { n: -1 });
     }
 }

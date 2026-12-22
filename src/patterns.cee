@@ -60,6 +60,9 @@ public struct Address {
 }
 
 impl Address {
+    /// Its 4 or 16 bytes, as a packet has them.
+    public fn number(borrow this) -> Slice<u8> => this.bytes[..this.bits as usize / 8];
+
     /// `192.0.2.1`, `2001:db8::1`, `fe80::1%eth0` (its scope is left out). An IPv4 address in IPv6's form is itself.
     public fn parse(text: StringView) -> Address? {
         if (text.indexOf(":").isNull()) {

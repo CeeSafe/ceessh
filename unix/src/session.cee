@@ -14,6 +14,8 @@ struct Room {
     started: bool;
     pid: i32;
     ended: bool;
+    /// The terminal's name while it stands in the system's records.
+    recorded: String;
     display: Display?;
 
     fn create() -> Room => Room {
@@ -24,6 +26,7 @@ struct Room {
         started: false,
         pid: 0,
         ended: false,
+        recorded: String.create(),
         display: null,
     };
 
@@ -32,6 +35,16 @@ struct Room {
     fn signal(borrow this, number: i32) {
         if (this.pid > 0 && !this.ended && number != 0) {
             unsafe { kill(-this.pid, number); }
+        }
+    }
+
+    /// Takes its terminal out of the system's records.
+    fn leave(borrow mut this, monitor: borrow Link) {
+        if (this.recorded.length > 0) {
+            var m = Vector<u8>.create();
+            Wire.string(mut m, this.recorded.view().bytes());
+            monitor.send(TELL_GONE, m.view(), []);
+            this.recorded.clear();
         }
     }
 }
@@ -46,6 +59,8 @@ struct UserSide {
     proof: String;
     proofFile: String;
     link: Link;
+    /// To the monitor, which writes the system's records of who is here.
+    monitor: Link;
     places: Vector<Room?>;
     connecting: Vector<Connecting>;
     /// The names of its tunnel interfaces.
@@ -77,8 +92,7 @@ fn runUser(source: ConfigSource) -> never {
     let link = Link.of(Fd.own(0));
     var told = Link.of(Fd.own(1));
     let m = told.wait(30000) ?? { Process.exit(1); };
-    told.fd.shut();
-    let made = match (userSideOf(source, m, link)) {
+    let made = match (userSideOf(source, m, link, told)) {
         Ok(u) => u,
         Err(_) => { Process.exit(1); }
     };
@@ -104,7 +118,7 @@ fn runUser(source: ConfigSource) -> never {
 }
 
 /// Null if this process cannot become the user, or the configuration's cage for them is not safe.
-fn userSideOf(source: ConfigSource, m: Message, link: Link) -> Result<UserSide?, SshError> {
+fn userSideOf(source: ConfigSource, m: Message, link: Link, monitor: Link) -> Result<UserSide?, SshError> {
     var r = Reader.of(m.body.view());
     let name = r.text()?;
     let host = String.from(r.text()?);
@@ -149,6 +163,7 @@ fn userSideOf(source: ConfigSource, m: Message, link: Link) -> Result<UserSide?,
         proof: proof,
         proofFile: String.create(),
         link: link,
+        monitor: monitor,
         places: Vector<Room?>.create(),
         connecting: Vector<Connecting>.create(),
         tunnels: String.create(),
@@ -223,6 +238,7 @@ impl UserSide {
                 continue;
             }
             p.ended = true;
+            p.leave(this.monitor);
             var m = Vector<u8>.create();
             m.pushBE(truncate<u32>(i));
             m.pushBE(truncate<u32>(status));
@@ -293,8 +309,11 @@ impl UserSide {
             }
             TELL_CLOSED => {
                 if ((id as usize) < this.places.length) {
-                    match (this.places[id as usize].asBorrow()) {
-                        Some(p) => { p.signal(SIGHUP); }
+                    match (this.places[id as usize].asBorrowMut()) {
+                        Some(p) => {
+                            p.signal(SIGHUP);
+                            p.leave(this.monitor);
+                        }
                         null => {}
                     }
                     this.places[id as usize] = null;
@@ -352,7 +371,18 @@ impl UserSide {
         // Out of the list while the rest of this value is lent.
         var p = this.places[id as usize].take()!;
         p.started = true;
-        let made = startProgram(mut p, this.account, this.config, this.grant, program, mut environment, kind == 2);
+        var before = String.create();
+        match (borrow p.terminal) {
+            Some(t) => {
+                p.recorded = t.name.clone();
+                before = this.recordTerminal(p.recorded.view());
+            }
+            null => {}
+        }
+        let made = startProgram(
+            mut p, this.account, this.config, this.grant, program, mut environment, before.view(),
+            kind == 2,
+        );
         this.places[id as usize] = Some(p);
         let streams = made ?? { return this.link.send(REPLY, no[..], []); };
         let yes = [1u8];
@@ -360,6 +390,17 @@ impl UserSide {
             return this.link.send(REPLY, yes[..], []);
         }
         return this.link.send(REPLY, yes[..], [streams[0].n, streams[1].n, streams[2].n][..]);
+    }
+
+    /// Tells the monitor of a terminal, for the system's records; when the user was last here, if it knows.
+    fn recordTerminal(borrow mut this, name: StringView) -> String {
+        var m = Vector<u8>.create();
+        Wire.string(mut m, name.bytes());
+        if (!this.monitor.send(ASK_RECORD, m.view(), [])) {
+            return String.create();
+        }
+        let answer = this.monitor.wait(10000) ?? { return String.create(); };
+        return match (StringView.fromUtf8(answer.body.view())) { Some(t) => String.from(t), null => String.create() };
     }
 
     /// The variables a program starts with. Later ones take the place of earlier ones.
@@ -459,6 +500,7 @@ fn startProgram(
     grant: borrow Grant,
     program: borrow Program,
     environment: borrow mut CTexts,
+    before: StringView,
     subsystem: bool,
 ) -> Vector<Fd>? {
     let shell = account.shell.view();
@@ -521,9 +563,11 @@ fn startProgram(
     }
     let nothing = CText.of("/dev/null");
     var message = String.create();
-    if (config.flag("printmotd") && program.command.isNull() && place.terminal.isSome() &&
+    if (program.command.isNull() && place.terminal.isSome() &&
         File.status(under(account.home.view(), ".hushlogin").view()).isErr()) {
-        for (c in (readText("/etc/motd") ?? String.create()).view().chars()) {
+        if (config.flag("printlastlog") && before.length > 0) { message.format($"Last login: {before}\n"); }
+        let news = if (config.flag("printmotd")) readText("/etc/motd") else null;
+        for (c in (news ?? String.create()).view().chars()) {
             // The terminal takes no line feed for a new line yet.
             message.appendChar(c.value);
         }
@@ -612,7 +656,12 @@ fn startProgram(
                 close(ends[1]);
                 if (helper > 0) { waitpid(helper, 0 as *mut i32, 0); }
             }
-            if (message.length > 0) { writeAll(Fd { n: 1 }, message.view().bytes()); }
+            if (message.length > 0) {
+                var out = Fd { n: 1 };
+                writeAll(out, message.view().bytes());
+                // The program's from here on, so it must not close with this value.
+                out.n = -1;
+            }
             execve(path.ptr(), argv, envp);
             leave(127);
         }

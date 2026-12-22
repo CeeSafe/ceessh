@@ -16,7 +16,7 @@ const KEYWORDS: [StringView; 101] = [
     "StrictModes flag main yes", "TCPKeepAlive flag main yes", "UseDNS flag main no", "PidFile word main none",
     "Ciphers cipher main", "MACs mac main", "KexAlgorithms kex main", "Compression yes|no|delayed main yes",
     "FingerprintHash sha256|md5 main sha256", "VersionAddendum line main none", "Subsystem more all",
-    "SyslogFacility word main AUTH", "LogLevel word all INFO", "PrintMotd flag main no", "PrintLastLog only:no main no",
+    "SyslogFacility word main AUTH", "LogLevel word all INFO", "PrintMotd flag main no", "PrintLastLog flag main yes",
     "ModuliFile word main none", "XAuthLocation word main /usr/bin/xauth", "SshdSessionPath word main none",
     "SshdAuthPath word main none", "UsePAM only:no main no", "SecurityKeyProvider word main internal",
     "PermitUserEnvironment word main no", "WarnWeakCrypto flag main yes", "UsePrivilegeSeparation word main sandbox",

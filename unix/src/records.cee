@@ -1,0 +1,209 @@
+/// The system's records of who logged in: `utmp` (who is here now), `wtmp` (all that were), `lastlog` (when each user was
+/// last here) and `btmp` (wrong passwords). Linux's; a system without these files keeps none, and nothing makes them here.
+import ceessh;
+
+@header("utmpx.h", "stddef.h", "time.h", "unistd.h")
+extern "C" {
+    struct utmpx;
+    @cvalue("sizeof(struct utmpx)")
+    const UTMPX_SIZE: usize;
+    @cvalue("offsetof(struct utmpx, ut_pid)")
+    const UTMPX_PID: usize;
+    @cvalue("offsetof(struct utmpx, ut_line)")
+    const UTMPX_LINE: usize;
+    @cvalue("offsetof(struct utmpx, ut_id)")
+    const UTMPX_ID: usize;
+    @cvalue("offsetof(struct utmpx, ut_user)")
+    const UTMPX_USER: usize;
+    @cvalue("offsetof(struct utmpx, ut_host)")
+    const UTMPX_HOST: usize;
+    @cvalue("offsetof(struct utmpx, ut_tv)")
+    const UTMPX_TIME: usize;
+    /// 4 in glibc on x86-64, where the files are older than its 64-bit programs, and 8 elsewhere. `struct lastlog` has
+    /// the same: the time, 32 bytes for the terminal and 256 for the host.
+    @cvalue("sizeof(((struct utmpx *)0)->ut_tv.tv_sec)")
+    const SECONDS_SIZE: usize;
+    const USER_PROCESS: i32;
+    const DEAD_PROCESS: i32;
+    const LOGIN_PROCESS: i32;
+
+    fn setutxent();
+    fn pututxline(record: *utmpx) -> *mut utmpx;
+    fn endutxent();
+    fn pread(fd: i32, buffer: *mut void, count: usize, at: i64) -> isize;
+    fn pwrite(fd: i32, buffer: *void, count: usize, at: i64) -> isize;
+    fn ctime_r(time: *i64, into: *mut CChar) -> *mut CChar;
+}
+
+@cfg("target.linux")
+@header("utmpx.h")
+extern "C" {
+    fn updwtmpx(file: *CChar, record: *utmpx);
+}
+
+/// One terminal somebody is logged in on.
+struct Presence {
+    line: String; // "pts/3"
+    user: String;
+    host: String;
+    address: String;
+}
+
+/// `/dev/pts/3` as the records name it; null for a name that is no terminal's, or a terminal that is not `user`'s.
+fn terminalLine(name: StringView, user: u32) -> String? {
+    if (!name.startsWith("/dev/") || name.length > 36 || !name.indexOf("..").isNull()) {
+        return null;
+    }
+    let Ok(s) = File.status(name) else { return null; };
+    if (s.user != user) {
+        return null;
+    }
+    return Some(String.from(name["/dev/".length..]));
+}
+
+/// Somebody came.
+fn recordLogin(p: borrow Presence) {
+    if (cfg("target.linux")) {
+        let r = presenceRecord(p, USER_PROCESS);
+        putRecord(r.view(), true, "/var/log/wtmp");
+    }
+}
+
+/// And went: the record says when, on which terminal, and no longer who.
+fn recordLogout(p: borrow Presence) {
+    if (cfg("target.linux")) {
+        let gone = Presence {
+            line: p.line.clone(),
+            user: String.create(),
+            host: String.create(),
+            address: String.create(),
+        };
+        let r = presenceRecord(gone, DEAD_PROCESS);
+        putRecord(r.view(), true, "/var/log/wtmp");
+    }
+}
+
+/// A wrong password. The file is only written when nobody but root and its group can read it: a user who types a
+/// password for the name would put it there.
+fn recordFailure(p: borrow Presence) {
+    if (cfg("target.linux")) {
+        let Ok(s) = File.status("/var/log/btmp") else { return; };
+        if (s.user != 0 || (s.permissions & 0o007) != 0) {
+            return;
+        }
+        let r = presenceRecord(p, LOGIN_PROCESS);
+        putRecord(r.view(), false, "/var/log/btmp");
+    }
+}
+
+/// Notes that the user `id` came now, and says when they were here before: "Tue Dec 22 14:03:11 2026 from host", or
+/// nothing for the first time.
+fn recordLast(id: u32, p: borrow Presence) -> String {
+    var before = String.create();
+    if (cfg("target.linux")) { before = lastSeen(id, p); }
+    return before;
+}
+
+fn zeros(n: usize) -> Vector<u8> {
+    var out = Vector<u8>.withCapacity(n);
+    for (i in 0..n) { out.push(0); }
+    return out;
+}
+
+/// Copies `text` to `at`, cut to `room` bytes.
+fn place(record: borrow mut Vector<u8>, at: usize, text: StringView, room: usize) {
+    let b = text.bytes();
+    for (i in 0..b.length) {
+        if (i < room) { record[at + i] = b[i]; }
+    }
+}
+
+/// Safety: `getpid` takes nothing and cannot fail.
+fn presenceRecord(p: borrow Presence, kind: i32) -> Vector<u8> {
+    var r = zeros(UTMPX_SIZE);
+    r.viewMut().writeLE<u16>(0, truncate<u16>(truncate<u32>(kind)));
+    r.viewMut().writeLE<u32>(UTMPX_PID, truncate<u32>(unsafe { getpid() }));
+    place(mut r, UTMPX_LINE, p.line.view(), 32);
+    // What `login` uses: the last four characters, after "tty".
+    let line = p.line.view();
+    let short = if (line.startsWith("tty")) line[3..] else line;
+    place(mut r, UTMPX_ID, if (short.length > 4) short[short.length - 4..] else short, 4);
+    place(mut r, UTMPX_USER, p.user.view(), 32);
+    place(mut r, UTMPX_HOST, p.host.view(), 256);
+    let now = Clock.now();
+    if (SECONDS_SIZE == 8) {
+        r.viewMut().writeLE<u64>(UTMPX_TIME, truncate<u64>(now.seconds));
+    } else {
+        r.viewMut().writeLE<u32>(UTMPX_TIME, truncate<u32>(truncate<u64>(now.seconds)));
+    }
+    match (Address.parse(p.address.view())) {
+        Some(a) => {
+            let b = a.number();
+            for (i in 0..b.length) { r[UTMPX_TIME + 2 * SECONDS_SIZE + i] = b[i]; }
+        }
+        null => {}
+    }
+    return r;
+}
+
+/// Safety: `record` is a whole `struct utmpx`, as `presenceRecord` made it, and both functions only read it.
+fn putRecord(record: Slice<u8>, here: bool, file: StringView) {
+    var aligned = Vector<u64>.create();
+    for (i in 0..record.length / 8 + 1) { aligned.push(0); }
+    for (i in 0..record.length) { aligned[i / 8] |= (record[i] as u64) << (truncate<u32>(i % 8) * 8); }
+    let r = aligned.view().ptr as *utmpx;
+    let path = CText.of(file);
+    unsafe {
+        if (here) {
+            setutxent();
+            pututxline(r);
+            endutxent();
+        }
+        if (cfg("target.linux")) { updwtmpx(path.ptr(), r); }
+    }
+}
+
+/// Safety: the buffers are as long as the calls are told, and `ctime_r` writes 26 bytes at most.
+fn lastSeen(id: u32, p: borrow Presence) -> String {
+    let size = SECONDS_SIZE + 32 + 256;
+    var out = String.create();
+    let path = CText.of("/var/log/lastlog");
+    let n = unsafe { open(path.ptr(), O_RDWR) };
+    if (n < 0) {
+        return out;
+    }
+    let file = Fd.own(n);
+    let at = truncate<i64>(id as u64 * size as u64);
+    var record = zeros(size);
+    let got = unsafe { pread(file.n, record.viewMut().ptr as *mut void, size, at) };
+    if (got == truncate<isize>(size)) {
+        var seconds = [0i64; 1];
+        seconds[0] = if (SECONDS_SIZE == 8) truncate<i64>(record.view().readLE<u64>(0))
+            else record.view().readLE<u32>(0) as i64;
+        if (seconds[0] != 0) {
+            var text = [0u8; 32];
+            unsafe { ctime_r(borrow seconds[0] as *i64, borrow mut text[0] as *mut u8 as *mut CChar); }
+            for (b in text[..]) {
+                if (b >= 32) { out.appendChar(b as u32); }
+            }
+            let host = record.view()[SECONDS_SIZE + 32..];
+            if (host.length > 0 && host[0] != 0) { out.append(" from "); }
+            for (b in host) {
+                if (b == 0) { break; }
+                // The host's own name for itself: nothing that a terminal would act on.
+                if (b >= 32 && b < 127) { out.appendChar(b as u32); }
+            }
+        }
+    }
+    record = zeros(size);
+    let now = truncate<u64>(Clock.now().seconds);
+    if (SECONDS_SIZE == 8) {
+        record.viewMut().writeLE<u64>(0, now);
+    } else {
+        record.viewMut().writeLE<u32>(0, truncate<u32>(now));
+    }
+    place(mut record, SECONDS_SIZE, p.line.view(), 32);
+    place(mut record, SECONDS_SIZE + 32, p.host.view(), 256);
+    unsafe { pwrite(file.n, record.view().ptr as *void, size, at); }
+    return out;
+}

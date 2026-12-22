@@ -20,6 +20,9 @@ const ASK_LISTEN: u8 = 26;
 const TELL_UNLISTEN: u8 = 27;
 const ASK_AGENT: u8 = 28;
 const ASK_X11: u8 = 29;
+/// From the user's process to the monitor.
+const ASK_RECORD: u8 = 40;
+const TELL_GONE: u8 = 41;
 /// The answer to any `ASK`.
 const REPLY: u8 = 100;
 /// To the network process, unasked.

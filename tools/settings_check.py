@@ -32,10 +32,10 @@ def same(got, want):
         raise AssertionError(f"got {got!r}, not {want!r}")
 
 
-def holds(text, what):
+def holds(text, *all):
     if isinstance(text, bytes): text = text.decode(errors="replace")
-    if what not in text:
-        raise AssertionError(f"{what!r} is not in {text[-1500:]!r}")
+    for what in all:
+        if what not in text: raise AssertionError(f"{what!r} is not in {text[-1500:]!r}")
 
 
 class Bed:
@@ -303,7 +303,7 @@ def environments_and_messages(bed):
         (ssh / "rc").write_text("echo rc-ran\n")
         (ssh / "environment").write_text("# x\nFROM_FILE=1\nLD_PRELOAD=2\n")
         motd.write_text("message of the day\n")
-        base = "SetEnv ONE=1 TWO=\"a b\"\nExposeAuthInfo yes\nPrintMotd yes\nBanner /etc/motd\n"
+        base = "SetEnv ONE=1 TWO=\"a b\"\nExposeAuthInfo yes\nPrintLastLog no\nPrintMotd yes\nBanner /etc/motd\n"
         with Server(bed, base + "PermitUserEnvironment FROM*") as s:
             out = s.ssh("echo $ONE $TWO $FROM_FILE/$LD_PRELOAD; cut -c1-22 $SSH_USER_AUTH; ls -l $SSH_USER_AUTH | cut -c1-10",
                         more=["-o", "SendEnv=ONE"])
@@ -971,6 +971,47 @@ def tunnels(bed):
 
 
 @check
+def login_records(bed):
+    """What `who`, `last`, `lastlog` and `lastb` say, which read the files the way the system's own programs write them."""
+    here = Path("/run/utmp")
+    new = not here.exists()
+    if new: here.touch()
+    says = lambda *c: " | ".join(l for l in run([*c], env={**os.environ, "LC_ALL": "C"}).stdout.decode().splitlines() if bed.user[:8] in l)
+    try:
+        with Server(bed, "") as s:
+            def shell(typed, *o):
+                return s.ssh(more=["-tt", *o], input=f"{typed}; exit\n".encode()).stdout.decode()
+            line = re.search(r"/dev/(pts/\d+)", first := shell("tty; who; tty"))[1]
+            holds(re.sub(r" +", " ", first), f"{bed.user} {line} ", "(127.0.0.1)")
+            same(says("who"), "")
+            holds(says("last", "-w", "-n", "3"), f"{bed.user} {line}", "127.0.0.1", "(00:00)")
+            time.sleep(1.1)  # `last` takes a logout in this very second for none
+            assert "still" not in (l := says("last", "-w", "-n", "1")), l
+            holds(says("lastlog", "-u", bed.user), line, "127.0.0.1", time.strftime("%b %e"))
+            holds(shell("echo still $((1+1))"), "still 2", time.strftime("Last login: %a %b %e "), " from 127.0.0.1")
+            # Not for a command, nor for who asked for silence.
+            assert "Last login" not in s.ssh("true", more=["-tt"], stdin=subprocess.DEVNULL).stdout.decode()
+            # Two at once, and one whose client is cut off.
+            both = [subprocess.Popen(["ssh", *s.options(), "-tt", "-p", str(s.port), f"{bed.user}@127.0.0.1", "sleep 60"],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) for _ in range(2)]
+            def become(n):
+                end = time.time() + 10
+                while (got := says("who").count(bed.user)) != n and time.time() < end: time.sleep(0.05)
+                same(got, n)
+            become(2)
+            both[0].kill(); become(1)
+            both[1].kill(); become(0)
+            for p in both: p.wait()
+            if shutil.which("lastb"):
+                with_password(s, "no", "true", ok=255)
+                holds(says("lastb", "-w"), bed.user, "ssh:notty", "127.0.0.1")
+        with Server(bed, "PrintLastLog no") as s:
+            assert "Last login" not in s.ssh(more=["-tt"], input=b"exit\n").stdout.decode()
+    finally:
+        if new: here.unlink()
+
+
+@check
 def host_keys_in_an_agent(bed):
     agent = bed.path("agent")
     p = subprocess.Popen(["ssh-agent", "-D", "-a", str(agent)], stdout=subprocess.DEVNULL)
@@ -1001,7 +1042,7 @@ def main():
     a = p.parse_args()
     if os.geteuid() != 0: sys.exit("run this as root")
     bed = Bed(a.server, a.user, tempfile.mkdtemp(prefix="ceessh-settings-"))
-    alone = {tunnels, environments_and_messages, passwords, short_commands}  # the first two change the system's files
+    alone = {tunnels, environments_and_messages, passwords, short_commands, login_records}  # the first two change the system's files
     chosen = [c for c in CHECKS if not a.only or a.only in c.__name__]
     failed = 0
 
