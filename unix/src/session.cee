@@ -411,13 +411,12 @@ impl UserSide {
         out.set("HOME", this.account.home.view());
         out.set("PATH", DEFAULT_PATH);
         out.set("SHELL", this.account.shell.view());
-        let permitted = this.config.text("permituserenvironment") ?? "no";
-        if (permitted != "no") {
-            for (e in this.grant.environment.view()) { setPermitted(mut out, permitted, e.view()); }
+        if (this.config.text("permituserenvironment") != Some("no")) {
+            for (e in this.grant.environment.view()) { setPermitted(mut out, this.config, e.view()); }
             match (readText(under(this.account.home.view(), ".ssh/environment").view())) {
                 Some(text) => {
                     for (line in text.view().split("\n")) {
-                        if (!line.startsWith("#")) { setPermitted(mut out, permitted, line.trim()); }
+                        if (!line.startsWith("#")) { setPermitted(mut out, this.config, line.trim()); }
                     }
                 }
                 null => {}
@@ -468,12 +467,10 @@ impl UserSide {
     }
 }
 
-/// Sets `NAME=value` if `permitted`, `yes` or a list of patterns, takes the name.
-fn setPermitted(out: borrow mut CTexts, permitted: StringView, line: StringView) {
+/// Sets `NAME=value` if the configuration lets the user set the name.
+fn setPermitted(out: borrow mut CTexts, config: borrow Config, line: StringView) {
     let halves = line.splitOnce("=") ?? { return; };
-    if (halves.left.length > 0 && (permitted == "yes" || matchList(permitted, halves.left) == Listed.Yes)) {
-        out.set(halves.left, halves.right);
-    }
+    if (config.permitsVariable(halves.left)) { out.set(halves.left, halves.right); }
 }
 
 /// How the user logged in, in a file that only they can read; its path, or nothing.

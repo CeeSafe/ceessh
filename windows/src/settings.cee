@@ -1,0 +1,134 @@
+// The configuration's files, and what the configuration names: the host keys.
+
+import ceessh;
+
+struct SystemFiles {}
+
+impl ConfigFiles for SystemFiles {
+    fn read(borrow this, path: StringView) -> String? {
+        let full = expandData(path);
+        return if (mayGoBy(full.view())) readText(full.view()) else null;
+    }
+
+    /// Wildcards may stand in the last part of a path alone, as in Windows' own.
+    fn matching(borrow this, pattern: StringView) -> Vector<String> {
+        let named = expandData(pattern);
+        let full = if (isWhole(named.view())) named.clone() else dataPath(named.view());
+        var out = Vector<String>.create();
+        let text = full.view();
+        let slash = (text.lastIndexOf("\\") ?? 0).max(text.lastIndexOf("/") ?? 0);
+        let part = text[slash + 1..];
+        if (part.indexOf("*").isNull() && part.indexOf("?").isNull()) {
+            if (exists(text)) { out.push(full.clone()); }
+            return out;
+        }
+        for (name in (namesIn(text[..slash + 1]) ?? Vector<String>.create()).view()) {
+            if (matches(part, name.view()) && (!name.view().startsWith(".") || part.startsWith("."))) {
+                var path = String.from(text[..slash + 1]);
+                path.append(name.view());
+                out.push(path);
+            }
+        }
+        out.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+        return out;
+    }
+}
+
+/// `__PROGRAMDATA__`, as Windows' own configuration has it, in place.
+fn expandData(path: StringView) -> String {
+    let word = "__PROGRAMDATA__";
+    if (!path.startsWith(word)) {
+        return String.from(path);
+    }
+    var out = String.from(Environment.variable("ProgramData") ?? "C:\\ProgramData");
+    out.append(path[word.length..]);
+    return out;
+}
+
+/// Whether a path does not depend on a folder.
+fn isWhole(path: StringView) -> bool =>
+    path.startsWith("/") || path.startsWith("\\") || (path.length > 1 && path[1] == ':');
+
+/// What differs from the other systems when the configuration does not say.
+fn settle(config: borrow mut Config) {
+    let ed = dataPath("ssh_host_ed25519_key");
+    let ecdsa = dataPath("ssh_host_ecdsa_key");
+    let rsa = dataPath("ssh_host_rsa_key");
+    config.initial("hostkey", [ed.view(), ecdsa.view(), rsa.view()][..]);
+    config.initial("modulifile", [dataPath("moduli").view()][..]);
+}
+
+/// The configuration for `peer`, or outside every `Match` for null.
+fn configFor(source: borrow ConfigSource, peer: (borrow Peer)?) -> Result<Config, ConfigError> {
+    var c = Config.from(source, peer)?;
+    settle(mut c);
+    return Ok(c);
+}
+
+/// Says once which settings have nothing to act on here.
+fn noteMissing(config: borrow Config) {
+    for (name in [
+        "allowstreamlocalforwarding", "authorizedkeyscommand", "authorizedprincipalscommand", "exposeauthinfo",
+        "hostbasedauthentication", "hostkeyagent", "permittunnel", "printmotd", "usedns", "x11forwarding",
+    ]) {
+        let value = config.text(name) ?? "no";
+        if (config.has(name) && value != "no" && value != "none") { logFile(name, "does nothing on Windows"); }
+    }
+}
+
+/// The host keys that can be used, one for each type, with their certificates. The usual files need not all be there; the
+/// ones the configuration names should.
+fn loadKeys(config: borrow Config) -> HostKeys {
+    var keys = HostKeys.create();
+    let usual = !config.has("hostkey");
+    let me = ownToken();
+    let sid = match (borrow me) {
+        Some(t) => tokenUser(t) ?? String.create(),
+        null => String.create(),
+    };
+    for (given in config.words("hostkey")) {
+        let path = expandData(given.view());
+        if (!exists(path.view())) {
+            if (!usual) { logFile(path.view(), "there is no such host key"); }
+            continue;
+        }
+        if (config.flag("strictmodes") && !onlyTrusted(path.view(), sid.view(), true)) {
+            logFile(path.view(), "can be read by others: not used");
+            continue;
+        }
+        let text = readText(path.view()) ?? {
+            logFile(path.view(), "cannot be read");
+            continue;
+        };
+        match (HostKey.fromFile(text.view().bytes())) {
+            Ok(k) => { let _ = keys.add(k); }
+            Err(e) => {
+                logFile(path.view(), match (e) {
+                    KeyFileError.Encrypted => "has a passphrase: not used",
+                    KeyFileError.Unsupported => "is of a type that is not supported: not used",
+                    _ => "is not an OpenSSH private key: not used",
+                });
+            }
+        }
+    }
+    for (given in config.words("hostcertificate")) {
+        let path = expandData(given.view());
+        let good = match (readText(path.view())) {
+            Some(text) => certifyKeys(mut keys, text.view()),
+            null => false,
+        };
+        if (!good) { logFile(path.view(), "is not a certificate of one of the host keys: not used"); }
+    }
+    return keys;
+}
+
+/// Adds the certificate of a `-cert.pub` file.
+fn certifyKeys(keys: borrow mut HostKeys, text: StringView) -> bool {
+    let first = text.trim().splitOnce(" ") ?? { return false; };
+    let data = match (first.right.trim().splitOnce(" ")) {
+        Some(h) => h.left,
+        null => first.right.trim(),
+    };
+    let blob = Base64.decode(data.bytes()) ?? { return false; };
+    return keys.certify(blob.view());
+}

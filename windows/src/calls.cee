@@ -37,6 +37,13 @@ fn lookupCall() -> (extern "C" fn(*u16, *u16, *mut void, *mut CULong, *mut u16, 
         else Some(a as extern "C" fn(*u16, *u16, *mut void, *mut CULong, *mut u16, *mut CULong, *mut i32) -> i32);
 }
 
+/// `LookupAccountSidW(system, sid, name, nameSize, domain, domainSize, use)`.
+fn nameCall() -> (extern "C" fn(*u16, *mut void, *mut u16, *mut CULong, *mut u16, *mut CULong, *mut i32) -> i32)? {
+    let a = systemCall("advapi32.dll", "LookupAccountSidW");
+    return if (a == 0) null
+        else Some(a as extern "C" fn(*u16, *mut void, *mut u16, *mut CULong, *mut u16, *mut CULong, *mut i32) -> i32);
+}
+
 /// `GetNamedSecurityInfoW(name, type, parts, owner, group, list, auditList, descriptor)`.
 fn securityCall() -> (extern "C" fn(*u16, i32, CULong, *mut *mut void, *mut void, *mut *mut ACL, *mut void, *mut *mut void,) -> CULong)? {
     let a = systemCall("advapi32.dll", "GetNamedSecurityInfoW");

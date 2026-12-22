@@ -1,0 +1,214 @@
+// Who may connect at all: limits on the connections that have not logged in yet, and on sources that misbehaved a moment
+// ago (`MaxStartups`, `PerSourceMaxStartups`, `PerSourcePenalties`).
+
+/// How a connection's process ends, for the listener: the exit statuses of OpenSSH's.
+public const END_GOOD: i32 = 0;
+public const END_NO_LOGIN: i32 = 1;
+public const END_TOO_LATE: i32 = 3;
+public const END_CRASH: i32 = 4;
+public const END_FAILED_LOGIN: i32 = 5;
+public const END_REFUSED: i32 = 6;
+public const END_NO_SUCH_USER: i32 = 7;
+
+/// A source of connections that is being punished.
+struct Penalty {
+    source: Address;
+    /// Until when, in milliseconds of the clock that goes only forward.
+    until: u64;
+}
+
+struct Punishments {
+    on: bool;
+    crash: u64;
+    failure: u64;
+    noLogin: u64;
+    unknownUser: u64;
+    tooLate: u64;
+    refused: u64;
+    most: u64;
+    least: u64;
+    sources: usize;
+    exempt: String;
+}
+
+/// `PerSourcePenalties`, in milliseconds; the error is a word that is not understood.
+fn punishmentsOf(config: borrow Config) -> Result<Punishments, String> {
+    var p = Punishments {
+        on: true,
+        crash: 90000,
+        failure: 5000,
+        noLogin: 1000,
+        unknownUser: 5000,
+        tooLate: 10000,
+        refused: 10000,
+        most: 600000,
+        least: 15000,
+        sources: 65536,
+        exempt: String.from(config.text("persourcepenaltyexemptlist") ?? ""),
+    };
+    for (w in config.words("persourcepenalties")) {
+        if (w.view() == "no") {
+            p.on = false;
+            continue;
+        }
+        if (w.view() == "yes") {
+            continue;
+        }
+        let h = w.view().splitOnce(":") ?? { return Err(w.clone()); };
+        if (h.left == "overflow" || h.left == "overflow6") {
+            // When there are too many sources, the oldest go: `permissive`. Turning everyone away is not offered.
+            if (h.right != "permissive") { return Err(w.clone()); }
+            continue;
+        }
+        if (h.left == "max-sources4" || h.left == "max-sources6") {
+            p.sources = h.right.parseInt<u32>() ?? { return Err(w.clone()); } as usize;
+            continue;
+        }
+        let time = (seconds(h.right) ?? { return Err(w.clone()); }) * 1000;
+        match (h.left) {
+            "crash" => { p.crash = time; }
+            "authfail" => { p.failure = time; }
+            "noauth" => { p.noLogin = time; }
+            "invaliduser" => { p.unknownUser = time; }
+            "grace-exceeded" => { p.tooLate = time; }
+            "refuseconnection" => { p.refused = time; }
+            "max" => { p.most = time; }
+            "min" => { p.least = time; }
+            _ => { return Err(w.clone()); }
+        }
+    }
+    return Ok(p);
+}
+
+public struct Gate {
+    startups: Startups;
+    perSource: u32?;
+    /// How many bits of an address are its network.
+    bits4: u32;
+    bits6: u32;
+    punishments: Punishments;
+    penalties: Vector<Penalty>;
+}
+
+impl Gate {
+    /// The error is a word of `PerSourcePenalties` that is not understood.
+    public fn of(config: borrow Config) -> Result<Gate, String> {
+        let bits = config.text("persourcenetblocksize") ?? "32:128";
+        let halves = bits.splitOnce(":");
+        let four = (match (halves) { Some(h) => h.left, null => bits }).parseInt<u32>() ?? 32;
+        let six = (match (halves) { Some(h) => h.right, null => "128" }).parseInt<u32>() ?? 128;
+        return Ok(Gate {
+            startups: startups(config.text("maxstartups") ?? "10:30:100")!,
+            perSource: match (config.text("persourcemaxstartups")) {
+                Some(t) => t.parseInt<u32>(),
+                null => null,
+            },
+            bits4: if (four > 32) 32 else four,
+            bits6: if (six > 128) 128 else six,
+            punishments: punishmentsOf(config)?,
+            penalties: Vector<Penalty>.create(),
+        });
+    }
+
+    /// The network of an address; null for what is not one.
+    public fn sourceOf(borrow this, host: StringView) -> Address? {
+        let whole = Address.parse(host)?;
+        return Some(whole.network(if (host.indexOf(":").isNull()) this.bits4 else this.bits6));
+    }
+
+    /// `source`'s connection ended with `code`, one of the numbers above.
+    public fn punish(borrow mut this, source: Address, code: i32, now: u64) {
+        let p = borrow this.punishments;
+        let time = match (code) {
+            END_NO_LOGIN => p.noLogin,
+            END_TOO_LATE => p.tooLate,
+            END_CRASH => p.crash,
+            END_FAILED_LOGIN => p.failure,
+            END_REFUSED => p.refused,
+            END_NO_SUCH_USER => p.unknownUser,
+            _ => 0,
+        };
+        if (!p.on || time == 0) {
+            return;
+        }
+        let limit = now + p.most;
+        let most = p.sources;
+        for (i in 0..this.penalties.length) {
+            if (this.penalties[i].source == source) {
+                let from = if (this.penalties[i].until > now) this.penalties[i].until else now;
+                this.penalties[i].until = if (from + time > limit) limit else from + time;
+                return;
+            }
+        }
+        // Those that are over make room, and then the oldest.
+        var i: usize = 0;
+        while (i < this.penalties.length) {
+            if (this.penalties[i].until <= now) { this.penalties.swapRemove(i); } else { i += 1; }
+        }
+        if (this.penalties.length >= most && most > 0) { this.penalties.remove(0); }
+        this.penalties.push(Penalty { source: source, until: if (now + time > limit) limit else now + time });
+    }
+
+    /// Whether `source`'s penalties have added up to one that counts, and are not over.
+    fn isPunished(borrow this, source: borrow Address, host: StringView, now: u64) -> bool {
+        if (!this.punishments.on ||
+            matchAddress(this.punishments.exempt.view(), null, host) == Listed.Yes) {
+            return false;
+        }
+        for (p in this.penalties.view()) {
+            if (p.source == source) { return p.until > now + this.punishments.least; }
+        }
+        return false;
+    }
+
+    /// Why a new connection from `source`, whose address is `host`, is not served; null if it is. `waiting` connections
+    /// have not logged in yet, `same` of them from that source.
+    public fn refusal(
+        borrow this,
+        source: (borrow Address)?,
+        host: StringView,
+        waiting: u32,
+        same: u32,
+        now: u64,
+    ) -> StringView<static>? {
+        match (source) {
+            Some(s) => { if (this.isPunished(s, host, now)) { return "its source is being punished"; } }
+            null => {}
+        }
+        match (this.perSource) {
+            Some(n) => { if (same >= n) { return "too many from its source are logging in"; } }
+            null => {}
+        }
+        let s = this.startups;
+        if (waiting < s.start) {
+            return null;
+        }
+        if (waiting >= s.full) {
+            return "too many are logging in";
+        }
+        // The chance grows from `rate` in a hundred to certainty.
+        let chance = s.rate + (100 - s.rate) * (waiting - s.start) / (s.full - s.start);
+        var b = [0u8; 4];
+        let _ = Random.fill(mut b[..]);
+        return if (b[..].readLE<u32>(0) % 100 < chance) "too many are logging in" else null;
+    }
+}
+
+/// An address to listen on, and its port if it has one of its own.
+public struct HostPort<region r> {
+    public host: StringView<r>;
+    public port: u16?;
+}
+
+/// `host`, `host:port`, `address6` or `[address6]:port`.
+public fn portOf(text: StringView) -> HostPort {
+    if (text.startsWith("[")) {
+        let h = text[1..].splitOnce("]") ?? { return HostPort { host: text, port: null }; };
+        return HostPort { host: h.left, port: if (h.right.startsWith(":")) h.right[1..].parseInt<u16>() else null };
+    }
+    let h = text.splitOnce(":") ?? { return HostPort { host: text, port: null }; };
+    if (h.right.indexOf(":").isSome()) {
+        return HostPort { host: text, port: null };
+    }
+    return HostPort { host: h.left, port: h.right.parseInt<u16>() };
+}

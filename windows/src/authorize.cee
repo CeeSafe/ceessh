@@ -1,0 +1,343 @@
+// Who may log in, by the configuration, the files it names, and the system.
+
+import ceessh;
+
+/// The attempts to log in on one connection, by one user.
+struct Login {
+    /// The user's name as the client gave it.
+    name: String;
+    config: Config;
+    peer: Peer;
+    account: Account?;
+    ways: Ways;
+    /// What the methods that succeeded allow together.
+    held: Grant?;
+    /// The keys they used: each counts once.
+    usedKeys: Vector<Vector<u8>>;
+    /// The password has been asked for.
+    asked: bool;
+    failures: u32;
+}
+
+/// What one method came to.
+struct Attempt {
+    grant: Grant?;
+    /// For the log: the key, and why it was refused.
+    shown: String;
+    why: String;
+    key: Vector<u8>;
+}
+
+/// Seconds since 1970.
+fn realSeconds() -> u64 => saturatingTruncate<u64>(Clock.now().seconds);
+
+impl Login {
+    /// Names are the same here whatever their case; the configuration's patterns are for the lower one, as with Windows'
+    /// own server.
+    fn begin(source: borrow ConfigSource, user: StringView, client: borrow Endpoint, here: borrow Endpoint) -> Login? {
+        let account = Account.named(user);
+        let peer = Peer {
+            user: lower(user),
+            known: account.isSome(),
+            groups: match (borrow account) {
+                Some(a) => groupsOf(a.token),
+                null => Vector<String>.create(),
+            },
+            host: client.host.clone(),
+            address: client.host.clone(),
+            localAddress: here.host.clone(),
+            localPort: here.port.view().parseInt<u16>() ?? 0,
+        };
+        match (configFor(source, Some(borrow peer))) {
+            Ok(c) => {
+                let ways = Ways.of(c);
+                return Login {
+                    name: String.from(user),
+                    config: c,
+                    peer: peer,
+                    account: account,
+                    ways: ways,
+                    held: null,
+                    usedKeys: Vector<Vector<u8>>.create(),
+                    asked: false,
+                    failures: 0,
+                };
+            }
+            Err(e) => {
+                logAt(LOG_ERROR, e.text().view());
+                return null;
+            }
+        }
+    }
+
+    /// Whether the configuration lets this user log in at all. `PermitRootLogin` is about the administrators here.
+    fn allowed(borrow this, why: borrow mut String) -> bool {
+        let a = this.account.asBorrow() ?? {
+            why = String.from("no such user, or none that this program may act for");
+            return false;
+        };
+        why = String.from("the configuration does not let this user in");
+        if (a.administrator && !a.same && this.config.text("permitrootlogin") == Some("no")) {
+            return false;
+        }
+        if (!this.config.admits(this.peer)) {
+            return false;
+        }
+        if ((this.config.text("chrootdirectory") ?? "none") != "none") {
+            // Better nobody than somebody without the walls that were asked for.
+            why = String.from("ChrootDirectory is set, which Windows cannot do");
+            return false;
+        }
+        why = String.create();
+        return true;
+    }
+
+    fn suits(borrow this, grant: borrow Grant) -> bool {
+        let a = this.account.asBorrow()!;
+        return !a.administrator || a.same || this.config.text("permitrootlogin") != Some("forced-commands-only") ||
+            grant.command.length > 0 || this.config.text("forcecommand").isSome();
+    }
+
+    /// What a password lets this user do; null if it does not.
+    fn byPassword(borrow this, password: StringView, why: borrow mut String) -> Grant? {
+        if (!this.allowed(mut why)) {
+            return null;
+        }
+        let a = this.account.asBorrow()!;
+        if (a.administrator && !a.same && this.config.has("permitrootlogin") &&
+            this.config.text("permitrootlogin") != Some("yes")) {
+            why = String.from("the configuration does not take a password for an administrator");
+            return null;
+        }
+        if (password.length == 0 && !this.config.flag("permitemptypasswords")) {
+            return null;
+        }
+        return if (passwordRight(a.token, password, why)) Some(Grant.everything()) else null;
+    }
+
+    /// What the key or certificate `blob` may do here; null, with the reason in `why`, if it may not log in.
+    fn grant(borrow this, algorithm: StringView, blob: Slice<u8>, why: borrow mut String) -> Grant? {
+        if (!this.allowed(mut why)) {
+            return null;
+        }
+        let c = borrow this.config;
+        if (!c.flag("pubkeyauthentication") || !c.lists("pubkeyacceptedalgorithms", algorithm)) {
+            return null;
+        }
+        let offer = Offer.of(blob) ?? {
+            why = String.from("a certificate that is not good");
+            return null;
+        };
+        if (!isStrong(c, offer, mut why) || this.revoked(offer, mut why)) {
+            return null;
+        }
+        let g = this.byAuthority(offer, mut why) ?? this.byFiles(offer, mut why) ?? { return null; };
+        return if (this.suits(g)) Some(g) else null;
+    }
+
+    /// Whether `RevokedKeys` names it. A list that cannot be read revokes everything.
+    fn revoked(borrow this, offer: borrow Offer, why: borrow mut String) -> bool {
+        let path = expandData(this.config.text("revokedkeys") ?? { return false; });
+        let bad = match (readBytes(path.view())) {
+            Some(list) => isRevoked(list.view(), offer),
+            null => {
+                logFile(path.view(), "the list of revoked keys cannot be read, so no key is taken");
+                true
+            }
+        };
+        if (bad) { why = String.from("it has been revoked"); }
+        return bad;
+    }
+
+    /// By a certificate of `TrustedUserCAKeys`.
+    fn byAuthority(borrow this, offer: borrow Offer, why: borrow mut String) -> Grant? {
+        let path = expandData(this.config.text("trustedusercakeys")?);
+        let certificate = offer.certificate.asBorrow()?;
+        let authorities = readText(path.view()) ?? {
+            logFile(path.view(), "cannot be read");
+            return null;
+        };
+        let now = realSeconds();
+        let pattern = this.config.text("authorizedprincipalsfile") ?? {
+            return grantFromAuthority(authorities.view(), null, offer, this.peer, now, why);
+        };
+        let a = this.account.asBorrow()!;
+        let where = a.expand(pattern) ?? { return null; };
+        let names = a.readOwn(where.view(), this.config.flag("strictmodes")) ?? { return null; };
+        return grantFromAuthority(authorities.view(), Some(names.view()), offer, this.peer, now, why);
+    }
+
+    /// By `authorized_keys`. When this program serves every user, the keys of an administrator are in a file that only
+    /// administrators can change, unless the configuration says otherwise: a program of theirs without their rights
+    /// could otherwise give itself them.
+    fn byFiles(borrow this, offer: borrow Offer, why: borrow mut String) -> Grant? {
+        let a = this.account.asBorrow()!;
+        let strict = this.config.flag("strictmodes");
+        let now = realSeconds();
+        if (a.administrator && !a.same && !this.config.has("authorizedkeysfile")) {
+            let path = dataPath("administrators_authorized_keys");
+            if (!safeFile(path.view(), "", strict)) {
+                return null;
+            }
+            let text = readText(path.view()) ?? { return null; };
+            return grantFromKeys(text.view(), offer, this.peer, now, why);
+        }
+        for (pattern in this.config.words("authorizedkeysfile")) {
+            if (pattern.view() == "none") {
+                continue;
+            }
+            let path = a.expand(pattern.view()) ?? { continue; };
+            let text = a.readOwn(path.view(), strict) ?? { continue; };
+            match (grantFromKeys(text.view(), offer, this.peer, now, why)) {
+                Some(g) => { return Some(g); }
+                null => {}
+            }
+        }
+        return null;
+    }
+
+    /// One attempt; `session` and `hostKey` are the connection's, which signatures are for.
+    fn attempt(
+        borrow mut this,
+        method: AuthMethod,
+        session: Slice<u8>,
+        hostKey: Slice<u8>,
+        said: borrow mut Attempt,
+    ) -> AuthAnswer {
+        match (method) {
+            AuthMethod.None => {
+                if (this.ways.take("none")) { said.grant = this.byPassword("", mut said.why); }
+                return this.conclude("none", said);
+            }
+            AuthMethod.PublicKey(algorithm, blob, signature) => {
+                return this.tryKey(algorithm.view(), blob.view(), null, session, hostKey, signature, said);
+            }
+            AuthMethod.BoundKey(algorithm, blob, host, signature) => {
+                return this.tryKey(
+                    algorithm.view(), blob.view(), Some(host.view()), session, hostKey, signature, said,
+                );
+            }
+            AuthMethod.Password(p) => {
+                if (this.ways.take("password")) { said.grant = this.byPassword(p.view(), mut said.why); }
+                return this.conclude("password", said);
+            }
+            AuthMethod.Interactive => {
+                if (!this.ways.take("keyboard-interactive")) { return this.conclude("keyboard-interactive", said); }
+                this.asked = true;
+                var questions = Vector<Prompt>.create();
+                questions.push(Prompt { text: String.from("Password: "), echo: false });
+                return AuthAnswer.Ask(questions);
+            }
+            AuthMethod.Answers(answers) => {
+                if (this.asked && answers.length == 1) {
+                    said.grant = this.byPassword(answers[0].view(), mut said.why);
+                }
+                this.asked = false;
+                return this.conclude("keyboard-interactive", said);
+            }
+            AuthMethod.HostBased(_, _, _, _, _) => { return this.conclude("hostbased", said); }
+        }
+    }
+
+    fn tryKey(
+        borrow mut this,
+        algorithm: StringView,
+        blob: Slice<u8>,
+        bound: Slice<u8>?,
+        session: Slice<u8>,
+        hostKey: Slice<u8>,
+        signature: Vector<u8>?,
+        said: borrow mut Attempt,
+    ) -> AuthAnswer {
+        let offer = Offer.of(blob);
+        said.shown = match (borrow offer) {
+            Some(o) => o.shown(),
+            null => String.from(blobType(blob) ?? "a key"),
+        };
+        var used = false;
+        match (borrow offer) {
+            Some(o) => {
+                for (k in this.usedKeys.view()) { used = used || k.view() == o.key.view(); }
+                said.key.extend(o.key.view());
+            }
+            null => {}
+        }
+        if (!this.ways.take("publickey")) {
+            return this.conclude("publickey", said);
+        }
+        if (used) {
+            said.why = String.from("a key that has been used already");
+        } else if (bound.isSome() && bound != Some(hostKey)) {
+            said.why = String.from("for another server's host key");
+        } else {
+            said.grant = this.grant(algorithm, blob, mut said.why);
+        }
+        let signed = signature ?? {
+            if (said.grant.isSome()) { return AuthAnswer.KeyWouldDo; }
+            let user = this.peer.user.view();
+            var line = String.create();
+            line.format($"a key of {user} is not taken: {said.shown} ({said.why})");
+            logAt(LOG_VERBOSE, line.view());
+            this.failures += 1;
+            said.shown.clear(); // no line of its own
+            return AuthAnswer.Failure;
+        };
+        if (said.grant.isSome()) {
+            // What was signed holds the name as the client gave it.
+            let user = this.name.view();
+            let good = match (bound) {
+                Some(host) => verifyBoundLogin(session, user, algorithm, blob, host, signed.view()),
+                null => verifyLogin(session, user, algorithm, blob, signed.view()),
+            };
+            if (!good) {
+                said.grant = null;
+                said.why = String.from("its signature is wrong");
+            } else if (!isPresent(this.config, signed.view(), said.grant.asBorrow()!)) {
+                said.grant = null;
+                said.why = String.from("the security key was not touched, or did not check who touched it");
+            }
+        }
+        return this.conclude("publickey", said);
+    }
+
+    /// Counts what an attempt came to.
+    fn conclude(borrow mut this, method: StringView, said: borrow mut Attempt) -> AuthAnswer {
+        let now = said.grant.take() ?? {
+            if (method != "none") { this.failures += 1; }
+            return AuthAnswer.Failure;
+        };
+        let both = match (this.held.take()) { Some(before) => before.and(now), null => Some(now) };
+        if (both.isNull()) {
+            said.why = String.from("two logins that each demand a command");
+            this.failures += 1;
+            return AuthAnswer.Failure;
+        }
+        this.held = both;
+        this.usedKeys.push(said.key.clone());
+        return if (this.ways.advance(method)) AuthAnswer.Success else AuthAnswer.Partial;
+    }
+}
+
+/// A whole small file; null if it cannot be read.
+fn readBytes(path: StringView) -> Vector<u8>? {
+    let Ok(var file) = File.open(path) else { return null; };
+    var bytes = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    loop {
+        let Ok(n) = file.read(mut chunk[..]) else { return null; };
+        if (n == 0) {
+            return Some(bytes);
+        }
+        bytes.extend(chunk[..n]);
+        if (bytes.length > 16 * 1024 * 1024) {
+            return null;
+        }
+    }
+}
+
+/// `text` with its ASCII letters in lower case.
+fn lower(text: StringView) -> String {
+    var out = String.create();
+    for (c in text.chars()) { out.appendChar(if (c.value >= 'A' && c.value <= 'Z') c.value + 32 else c.value); }
+    return out;
+}

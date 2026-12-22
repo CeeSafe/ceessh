@@ -49,7 +49,9 @@ extern "C" {
     const FILE_FLAG_FIRST_PIPE_INSTANCE: CULong;
     const PIPE_REJECT_REMOTE_CLIENTS: CULong;
     const AF_UNSPEC: i32;
+    const AF_INET: i32;
     const AF_INET6: i32;
+    const SD_SEND: i32;
     const SOCK_STREAM: i32;
     const AI_PASSIVE: i32;
     const NI_NUMERICHOST: i32;
@@ -145,6 +147,7 @@ extern "C" {
     fn closesocket(socket: usize) -> i32;
     fn bind(socket: usize, address: *sockaddr, length: i32) -> i32;
     fn listen(socket: usize, backlog: i32) -> i32;
+    fn connect(socket: usize, address: *sockaddr, length: i32) -> i32;
     fn accept(socket: usize, address: *mut sockaddr, length: *mut i32) -> usize;
     fn recv(socket: usize, into: *mut CChar, count: i32, flags: i32) -> i32;
     fn send(socket: usize, from: *CChar, count: i32, flags: i32) -> i32;
@@ -213,6 +216,11 @@ struct Owned {
     /// An event that stays set until it is reset.
     /// Safety: no name and no security attributes: null pointers.
     fn event() -> Owned => Owned { h: unsafe { CreateEventW(0 as *mut SECURITY_ATTRIBUTES, 1, 0, 0 as *u16) } };
+
+    /// Safety: the event is open.
+    fn reset(borrow this) {
+        unsafe { ResetEvent(this.h); }
+    }
 
     /// Lets a program that is started have it, or not.
     /// Safety: the handle is open.
@@ -302,7 +310,11 @@ struct Socket {
         }
     }
 
+    fn none() -> Socket => Socket { n: INVALID };
+
     fn isOpen(borrow this) -> bool => this.n != INVALID;
+
+    fn shut(borrow mut this) { this = Socket.none(); }
 
     /// Sets an integer option.
     /// Safety: the option's value is the four bytes given.
@@ -316,14 +328,21 @@ struct Socket {
     fn select(borrow this, event: borrow Owned, events: i32) -> bool =>
         unsafe { WSAEventSelect(this.n, event.h, events as CLong) } == 0;
 
-    /// Takes the events that came, and resets `event`.
+    /// Takes the events that came since the last call. Their event object stays set: reset it before asking any socket
+    /// that shares it, so that what comes in between sets it again.
     /// Safety: the system writes `WSANETWORKEVENTS`' 44 bytes into 48.
-    fn events(borrow this, event: borrow Owned) -> u32 {
+    fn events(borrow this) -> u32 {
         var room = [0u32; 12];
         unsafe {
-            WSAEnumNetworkEvents(this.n, event.h, borrow mut room[0] as *mut u32 as *mut WSANETWORKEVENTS);
+            WSAEnumNetworkEvents(this.n, 0 as *mut void, borrow mut room[0] as *mut u32 as *mut WSANETWORKEVENTS);
         }
         return room[0];
+    }
+
+    /// Says to the other side that no more comes.
+    /// Safety: the socket is open.
+    fn finish(borrow this) {
+        unsafe { shutdown(this.n, SD_SEND); }
     }
 
     /// Safety: the slice is that many writable bytes for the call.

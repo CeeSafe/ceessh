@@ -77,11 +77,11 @@ fn done(ok: bool) -> Result<void, SftpStatus> => if (ok) Ok() else Err(failure()
 
 /// A path of the protocol as a drive's: `C:` and the names under it, `.` and `..` resolved. Null for `/`, above the
 /// drives.
-struct Place {
+struct DrivePath {
     drive: u8;
     names: Vector<String>;
 
-    fn of(path: Slice<u8>) -> Result<Place?, SftpStatus> {
+    fn of(path: Slice<u8>) -> Result<DrivePath?, SftpStatus> {
         let text = StringView.fromUtf8(path) ?? { return Err(SftpStatus.NoSuchFile); };
         var names = Vector<String>.create();
         if (!text.startsWith("/") && !text.startsWith("\\")) {
@@ -98,7 +98,7 @@ struct Place {
         if (drive.length != 2 || drive.view()[1] != ':' || !isLetter(drive.view()[0])) {
             return Err(SftpStatus.NoSuchFile);
         }
-        return Ok(Some(Place { drive: drive.view()[0], names: names }));
+        return Ok(Some(DrivePath { drive: drive.view()[0], names: names }));
     }
 
     /// For the system: `\\?\C:\Users\me`, in which no name is special and none is too long.
@@ -155,7 +155,7 @@ fn step(names: borrow mut Vector<String>, path: StringView) -> Result<void, Sftp
 }
 
 /// A path that must be under a drive.
-fn placed(path: Slice<u8>) -> Result<Wide, SftpStatus> => match (Place.of(path)?) {
+fn placed(path: Slice<u8>) -> Result<Wide, SftpStatus> => match (DrivePath.of(path)?) {
     Some(p) => Ok(p.wide()),
     null => Err(SftpStatus.PermissionDenied),
 };
@@ -200,12 +200,12 @@ fn statOf(file: borrow Owned, link: bool) -> Result<SftpStat, SftpStatus> {
         group: 0,
         mode: mode,
         links: n[10],
-        accessed: seconds(n[3], n[4]),
-        modified: seconds(n[5], n[6]),
+        accessed: fileSeconds(n[3], n[4]),
+        modified: fileSeconds(n[5], n[6]),
     });
 }
 
-fn seconds(lower: u32, upper: u32) -> i64 =>
+fn fileSeconds(lower: u32, upper: u32) -> i64 =>
     truncate<i64>(((upper as u64 << 32) | lower as u64) / 10000000) - EPOCH;
 
 /// `FILETIME`.
@@ -361,7 +361,7 @@ impl SftpFiles for WindowsFiles {
     }
 
     fn stat(borrow this, path: Slice<u8>, follow: bool) -> Result<SftpStat, SftpStatus> {
-        let place = Place.of(path)? ?? {
+        let place = DrivePath.of(path)? ?? {
             return Ok(SftpStat { size: 0, user: 0, group: 0, mode: 0o040755, links: 1, accessed: 0, modified: 0 });
         };
         return statOf(openNamed(place.wide(), FILE_READ_ATTRIBUTES, follow)?, !follow);
@@ -397,10 +397,10 @@ impl SftpFiles for WindowsFiles {
         return Ok();
     }
 
-    /// Safety: `WIN32_FIND_DATAW` is 592 bytes, with a name of up to 260 units at 44.
+    /// Safety: it takes nothing.
     fn list(borrow this, path: Slice<u8>) -> Result<Vector<Vector<u8>>, SftpStatus> {
         var out = Vector<Vector<u8>>.create();
-        let place = Place.of(path)? ?? {
+        let place = DrivePath.of(path)? ?? {
             let drives = low(unsafe { GetLogicalDrives() });
             for (i in 0u32..26) {
                 if (((drives >> i) & 1) != 0) {
@@ -412,32 +412,12 @@ impl SftpFiles for WindowsFiles {
             }
             return Ok(out);
         };
-        var pattern = place.text("\\\\?\\", "\\");
-        if (!pattern.view().endsWith("\\")) { pattern.append("\\"); }
-        pattern.append("*");
-        var room = [0u32; 148];
-        let into = borrow mut room[0] as *mut u32 as *mut WIN32_FIND_DATAW;
-        let find = unsafe { FindFirstFileW(Wide.of(pattern.view()).ptr(), into) };
-        if (find as usize == INVALID) {
-            return Err(failure());
+        let names = namesIn(place.text("\\\\?\\", "\\").view()) ?? { return Err(failure()); };
+        for (n in names.view()) {
+            var bytes = Vector<u8>.create();
+            bytes.extend(n.view().bytes());
+            out.push(bytes);
         }
-        loop {
-            var units = Vector<u16>.create();
-            for (i in 0usize..260) {
-                let word = room[11 + i / 2];
-                units.push(if (i % 2 == 0) truncate<u16>(word) else truncate<u16>(word >> 16));
-            }
-            let name = textOf(units.view());
-            if (name.view() != "." && name.view() != "..") {
-                var bytes = Vector<u8>.create();
-                bytes.extend(name.view().bytes());
-                out.push(bytes);
-            }
-            if (unsafe { FindNextFileW(find, into) } == 0) {
-                break;
-            }
-        }
-        unsafe { FindClose(find); }
         return Ok(out);
     }
 
@@ -466,7 +446,7 @@ impl SftpFiles for WindowsFiles {
 
     /// Links are left as they are, as Windows' own OpenSSH leaves them.
     fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> {
-        var place = Place.of(path)? ?? {
+        var place = DrivePath.of(path)? ?? {
             var root = Vector<u8>.create();
             root.push('/');
             return Ok(root);
@@ -504,7 +484,7 @@ impl SftpFiles for WindowsFiles {
         let said = StringView.fromUtf8(target) ?? { return Err(SftpStatus.NoSuchFile); };
         var text = String.create();
         if (said.startsWith("/")) {
-            let place = Place.of(target)? ?? { return Err(SftpStatus.Failure); };
+            let place = DrivePath.of(target)? ?? { return Err(SftpStatus.Failure); };
             text = place.text("", "\\");
         } else {
             for (c in said.bytes()) { text.appendUtf8([if (c == '/') '\\' else c][..]); }
@@ -579,4 +559,33 @@ impl SftpFiles for WindowsFiles {
         for (c in home.bytes()) { out.push(if (c == '\\') '/' else c); }
         return Some(out);
     }
+}
+
+/// The names of what is in a folder, without `.` and `..`; null, with the system's error to ask for, if it cannot be read.
+/// Safety: `WIN32_FIND_DATAW` is 592 bytes, with a name of up to 260 units at 44.
+fn namesIn(folder: StringView) -> Vector<String>? {
+    var pattern = String.from(folder);
+    if (!pattern.view().endsWith("\\")) { pattern.append("\\"); }
+    pattern.append("*");
+    var room = [0u32; 148];
+    let into = borrow mut room[0] as *mut u32 as *mut WIN32_FIND_DATAW;
+    let find = unsafe { FindFirstFileW(Wide.of(pattern.view()).ptr(), into) };
+    if (find as usize == INVALID) {
+        return null;
+    }
+    var out = Vector<String>.create();
+    loop {
+        var units = Vector<u16>.create();
+        for (i in 0usize..260) {
+            let word = room[11 + i / 2];
+            units.push(if (i % 2 == 0) truncate<u16>(word) else truncate<u16>(word >> 16));
+        }
+        let name = textOf(units.view());
+        if (name.view() != "." && name.view() != "..") { out.push(name); }
+        if (unsafe { FindNextFileW(find, into) } == 0) {
+            break;
+        }
+    }
+    unsafe { FindClose(find); }
+    return Some(out);
 }

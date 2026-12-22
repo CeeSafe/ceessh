@@ -3,7 +3,8 @@
 import ceessh;
 
 const USAGE: StringView = """
-    usage: ceesshd [-Ddeit] [-f config] [-h host_key] [-o option] [-p port]
+    usage: ceesshd [-46DdeiqTtV] [-c certificate] [-f config] [-g seconds] [-h host_key]
+                   [-o option] [-p port]
            ceesshd -K file      make an Ed25519 host key in file and file.pub
            ceesshd -I           add the service (-U removes it)
            ceesshd -S [-R] [-d directory]
@@ -12,17 +13,20 @@ const USAGE: StringView = """
       -e  log to standard error (it does; the service's log is in C:\\ProgramData\\ssh\\logs)
       -d  serve one connection, without a new process, then end
       -i  serve the connection on standard input, a socket
-      -t  check the configuration and the host keys, and end
+      -t  check the configuration and the host keys, and end (-T also shows it)
+      -q  log nothing
     """;
 
 struct Options {
-    config: Config;
-    configFile: String;
+    source: ConfigSource;
+    configFile: String?;
     once: bool;
     onStreams: bool;
     test: bool;
-    /// The arguments as given, for the processes that serve connections.
-    given: Vector<String>;
+    show: bool;
+    quiet: bool;
+    /// For the processes that serve connections.
+    passed: Vector<String>;
 }
 
 fn die(text: StringView) -> never {
@@ -55,86 +59,98 @@ fn main() {
 }
 
 /// Everything after the command line's first word. `stop`, if not null, is an event that ends the listener.
+/// Safety: the log's level is set before there is another thread.
 fn runListener(stop: *mut void) -> bool {
     if (!startSockets()) {
         logLine("no sockets");
         return false;
     }
     var o = Options {
-        config: Config.defaults(),
-        configFile: String.create(),
+        source: ConfigSource.create(),
+        configFile: null,
         once: false,
         onStreams: false,
         test: false,
-        given: Vector<String>.create(),
+        show: false,
+        quiet: false,
+        passed: Vector<String>.create(),
     };
     readArguments(mut o);
-    if (o.configFile.length == 0) {
-        // The file Windows' own OpenSSH reads, if it is there.
-        let usual = dataPath("sshd_config");
-        if (exists(usual.view())) { o.configFile = usual; }
-    }
-    if (o.configFile.length > 0) {
-        if (!mayGoBy(o.configFile.view())) {
-            logLine("the configuration cannot be trusted");
-            return false;
-        }
-        let text = readText(o.configFile.view()) ?? {
-            var line = String.create();
-            line.format($"{o.configFile}: cannot be read");
-            logLine(line.view());
-            return false;
-        };
-        match (o.config.read(text.view())) {
-            Ok() => {}
-            Err(e) => {
-                var line = String.create();
-                line.format($"{o.configFile} line {e.line}: {e.message}");
-                logLine(line.view());
-                return false;
-            }
-        }
-    }
-    let usualKeys = o.config.hostKeyFiles.length == 0;
-    if (usualKeys) {
-        o.config.hostKeyFiles.push(dataPath("ssh_host_ed25519_key"));
-        o.config.hostKeyFiles.push(dataPath("ssh_host_ecdsa_key"));
-    }
-    o.config.finish();
-    let keys = loadKeys(o.config, usualKeys);
-    if (keys.length == 0) {
-        logLine("no host key can be used");
+    if (!readFiles(mut o)) {
         return false;
     }
+    let config = match (configFor(o.source, null)) {
+        Ok(c) => c,
+        Err(e) => {
+            logAt(LOG_ERROR, e.text().view());
+            return false;
+        }
+    };
+    unsafe { LOG_LEVEL = if (o.quiet) 0 else logLevel(config.text("loglevel") ?? "INFO") ?? LOG_INFO; }
+    let keys = loadKeys(config);
+    if (keys.count() == 0) {
+        logAt(LOG_ERROR, "no host key can be used");
+        return false;
+    }
+    if (o.show) { Console.write(config.show()); }
+    if (!o.onStreams) { noteMissing(config); }
     if (o.test) {
         return true;
     }
     if (o.onStreams) {
-        serve(o.config, keys, standardSocket());
+        let given = standardSocket();
+        Process.exit(serve(o.source, config, keys, given.socket, given.passed));
+    }
+    return listenAndServe(o, config, keys, stop);
+}
+
+/// Adds the configuration's file, and the files it includes: without `-f`, the one Windows' own OpenSSH reads, if it is
+/// there.
+fn readFiles(o: borrow mut Options) -> bool {
+    let path = match (borrow o.configFile) {
+        Some(p) => p.clone(),
+        null => dataPath("sshd_config"),
+    };
+    if (path.view() == "none" || (o.configFile.isNull() && !exists(path.view()))) {
         return true;
     }
-    return listenAndServe(o, keys, stop);
+    match (o.source.addFile(SystemFiles {}, path.view())) {
+        Ok() => { return true; }
+        Err(e) => {
+            logAt(LOG_ERROR, e.text().view());
+            return false;
+        }
+    }
+}
+
+struct Given {
+    socket: Socket;
+    passed: Owned;
 }
 
 /// The socket that the listener describes on standard input (`startApart`).
 /// Safety: 628 aligned bytes, `WSAPROTOCOL_INFOW`'s size, which the listener's `WSADuplicateSocketW` filled for this
-/// process.
-fn standardSocket() -> Socket {
-    var room = [0u32; 157];
-    var bytes = [0u8; 628];
+/// process, and the number of a handle that this process inherited.
+fn standardSocket() -> Given {
+    var room = [0u32; 160];
+    var bytes = [0u8; 640];
     var have: usize = 0;
-    while (have < 628) {
+    while (have < 640) {
         let n = readSome(mut bytes[have..]);
         if (n == 0) {
             die("-i is for the listener to start this program for a connection");
         }
         have += n;
     }
-    for (i in 0usize..157) {
+    for (i in 0usize..160) {
         room[i] = bytes[..].readLE<u32>(4 * i);
     }
     let info = borrow mut room[0] as *mut u32 as *mut WSAPROTOCOL_INFOW;
-    return Socket { n: unsafe { WSASocketW(-1, -1, -1, info, 0, WSA_FLAG_OVERLAPPED) } };
+    let passed = Owned { h: truncate<usize>(room[158] as u64) as *mut void };
+    return Given {
+        socket: Socket { n: unsafe { WSASocketW(-1, -1, -1, info, 0, WSA_FLAG_OVERLAPPED) } },
+        passed: passed,
+    };
 }
 
 fn readArguments(o: borrow mut Options) {
@@ -148,25 +164,37 @@ fn readArguments(o: borrow mut Options) {
         if (a == "-W") {
             continue;
         }
-        o.given.push(String.from(a));
         // Options with a value: `-p22` or `-p 22`. Others may stand together: `-De`.
         var at: usize = 1;
         while (at < a.length) {
             let c = a[at];
             at += 1;
             match (c) {
-                'D' | 'e' => {}
+                'D' | 'e' | 'r' => {}
                 'd' => { o.once = true; }
                 'i' => { o.onStreams = true; }
+                'q' => {
+                    o.quiet = true;
+                    o.passed.push(String.from("-q"));
+                }
                 't' => { o.test = true; }
-                'f' | 'h' | 'o' | 'p' | 'K' => {
+                'T' => {
+                    o.test = true;
+                    o.show = true;
+                }
+                'V' => {
+                    Console.writeLine(SOFTWARE);
+                    Process.exit(0);
+                }
+                '4' => { takeOption(mut o, "AddressFamily inet"); }
+                '6' => { takeOption(mut o, "AddressFamily inet6"); }
+                'c' | 'f' | 'g' | 'h' | 'o' | 'p' | 'K' => {
                     var value = a[at..];
                     if (value.length == 0) {
                         value = Process.argument(i) ?? { usage(); };
                         i += 1;
-                        o.given.push(String.from(value));
                     }
-                    takeOption(mut o, c, value);
+                    takeValue(mut o, c, value);
                     at = a.length;
                 }
                 _ => { usage(); }
@@ -175,29 +203,37 @@ fn readArguments(o: borrow mut Options) {
     }
 }
 
-fn takeOption(o: borrow mut Options, letter: u8, value: StringView) {
-    var line = String.create();
+fn takeValue(o: borrow mut Options, letter: u8, value: StringView) {
     match (letter) {
         'f' => {
-            o.configFile = String.from(value);
-            return;
+            o.configFile = Some(String.from(value));
+            o.passed.push(String.from("-f"));
+            o.passed.push(String.from(value));
         }
         'K' => { makeKey(value); }
-        'p' => { line.append("Port "); }
-        // Quoted: a path here often has blanks.
-        'h' => { line.append("HostKey \""); }
-        _ => {}
-    }
-    line.append(value);
-    if (letter == 'h') { line.append("\""); }
-    match (o.config.line(line.view())) {
-        Ok() => {}
-        Err(message) => {
-            var text = String.create();
-            text.format($"command line: {message}");
-            die(text.view());
+        'o' => { takeOption(o, value); }
+        _ => {
+            // Quoted: a path here often has blanks.
+            var line = String.from(match (letter) {
+                'h' => "HostKey \"",
+                'c' => "HostCertificate \"",
+                'g' => "LoginGraceTime \"",
+                _ => "Port \"",
+            });
+            line.append(value);
+            line.append("\"");
+            takeOption(o, line.view());
         }
     }
+}
+
+fn takeOption(o: borrow mut Options, line: StringView) {
+    match (o.source.addOption(line)) {
+        Ok() => {}
+        Err(e) => { die(e.text().view()); }
+    }
+    o.passed.push(String.from("-o"));
+    o.passed.push(String.from(line));
 }
 
 @header("windows.h")
@@ -252,66 +288,43 @@ fn makeKey(path: StringView) -> never {
     Process.exit(0);
 }
 
-/// The host keys that can be used, one for each type. The usual files need not all be there; the ones the configuration
-/// names should.
-fn loadKeys(config: borrow Config, usual: bool) -> Vector<HostKey> {
-    var keys = Vector<HostKey>.create();
-    let me = ownToken();
-    let sid = match (borrow me) {
-        Some(t) => tokenUser(t) ?? String.create(),
-        null => String.create(),
-    };
-    for (path in config.hostKeyFiles.view()) {
-        var line = String.create();
-        if (!exists(path.view())) {
-            if (usual) { continue; }
-            line.format($"no host key at {path}");
-            logLine(line.view());
-            continue;
-        }
-        if (config.strictModes && !onlyTrusted(path.view(), sid.view(), true)) {
-            line.format($"{path} can be read by others: not used");
-            logLine(line.view());
-            continue;
-        }
-        let text = readText(path.view()) ?? { continue; };
-        match (HostKey.fromFile(text.view().bytes())) {
-            Ok(k) => {
-                var known = false;
-                for (have in keys.view()) {
-                    if (have.algorithm() == k.algorithm()) { known = true; }
-                }
-                if (!known) { keys.push(k); }
-            }
-            Err(e) => {
-                let why = match (e) {
-                    KeyFileError.Encrypted => "has a passphrase",
-                    KeyFileError.Unsupported => "is of a type that is not supported",
-                    _ => "is not an OpenSSH private key",
-                };
-                line.format($"{path} {why}: not used");
-                logLine(line.view());
-            }
-        }
-    }
-    return keys;
+/// A connection being served.
+struct Child {
+    process: Owned;
+    /// Set when the user has logged in.
+    passed: Owned;
+    source: Address?;
 }
 
 /// Listens where the configuration says, and gives each connection a process of its own.
 /// Safety: the sockets and events are this process's own, but for `stop`, which outlives it.
-fn listenAndServe(options: Options, keys: Vector<HostKey>, stop: *mut void) -> bool {
+fn listenAndServe(options: Options, settings: Config, hostKeys: HostKeys, stop: *mut void) -> bool {
     var o = options;
-    var listeners = Vector<Socket>.create();
-    for (port in o.config.ports.view()) {
-        if (o.config.listen.length == 0) {
-            listenAt(null, port, mut listeners);
+    let config = settings;
+    let keys = hostKeys;
+    var gate = match (Gate.of(config)) {
+        Ok(g) => g,
+        Err(word) => {
+            logFile("PerSourcePenalties", word.view());
+            return false;
         }
-        for (address in o.config.listen.view()) {
-            listenAt(Some(address.view()), port, mut listeners);
+    };
+    var listeners = Vector<Socket>.create();
+    let family = familyOf(config);
+    for (port in config.ports().view()) {
+        if (config.words("listenaddress").length == 0) {
+            listenAt(null, port, family, mut listeners);
+        }
+        for (address in config.words("listenaddress")) {
+            let own = portOf(address.view());
+            // An address with a port of its own is listened on once.
+            if (own.port.isNull() || port == config.ports()[0]) {
+                listenAt(Some(own.host), own.port ?? port, family, mut listeners);
+            }
         }
     }
     if (listeners.length == 0) {
-        logLine("cannot listen on any address");
+        logAt(LOG_ERROR, "cannot listen on any address");
         return false;
     }
     let ready = Owned.event();
@@ -320,7 +333,7 @@ fn listenAndServe(options: Options, keys: Vector<HostKey>, stop: *mut void) -> b
     }
     var line = String.create();
     quoted(mut line, programPath().view());
-    for (a in o.given.view()) {
+    for (a in o.passed.view()) {
         line.append(" ");
         quoted(mut line, a.view());
     }
@@ -330,39 +343,82 @@ fn listenAndServe(options: Options, keys: Vector<HostKey>, stop: *mut void) -> b
     if (!stop.isNull()) {
         handles.push(stop);
     }
+    var children = Vector<Child>.create();
     loop {
         waitAny(handles, INFINITE);
         if (!stop.isNull() && unsafe { WaitForSingleObject(stop, 0) } == 0) {
             return true;
         }
+        ready.reset();
+        for (l in listeners.view()) { let _ = l.events(); }
         for (l in listeners.view()) {
-            let _ = l.events(ready);
             loop {
                 let client = Socket { n: unsafe { accept(l.n, 0 as *mut sockaddr, 0 as *mut i32) } };
                 if (!client.isOpen()) {
                     break;
                 }
                 if (o.once) {
-                    serve(o.config, keys, client);
+                    serve(o.source, config, keys, client, Owned.none());
                     return true;
                 }
-                serveApart(line.view(), client);
+                reap(mut children, mut gate);
+                let from = Endpoint.of(client, true);
+                let source = gate.sourceOf(from.host.view());
+                var waiting: u32 = 0;
+                var same: u32 = 0;
+                for (c in children.view()) {
+                    if (!isSet(c.passed)) {
+                        waiting += 1;
+                        if (source.isSome() && c.source == source) { same += 1; }
+                    }
+                }
+                match (gate.refusal(source.asBorrow(), from.host.view(), waiting, same, ticks())) {
+                    Some(why) => {
+                        var text = String.create();
+                        text.format($"refused a connection from {from.host} port {from.port}: {why}");
+                        logAt(LOG_VERBOSE, text.view());
+                        let _ = client.write("Not allowed at this time\r\n".bytes());
+                        continue;
+                    }
+                    null => {}
+                }
+                client.select(Owned.none(), 0);
+                let passed = Owned.event();
+                match (startApart(line.view(), client, passed)) {
+                    Some(p) => { children.push(Child { process: p, passed: passed, source: source }); }
+                    null => { logAt(LOG_ERROR, "a connection's process cannot be started"); }
+                }
             }
         }
     }
 }
 
-/// Starts this program again for one connection, and hands it the socket.
-fn serveApart(line: StringView, client: Socket) {
-    client.select(Owned.none(), 0);
-    if (!startApart(line, client)) {
-        logLine("a connection's process cannot be started");
+/// Lets go of the connections that have ended, and punishes the sources of those that ended badly.
+/// Safety: the process's handle is open.
+fn reap(children: borrow mut Vector<Child>, gate: borrow mut Gate) {
+    var i: usize = 0;
+    while (i < children.length) {
+        if (!isSet(children[i].process)) {
+            i += 1;
+            continue;
+        }
+        let c = children.swapRemove(i);
+        var code: CULong = 0;
+        unsafe { GetExitCodeProcess(c.process.h, borrow mut code as *mut CULong); }
+        match (c.source) {
+            Some(s) => {
+                // The system ends a program that crashed with a number of its own.
+                let n = if (low(code) > 255) END_CRASH else truncate<i32>(low(code));
+                gate.punish(s, n, ticks());
+            }
+            null => {}
+        }
     }
 }
 
 /// Adds a listening socket for each address that `host` (or every address, for null) and `port` stand for.
 /// Safety: the hints are zeroed bytes of `ADDRINFOW`'s size and alignment; the list is C's until it is freed.
-fn listenAt(host: StringView?, port: u16, listeners: borrow mut Vector<Socket>) {
+fn listenAt(host: StringView?, port: u16, family: i32, listeners: borrow mut Vector<Socket>) {
     let service = Wide.of(port.toString().view());
     let shown = host ?? "*";
     let name = Wide.of((host ?? "").trim());
@@ -371,7 +427,7 @@ fn listenAt(host: StringView?, port: u16, listeners: borrow mut Vector<Socket>) 
     var found = 0 as *mut ADDRINFOW;
     unsafe {
         let h = Ptr.toBorrowMut(hints);
-        h.ai_family = AF_UNSPEC;
+        h.ai_family = family;
         h.ai_socktype = SOCK_STREAM;
         h.ai_flags = AI_PASSIVE;
         let node = if (host.isNull()) 0 as *u16 else name.ptr();

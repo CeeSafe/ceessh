@@ -333,7 +333,8 @@ struct Session {
 
 /// How a session's program is started.
 struct Start<region r> {
-    account: borrow(r) Account;
+    /// Whose account and grant it runs with.
+    login: borrow(r) Login;
     program: borrow(r) Program;
     client: borrow(r) Endpoint;
     server: borrow(r) Endpoint;
@@ -437,6 +438,20 @@ fn environmentBlock(session: borrow Session, start: borrow Start) -> Vector<u16>
             setVariable(mut set, session.names[i].view(), session.values[i].view());
         }
     }
+    let config = borrow start.login.config;
+    let account = start.login.account.asBorrow()!;
+    if (config.text("permituserenvironment") != Some("no")) {
+        for (e in start.login.held.asBorrow()!.environment.view()) { setPermitted(mut set, config, e.view()); }
+        let path = account.expand(".ssh/environment");
+        let own = match (borrow path) {
+            Some(p) => account.readOwn(p.view(), config.flag("strictmodes")),
+            null => null,
+        };
+        let text = own ?? String.create();
+        for (line in text.view().split("\n")) {
+            if (!line.startsWith("#")) { setPermitted(mut set, config, line.trim()); }
+        }
+    }
     let c = start.client;
     let s = start.server;
     var text = String.create();
@@ -448,8 +463,16 @@ fn environmentBlock(session: borrow Session, start: borrow Start) -> Vector<u16>
     if (session.isTerminal()) {
         setVariable(mut set, "TERM", session.terminalName.view());
     }
+    for (e in config.words("setenv")) {
+        let halves = e.view().splitOnce("=")!;
+        setVariable(mut set, halves.left, halves.right);
+    }
     var block = 0 as *mut void;
-    let made = unsafe { CreateEnvironmentBlock(borrow mut block as *mut *mut void, start.account.token.h, 0) };
+    let made = unsafe { CreateEnvironmentBlock(
+        borrow mut block as *mut *mut void,
+        start.login.account.asBorrow()!.token.h,
+        0,
+    ) };
     if (made == 0) {
         return null;
     }
@@ -482,7 +505,19 @@ fn environmentBlock(session: borrow Session, start: borrow Start) -> Vector<u16>
     return Some(out);
 }
 
+fn setPermitted(set: borrow mut Vector<String>, config: borrow Config, line: StringView) {
+    let halves = line.splitOnce("=") ?? { return; };
+    if (config.permitsVariable(halves.left)) { setVariable(set, halves.left, halves.right); }
+}
+
+/// A later value takes the place of an earlier one.
 fn setVariable(set: borrow mut Vector<String>, name: StringView, value: StringView) {
+    for (i in 0..set.length) {
+        if ((set[i].view().splitOnce("=")!).left.equalsIgnoreAsciiCase(name)) {
+            set.remove(i);
+            break;
+        }
+    }
     var line = String.from(name);
     line.append("=");
     line.append(value);
@@ -569,7 +604,7 @@ fn launch(
     var started = Started { process: none, thread: none, processId: 0, threadId: 0 };
     let wideFile = Wide.of(file);
     var wideLine = Wide.of(line);
-    let home = Wide.of(start.account.home.view());
+    let home = Wide.of(start.login.account.asBorrow()!.home.view());
     let quiet = if (streams) low(CREATE_NO_WINDOW) else 0;
     let flags =
         (low(CREATE_UNICODE_ENVIRONMENT) | low(EXTENDED_STARTUPINFO_PRESENT) | low(CREATE_SUSPENDED) | quiet) as CULong;
@@ -579,10 +614,11 @@ fn launch(
     let from = borrow mut startup as *mut Startup as *mut STARTUPINFOW;
     let into = borrow mut started as *mut Started as *mut PROCESS_INFORMATION;
     let inherit = if (streams) 1 else 0;
-    let made = unsafe { if (start.account.same) CreateProcessW(
+    let made = unsafe { if (start.login.account.asBorrow()!.same) CreateProcessW(
         wideFile.ptr(), lineAt, nobody, nobody, inherit, flags, block, home.ptr(), from, into,
     ) else CreateProcessAsUserW(
-        start.account.token.h, wideFile.ptr(), lineAt, nobody, nobody, inherit, flags, block, home.ptr(), from, into,
+        start.login.account.asBorrow()!
+            .token.h, wideFile.ptr(), lineAt, nobody, nobody, inherit, flags, block, home.ptr(), from, into,
     ) };
     let why = lastError();
     if (made == 0) {
@@ -603,11 +639,11 @@ fn launch(
     return true;
 }
 
-/// Starts this program's `line` for a connection. Its standard input is a pipe on which it finds what the system needs to
+/// Starts this program's `line` for a connection, which sets `passed` at the login; its process. Its standard input is a pipe on which it finds what the system needs to
 /// know the socket by in the new process, and its standard error is this one's.
 /// Safety: every pointer is to memory that lives past the call it is given to, with the size it is given with; the
-/// handles named are inherited copies, and this process's own stay its own.
-fn startApart(line: StringView, client: borrow Socket) -> bool {
+/// handles named are inherited copies, and this process's own stay its own. A handle's value fits 32 bits (Windows says so).
+fn startApart(line: StringView, client: borrow Socket, passed: borrow Owned) -> Owned? {
     var reader = 0 as *mut void;
     var writer = 0 as *mut void;
     let nobody = 0 as *mut SECURITY_ATTRIBUTES;
@@ -618,8 +654,9 @@ fn startApart(line: StringView, client: borrow Socket) -> bool {
         4096,
     ) };
     if (piped == 0) {
-        return false;
+        return null;
     }
+    passed.inherited(true);
     let input = Owned { h: reader };
     let tell = Owned { h: writer };
     input.inherited(true);
@@ -629,10 +666,10 @@ fn startApart(line: StringView, client: borrow Socket) -> bool {
         unsafe { SetHandleInformation(errors, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); }
     }
     let none = 0 as *mut void;
-    var inherited = [input.h, errors];
-    let count: usize = if (hasLog) 16 else 8;
+    var inherited = [input.h, passed.h, errors];
+    let count: usize = if (hasLog) 24 else 16;
     let at = borrow mut inherited[0] as *mut *mut void as *mut void;
-    var list = Attribute.of(0x20002, at, count) ?? { return false; };
+    var list = Attribute.of(0x20002, at, count) ?? { return null; };
     var startup = Startup.of(list.ptr(), input.h, none, if (hasLog) errors else none);
     var started = Started { process: none, thread: none, processId: 0, threadId: 0 };
     let file = Wide.of(programPath().view());
@@ -644,19 +681,22 @@ fn startApart(line: StringView, client: borrow Socket) -> bool {
         borrow mut started as *mut Started as *mut PROCESS_INFORMATION,
     ) };
     if (made == 0) {
-        return false;
+        return null;
     }
     let process = Owned { h: started.process };
     let thread = Owned { h: started.thread };
-    var info = [0u32; 157];
+    // The socket's description, and after it the event's handle, which has the same number there.
+    var info = [0u32; 160];
     let into = borrow mut info[0] as *mut u32 as *mut WSAPROTOCOL_INFOW;
+    info[158] = truncate<u32>(passed.h as usize);
     var moved: CULong = 0;
     let told = unsafe { WSADuplicateSocketW(client.n, started.processId as CULong, into) == 0 &&
         WriteFile(
-            tell.h, borrow info[0] as *u32 as *void, 628, borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+            tell.h, borrow info[0] as *u32 as *void, 640, borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
         ) != 0 };
     if (!told) {
         unsafe { TerminateProcess(process.h, 255); }
     }
-    return told && thread.isOpen();
+    passed.inherited(false);
+    return if (told && thread.isOpen()) Some(process) else null;
 }

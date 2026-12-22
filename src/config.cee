@@ -766,6 +766,12 @@ impl Config {
         return good;
     }
 
+    /// Whether a user's own files may set the variable `name` for their sessions (`PermitUserEnvironment`).
+    public fn permitsVariable(borrow this, name: StringView) -> bool {
+        let v = this.text("permituserenvironment") ?? "no";
+        return name.length > 0 && v != "no" && (v == "yes" || matchList(v, name) == Listed.Yes);
+    }
+
     /// Whether the client may set the environment variable `name`.
     public fn acceptsVariable(borrow this, name: StringView) -> bool {
         for (p in this.words("acceptenv")) {

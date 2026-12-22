@@ -9,16 +9,6 @@
 
 import ceessh;
 
-/// How a connection ended, as the listener reads it from the monitor's exit status.
-const END_GOOD: i32 = 0;
-const END_NO_LOGIN: i32 = 1;
-const END_TOO_LATE: i32 = 3;
-const END_CRASH: i32 = 4;
-const END_FAILED_LOGIN: i32 = 5;
-const END_REFUSED: i32 = 6;
-const END_NO_SUCH_USER: i32 = 7;
-
-/// How an attempt to log in went.
 const LOGIN_FAILED: u8 = 0;
 /// A key, without its signature, that would do.
 const LOGIN_WOULD: u8 = 1;

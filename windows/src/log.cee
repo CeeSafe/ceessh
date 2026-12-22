@@ -1,8 +1,20 @@
 // The log: lines on standard error, which a service's is a file.
 
+const LOG_ERROR: u32 = 2;
+const LOG_INFO: u32 = 3;
+const LOG_VERBOSE: u32 = 4;
+
+/// One thread writes this, before there is another.
+static mut LOG_LEVEL: u32 = LOG_INFO;
+
+fn logLine(text: StringView) { logAt(LOG_INFO, text); }
+
 /// One line, with the process it is about.
 /// Safety: the bytes are readable for the call; a line that cannot be written is lost.
-fn logLine(text: StringView) {
+fn logAt(level: u32, text: StringView) {
+    if (level > unsafe { LOG_LEVEL }) {
+        return;
+    }
     let pid = low(unsafe { GetCurrentProcessId() });
     var line = String.create();
     line.format($"ceesshd[{pid}]: {text}\r\n");
@@ -13,4 +25,10 @@ fn logLine(text: StringView) {
             borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
         );
     }
+}
+
+fn logFile(path: StringView, what: StringView) {
+    var line = String.create();
+    line.format($"{path}: {what}");
+    logAt(LOG_ERROR, line.view());
 }

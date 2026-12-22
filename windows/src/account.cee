@@ -29,6 +29,9 @@ extern "C" {
     const TOKEN_DUPLICATE: CULong;
     const MAXIMUM_ALLOWED: CULong;
     const ERROR_ALREADY_EXISTS: CULong;
+    const ERROR_LOGON_FAILURE: CULong;
+    const LOGON32_LOGON_NETWORK: CULong;
+    const LOGON32_PROVIDER_DEFAULT: CULong;
     @cvalue("sizeof(TOKEN_SOURCE)")
     const TOKEN_SOURCE_SIZE: usize = 16;
     @cvalue("sizeof(QUOTA_LIMITS)")
@@ -43,6 +46,14 @@ extern "C" {
         revision: CULong,
         descriptor: *mut *mut void,
         size: *mut CULong,
+    ) -> i32;
+    fn LogonUserW(
+        user: *u16,
+        domain: *u16,
+        password: *u16,
+        kind: CULong,
+        provider: CULong,
+        token: *mut *mut void,
     ) -> i32;
     fn OpenProcessToken(process: *mut void, access: CULong, token: *mut *mut void) -> i32;
     fn GetUserNameW(into: *mut u16, count: *mut CULong) -> i32;
@@ -132,72 +143,19 @@ struct Account {
         };
     }
 
-    /// Whether the configuration lets this account log in at all. `PermitRootLogin` is about the administrators here.
-    fn allowed(borrow this, config: borrow Config) -> bool {
-        if (this.administrator && !this.same && config.rootLogin == RootLogin.No) {
-            return false;
-        }
-        return config.admits(this.name.view());
-    }
-
-    /// What the key `blob` may do here; null if it may not log in. When this program serves every user, the keys of an
-    /// administrator are in a file that only administrators can change: a program of theirs without their rights could
-    /// otherwise give itself them.
-    fn grant(borrow this, config: borrow Config, blob: Slice<u8>) -> Grant? {
-        if (!config.publicKeys) {
-            return null;
-        }
-        if (this.administrator && !this.same) {
-            let path = dataPath("administrators_authorized_keys");
-            if (!safeFile(path.view(), "", config.strictModes)) {
-                return null;
-            }
-            let text = readText(path.view()) ?? { return null; };
-            return this.permit(config, findKey(text.view(), blob));
-        }
-        for (pattern in config.authorizedKeysFiles.view()) {
-            let path = this.expand(pattern.view()) ?? { continue; };
-            let text = this.readOwn(path.view(), config.strictModes) ?? { continue; };
-            match (findKey(text.view(), blob)) {
-                Some(g) => { return this.permit(config, Some(g)); }
-                null => {}
-            }
-        }
-        return null;
-    }
-
-    fn permit(borrow this, config: borrow Config, grant: Grant?) -> Grant? {
-        let g = grant ?? { return null; };
-        if (this.administrator && config.rootLogin == RootLogin.ForcedCommandsOnly && g.command.length == 0) {
-            return null;
-        }
-        return Some(g);
-    }
-
-    /// `%h`, `%u` and `%%` in a path, which is under the home directory unless it is absolute.
+    /// `%h`, `%u`, `%U` and `%%` in a path, which is under the home directory unless it is absolute.
     fn expand(borrow this, pattern: StringView) -> String? {
-        var out = String.create();
-        if (!pattern.startsWith("/") && !pattern.startsWith("%h") && !pattern.startsWith("\\") &&
-            !(pattern.length > 1 && pattern[1] == ':')) {
-            out.append(this.home.view());
-            out.append("\\");
+        let path = expandTokens(expandData(pattern).view(), [
+            Token { letter: 'h', value: this.home.view() },
+            Token { letter: 'u', value: this.name.view() },
+            Token { letter: 'U', value: this.sid.view() },
+        ][..]) ?? { return null; };
+        if (isWhole(path.view())) {
+            return path;
         }
-        var rest = pattern;
-        loop {
-            let halves = rest.splitOnce("%") ?? { break; };
-            out.append(halves.left);
-            if (halves.right.length == 0) {
-                return null;
-            }
-            match (halves.right[0]) {
-                'h' => { out.append(this.home.view()); }
-                'u' => { out.append(this.name.view()); }
-                '%' => { out.append("%"); }
-                _ => { return null; }
-            }
-            rest = halves.right[1..];
-        }
-        out.append(rest);
+        var out = this.home.clone();
+        out.append("\\");
+        out.append(path.view());
         return out;
     }
 
@@ -332,6 +290,74 @@ fn isAdministrator(token: borrow Owned) -> bool {
     return false;
 }
 
+/// A user or a group as the system names it.
+struct FullName {
+    domain: String;
+    name: String;
+}
+
+/// Safety: `sid` is a live one; the buffers' sizes are given, in UTF-16 units.
+unsafe fn nameOf(sid: *mut void) -> FullName? {
+    let ask = nameCall() ?? { return null; };
+    var name = [0u16; 256];
+    var domain = [0u16; 256];
+    var nameSize: CULong = 256;
+    var domainSize: CULong = 256;
+    var kind = 0i32;
+    let known = ask(
+        0 as *u16, sid, borrow mut name[0] as *mut u16, borrow mut nameSize as *mut CULong,
+        borrow mut domain[0] as *mut u16, borrow mut domainSize as *mut CULong, borrow mut kind as *mut i32,
+    );
+    return if (known == 0) null else Some(FullName { domain: textOf(domain[..]), name: textOf(name[..]) });
+}
+
+/// The names of the groups in a token, in lower case: `domain\\staff`, and plain ones for this computer's own.
+/// Safety: as `isAdministrator`.
+fn groupsOf(token: borrow Owned) -> Vector<String> {
+    var out = Vector<String>.create();
+    let room = tokenInformation(token, 2) ?? { return out; };
+    let here = Environment.variable("COMPUTERNAME") ?? "";
+    for (i in 0..truncate<u32>(room[0]) as usize) {
+        let sid = truncate<usize>(room[1 + 2 * i]) as *mut void;
+        // Its name is another in other languages, and the configuration's this one.
+        if (unsafe { sidText(sid) }.view() == ADMINISTRATORS_SID) { out.push(String.from("administrators")); }
+        let g = unsafe { nameOf(sid) } ?? { continue; };
+        let d = g.domain.view();
+        var full = String.create();
+        if (d.length > 0 && !d.equalsIgnoreAsciiCase(here) && !d.equalsIgnoreAsciiCase("BUILTIN") &&
+            !d.equalsIgnoreAsciiCase("NT AUTHORITY")) {
+            full.append(d);
+            full.append("\\");
+        }
+        full.append(g.name.view());
+        out.push(lower(full.view()));
+    }
+    return out;
+}
+
+/// Whether the system takes the password for the user of `token`: that very account, whatever name it was asked for by.
+/// Safety: `TOKEN_USER` as in `tokenUser`; the texts live through the call, which writes one handle.
+fn passwordRight(token: borrow Owned, password: StringView, why: borrow mut String) -> bool {
+    let room = tokenInformation(token, 1) ?? { return false; };
+    let who = unsafe { nameOf(truncate<usize>(room[0]) as *mut void) } ?? { return false; };
+    let user = Wide.of(who.name.view());
+    let domain = Wide.of(who.domain.view());
+    var secret = Wide.of(password);
+    var made = 0 as *mut void;
+    let good = unsafe { LogonUserW(
+        user.ptr(), domain.ptr(), secret.ptr(), LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT,
+        borrow mut made as *mut *mut void,
+    ) } != 0;
+    let code = lastError();
+    for (i in 0..secret.units.length) { secret.units[i] = 0; }
+    if (good) {
+        unsafe { CloseHandle(made); }
+    } else if (code != low(ERROR_LOGON_FAILURE)) {
+        why.format($"the system says {code}");
+    }
+    return good;
+}
+
 /// Whether only the system, the administrators and `sid` can change the file at `path`; and, for `secret`, read it.
 /// Safety: the lists are in the descriptor the call allocates, which is freed after the last use.
 fn onlyTrusted(path: StringView, sid: StringView, secret: bool) -> bool {
@@ -427,19 +453,7 @@ fn makeDataFolder() -> bool {
 
 /// A whole small text file; null if it cannot be read or is not UTF-8.
 fn readText(path: StringView) -> String? {
-    let Ok(var file) = File.open(path) else { return null; };
-    var bytes = Vector<u8>.create();
-    var chunk = [0u8; 4096];
-    loop {
-        let Ok(n) = file.read(mut chunk[..]) else { return null; };
-        if (n == 0) {
-            break;
-        }
-        bytes.extend(chunk[..n]);
-        if (bytes.length > 1024 * 1024) {
-            return null;
-        }
-    }
+    let bytes = readBytes(path) ?? { return null; };
     return match (String.fromUtf8(bytes)) {
         Ok(t) => Some(t),
         Err(_) => null,

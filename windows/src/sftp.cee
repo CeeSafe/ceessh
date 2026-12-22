@@ -2,33 +2,60 @@
 
 import ceessh;
 
+/// `ceesshd -S` and its options. The log is standard error's, which the client's `sftp` shows: nothing but errors, unless
+/// `-l` asks for more.
+/// Safety: the log's level is set by the one thread there is.
 fn serveSftp() -> never {
-    var readOnly = false;
+    var limits = SftpLimits.none();
+    var level = LOG_ERROR;
     var i: usize = 2;
     while (i < Process.argumentCount()) {
         let option = Process.argument(i) ?? { usage(); };
         i += 1;
-        if (option == "-R") {
-            readOnly = true;
+        if (option == "-R" || option == "-e") {
+            if (option == "-R") { limits.readOnly = true; }
             continue;
         }
         let value = Process.argument(i) ?? { usage(); };
         i += 1;
         match (option) {
             "-d" => {
-                let to = Wide.of(if (value == "%d") Environment.variable("USERPROFILE") ?? "" else value);
-                if (!setDirectory(to)) { die("the start directory cannot be opened"); }
+                let me = Environment.variable("USERPROFILE") ?? "";
+                let user = Environment.variable("USERNAME") ?? "";
+                let folder = expandTokens(value, [
+                    Token { letter: 'd', value: me },
+                    Token { letter: 'u', value: user },
+                ][..]) ?? { usage(); };
+                if (!setDirectory(Wide.of(folder.view()))) { die("the start directory cannot be opened"); }
             }
-            // OpenSSH's logging options, and a mask that Windows has no use for.
-            "-f" | "-l" | "-u" => {}
+            "-l" => { level = logLevel(value) ?? { usage(); }; }
+            "-p" => { limits.allowed = String.from(value); }
+            "-P" => { limits.denied = String.from(value); }
+            "-Q" => {
+                for (name in sftpRequests().split(",")) { Console.writeLine(name); }
+                Process.exit(0);
+            }
+            // The system log's part, and a mask, which Windows has no use for.
+            "-f" | "-u" => {}
             _ => { usage(); }
         }
     }
-    var server = SftpServer.create(WindowsFiles {}, readOnly);
+    for (list in [limits.allowed.view(), limits.denied.view()]) {
+        for (name in list.split(",")) {
+            var known = name.length == 0;
+            for (n in sftpRequests().split(",")) { known = known || n == name; }
+            if (!known) { die("a request for -p or -P is not known"); }
+        }
+    }
+    unsafe { LOG_LEVEL = level; }
+    limits.notes = level >= LOG_INFO;
+    var server = SftpServer.create(WindowsFiles {}, limits);
     var chunk = Vector<u8>.create();
     chunk.resize(256 * 1024, 0);
     loop {
-        match (server.turn()) {
+        let turn = server.turn();
+        for (n in server.takeNotes().view()) { logLine(n.view()); }
+        match (turn) {
             SftpTurn.Broken => { Process.exit(1); }
             SftpTurn.Answered => { if (server.replies().length < 256 * 1024) { continue; } }
             SftpTurn.Waiting => {}
@@ -42,6 +69,8 @@ fn serveSftp() -> never {
         }
         let n = readSome(mut chunk[..]);
         if (n == 0) {
+            server.closeAll();
+            for (note in server.takeNotes().view()) { logLine(note.view()); }
             Process.exit(0);
         }
         server.receive(chunk[..n]);

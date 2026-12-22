@@ -1,0 +1,215 @@
+// Forwarded TCP connections: sockets that the client's channels lead to, and doors at which connections for it arrive.
+// All of them set the connection's one event, for the system waits for no more than 64.
+
+import ceessh;
+
+@header("stdlib.h")
+extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut void;
+    fn free(memory: *mut void);
+}
+
+/// A forwarded connection's channel.
+struct Forward {
+    /// Closed until the place is reached, or the client takes the channel.
+    socket: Socket;
+    open: bool;
+    /// Whether the socket may have more to read, and may take more; until it says otherwise.
+    readable: bool;
+    writable: bool;
+    pending: Vector<u8>;
+    /// The client sends no more; and we have said so to the other side.
+    inputDone: bool;
+    shut: bool;
+    /// The other side sends no more, and we have said so to the client.
+    outputDone: bool;
+
+    fn of(socket: Socket, open: bool) -> Forward => Forward {
+        socket: socket,
+        open: open,
+        readable: true,
+        writable: true,
+        pending: Vector<u8>.create(),
+        inputDone: false,
+        shut: false,
+        outputDone: false,
+    };
+
+    /// Writes what the socket takes of the client's bytes; how many are done with.
+    fn drain(borrow mut this) -> usize {
+        var used: usize = 0;
+        while (used < this.pending.length && this.writable && !this.shut) {
+            match (this.socket.write(this.pending[used..])) {
+                Transfer.Moved(n) => { used += n; }
+                Transfer.Later => { this.writable = false; }
+                Transfer.Failed => { this.shut = true; } // it takes no more: what comes is dropped
+            }
+        }
+        if (this.shut) { used = this.pending.length; }
+        let left = this.pending.length - used;
+        this.pending.copyWithin(used, 0, left);
+        this.pending.truncate(left);
+        return used;
+    }
+}
+
+/// A listening socket for the client.
+struct Door {
+    socket: Socket;
+    /// The address and port that the client asked for, which its channels name.
+    host: String;
+    port: u16;
+}
+
+const NETWORK_EVENTS: i32 = 0x23; // FD_READ, FD_WRITE and FD_CLOSE
+
+/// A connection being made by a thread of its own, since finding a name may take long.
+struct Reaching {
+    id: u32;
+    thread: Owned;
+    task: *mut ReachTask;
+
+    /// Safety: the task is the thread's until it has ended. One that has not keeps its memory: the process ends soon.
+    drop {
+        if (!isSet(this.thread)) {
+            return;
+        }
+        unsafe {
+            let n = Ptr.toBorrow(this.task).result;
+            if (n != INVALID) { closesocket(n); }
+            free(this.task as *mut void);
+        }
+    }
+
+    /// Starts connecting to `port` of `host`; null if that cannot be done.
+    /// Safety: zeroed memory is a good task, and nothing but the thread uses it until the thread ends.
+    fn start(id: u32, host: StringView, port: u16, family: i32) -> Reaching? {
+        let name = Wide.of(host);
+        if (name.units.length > 1024) {
+            return null;
+        }
+        let number = Wide.of(port.toString().view());
+        let task = unsafe { calloc(1, REACH_TASK_SIZE) } as *mut ReachTask;
+        if (task.isNull()) {
+            return null;
+        }
+        unsafe {
+            let t = Ptr.toBorrowMut(task);
+            for (i in 0..name.units.length) { t.host[i] = name.units[i]; }
+            for (i in 0..number.units.length) { t.port[i] = number.units[i]; }
+            t.family = family;
+            t.result = INVALID;
+        }
+        let thread = Owned { h: unsafe { startThread(reach, task as *mut void) } };
+        if (!thread.isOpen()) {
+            unsafe { free(task as *mut void); }
+            return null;
+        }
+        return Some(Reaching { id: id, thread: thread, task: task });
+    }
+
+    /// The socket, once the thread has ended; not open if no address took the connection.
+    /// Safety: as `start`; the socket goes to the caller alone.
+    fn take(borrow mut this) -> Socket {
+        let t = unsafe { Ptr.toBorrowMut(this.task) };
+        let n = t.result;
+        t.result = INVALID;
+        return Socket { n: n };
+    }
+}
+
+@repr(C)
+struct ReachTask {
+    host: [u16; 1024];
+    port: [u16; 8];
+    family: i32;
+    result: usize;
+}
+
+const REACH_TASK_SIZE: usize = 2080;
+
+/// Connects to the first address that takes it.
+/// Safety: the task is this thread's alone; the hints are zeroed bytes of `ADDRINFOW`'s size; the list is C's until it is
+/// freed.
+@callback
+fn reach(argument: *mut void) -> CULong {
+    var room = [0u64; 6];
+    let hints = borrow mut room[0] as *mut u64 as *mut ADDRINFOW;
+    var found = 0 as *mut ADDRINFOW;
+    unsafe {
+        let t = Ptr.toBorrowMut(argument as *mut ReachTask);
+        let h = Ptr.toBorrowMut(hints);
+        h.ai_family = t.family;
+        h.ai_socktype = SOCK_STREAM;
+        if (GetAddrInfoW(
+            borrow t.host[0] as *u16,
+            borrow t.port[0] as *u16,
+            hints,
+            borrow mut found as *mut *mut ADDRINFOW,
+        ) != 0) {
+            return 0;
+        }
+        var at = found;
+        while (!at.isNull() && t.result == INVALID) {
+            let a = Ptr.toBorrow(at);
+            let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
+            if (n != INVALID) {
+                if (connect(n, a.ai_addr, truncate<i32>(a.ai_addrlen)) == 0) { t.result = n; } else { closesocket(n); }
+            }
+            at = a.ai_next;
+        }
+        FreeAddrInfoW(found);
+    }
+    return 0;
+}
+
+fn familyOf(config: borrow Config) -> i32 => match (config.text("addressfamily") ?? "any") {
+    "inet" => AF_INET,
+    "inet6" => AF_INET6,
+    _ => AF_UNSPEC,
+};
+
+/// Sockets that listen on `port` at every address of `host`, or at all of this machine's for null; with 0 for the port,
+/// all on the one that the system gives the first. None if any address refuses.
+/// Safety: as `listenAt`; the port stands in both kinds of address at the same place, in network order.
+fn openDoors(host: StringView?, port: u16, family: i32) -> Vector<Socket> {
+    var out = Vector<Socket>.create();
+    let name = Wide.of(host ?? "");
+    let service = Wide.of("0");
+    var room = [0u64; 6];
+    let hints = borrow mut room[0] as *mut u64 as *mut ADDRINFOW;
+    var found = 0 as *mut ADDRINFOW;
+    var chosen = port;
+    unsafe {
+        let h = Ptr.toBorrowMut(hints);
+        h.ai_family = family;
+        h.ai_socktype = SOCK_STREAM;
+        h.ai_flags = AI_PASSIVE;
+        let node = if (host.isNull()) 0 as *u16 else name.ptr();
+        if (GetAddrInfoW(node, service.ptr(), hints, borrow mut found as *mut *mut ADDRINFOW) != 0) {
+            return out;
+        }
+        var at = found;
+        while (!at.isNull()) {
+            let a = Ptr.toBorrow(at);
+            at = a.ai_next;
+            let s = Socket { n: socket(a.ai_family, a.ai_socktype, a.ai_protocol) };
+            if (!s.isOpen()) {
+                continue; // this system has no addresses of the family
+            }
+            s.setOption(SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+            if (a.ai_family == AF_INET6) { s.setOption(IPPROTO_IPV6, IPV6_V6ONLY, 1); }
+            let bytes = a.ai_addr as *mut u8;
+            bytes.add(2).write(truncate<u8>(chosen >> 8));
+            bytes.add(3).write(truncate<u8>(chosen));
+            if (bind(s.n, a.ai_addr, truncate<i32>(a.ai_addrlen)) != 0 || listen(s.n, 128) != 0) {
+                out.clear();
+                break;
+            }
+            if (chosen == 0) { chosen = Endpoint.of(s, false).port.view().parseInt<u16>() ?? 0; }
+            out.push(s);
+        }
+        FreeAddrInfoW(found);
+    }
+    return out;
+}
