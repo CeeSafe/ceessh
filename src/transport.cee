@@ -98,6 +98,7 @@ struct Transport {
     strict: bool;
     clientTakesExtensions: bool;
     packetsSeen: u64;
+    rekeyBytes: u64;
 
     drop { wipeBytes(this.secret.viewMut()); }
 
@@ -128,6 +129,7 @@ struct Transport {
             strict: false,
             clientTakesExtensions: false,
             packetsSeen: 0,
+            rekeyBytes: REKEY_BYTES,
         };
         t.output.extend(t.serverLine.view());
         t.output.extend("\r\n".bytes());
@@ -192,7 +194,7 @@ struct Transport {
     /// Starts a key exchange when the present keys have been used enough.
     fn rekeyIfDue(borrow mut this) -> Result<void, SshError> {
         if (this.phase == KexPhase.Idle &&
-            (this.incoming.bytes > REKEY_BYTES || this.outgoing.bytes > REKEY_BYTES ||
+            (this.incoming.bytes > this.rekeyBytes || this.outgoing.bytes > this.rekeyBytes ||
                 this.incoming.packets > REKEY_PACKETS || this.outgoing.packets > REKEY_PACKETS)) {
             return this.offer();
         }
@@ -466,7 +468,11 @@ struct Transport {
         m.push(MSG_EXT_INFO);
         m.pushBE(2u32);
         Wire.string(mut m, "server-sig-algs".bytes());
-        Wire.string(mut m, signatureAlgorithms().bytes());
+        var plain = Vector<String>.create();
+        for (n in this.algorithms.userKeys.view()) {
+            if (!isCertificate(n.view())) { plain.push(n.clone()); }
+        }
+        Wire.string(mut m, joinNames(plain.view()).view().bytes());
         Wire.string(mut m, "ping@openssh.com".bytes());
         Wire.string(mut m, "0".bytes());
         return this.outgoing.seal(m.view(), mut this.output);

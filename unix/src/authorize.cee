@@ -1,0 +1,371 @@
+// Who may log in: the monitor's part, which decides by the configuration's files and commands.
+
+import ceessh;
+
+/// One attempt to log in, by one user from one client.
+struct Login {
+    config: Config;
+    peer: Peer;
+    account: Account?;
+}
+
+impl Login {
+    /// Safety: as `Endpoint.of`.
+    fn begin(source: borrow ConfigSource, user: StringView, client: borrow Endpoint, here: borrow Endpoint) -> Login? {
+        let account = Account.named(user);
+        let Ok(before) = Config.from(source, null) else { return null; };
+        let peer = Peer {
+            user: String.from(user),
+            known: account.isSome(),
+            groups: match (borrow account) {
+                Some(a) => a.groups(),
+                null => Vector<String>.create(),
+            },
+            host: if (before.flag("usedns")) hostName(client.host.view()) else client.host.clone(),
+            address: client.host.clone(),
+            localAddress: here.host.clone(),
+            localPort: here.port.view().parseInt<u16>() ?? 0,
+        };
+        match (Config.from(source, Some(borrow peer))) {
+            Ok(c) => { return Login { config: c, peer: peer, account: account }; }
+            Err(e) => {
+                logAt(LOG_ERROR, e.text().view());
+                return null;
+            }
+        }
+    }
+
+    /// Whether the configuration, and who this process runs as, let this user log in at all.
+    fn allowed(borrow this) -> bool {
+        let a = this.account.asBorrow() ?? { return false; };
+        let me = effectiveUser();
+        if (me != 0 && me != a.user) {
+            return false; // only root can become someone else
+        }
+        if (a.user == 0 && this.config.text("permitrootlogin") == Some("no")) {
+            return false;
+        }
+        return this.config.admits(this.peer);
+    }
+
+    /// Whether `grant` may be used by this user, whose name may be root's.
+    fn suits(borrow this, grant: borrow Grant) -> bool {
+        let a = this.account.asBorrow()!;
+        return a.user != 0 || this.config.text("permitrootlogin") != Some("forced-commands-only") ||
+            grant.command.length > 0 || this.config.text("forcecommand").isSome();
+    }
+
+    /// What the key or certificate `blob` may do here; null, with the reason in `why`, if it may not log in.
+    fn grant(borrow this, algorithm: StringView, blob: Slice<u8>, why: borrow mut String) -> Grant? {
+        if (!this.allowed()) {
+            why = String.from(
+                if (this.account.isNull()) "no such user" else "the configuration does not let this user in",
+            );
+            return null;
+        }
+        let c = borrow this.config;
+        if (!c.flag("pubkeyauthentication") || !holdsText(c.words("pubkeyacceptedalgorithms"), algorithm)) {
+            return null;
+        }
+        let offer = Offer.of(blob) ?? {
+            why = String.from("a certificate that is not good");
+            return null;
+        };
+        if (!this.strong(offer, mut why) || this.revoked(offer, mut why)) {
+            return null;
+        }
+        let g = this.byAuthority(offer, mut why) ?? this.byFiles(offer, mut why) ?? this.byCommand(offer, mut why) ??
+            { return null; };
+        return if (this.suits(g)) Some(g) else null;
+    }
+
+    fn strong(borrow this, offer: borrow Offer, why: borrow mut String) -> bool {
+        let least = this.config.number("requiredrsasize");
+        var good = (rsaBits(offer.key.view()) ?? least) >= least;
+        match (borrow offer.certificate) {
+            Some(c) => {
+                good = good && (rsaBits(c.authority.view()) ?? least) >= least;
+                if (!holdsText(this.config.words("casignaturealgorithms"), c.signature.view())) {
+                    why = String.from("a certificate signed with an algorithm that is not allowed");
+                    return false;
+                }
+            }
+            null => {}
+        }
+        if (!good) { why = String.from("an RSA key that is too short"); }
+        return good;
+    }
+
+    /// Whether `RevokedKeys` names it. A list that cannot be read revokes everything.
+    fn revoked(borrow this, offer: borrow Offer, why: borrow mut String) -> bool {
+        let path = this.config.text("revokedkeys") ?? { return false; };
+        let bad = match (readBytes(path)) {
+            Some(list) => isRevoked(list.view(), offer),
+            null => {
+                logFile(path, "the list of revoked keys cannot be read, so no key is taken");
+                true
+            }
+        };
+        if (bad) { why = String.from("it has been revoked"); }
+        return bad;
+    }
+
+    /// By a certificate of `TrustedUserCAKeys`.
+    fn byAuthority(borrow this, offer: borrow Offer, why: borrow mut String) -> Grant? {
+        let path = this.config.text("trustedusercakeys")?;
+        let certificate = offer.certificate.asBorrow()?;
+        let authorities = readText(path) ?? {
+            logFile(path, "cannot be read");
+            return null;
+        };
+        let a = this.account.asBorrow()!;
+        let now = realSeconds();
+        let file = this.config.text("authorizedprincipalsfile");
+        let command = this.config.text("authorizedprincipalscommand");
+        if (file.isNull() && command.isNull()) {
+            return grantFromAuthority(authorities.view(), null, offer, this.peer, now, why);
+        }
+        match (file) {
+            Some(pattern) => {
+                let where = accountPath(a, pattern) ?? { return null; };
+                match (a.readOwn(where.view(), this.config.flag("strictmodes"))) {
+                    Some(names) => {
+                        let g = grantFromAuthority(authorities.view(), Some(names.view()), offer, this.peer, now, why);
+                        if (g.isSome()) { return g; }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        let line = command ?? { return null; };
+        let names = this.listOf(line, "authorizedprincipalscommanduser", offer) ?? { return null; };
+        return grantFromAuthority(authorities.view(), Some(names.view()), offer, this.peer, now, why);
+    }
+
+    /// By the user's `authorized_keys`.
+    fn byFiles(borrow this, offer: borrow Offer, why: borrow mut String) -> Grant? {
+        let a = this.account.asBorrow()!;
+        for (pattern in this.config.words("authorizedkeysfile")) {
+            if (pattern.view() == "none") {
+                continue;
+            }
+            let path = accountPath(a, pattern.view()) ?? { continue; };
+            let text = a.readOwn(path.view(), this.config.flag("strictmodes")) ?? { continue; };
+            match (grantFromKeys(text.view(), offer, this.peer, realSeconds(), why)) {
+                Some(g) => { return Some(g); }
+                null => {}
+            }
+        }
+        return null;
+    }
+
+    fn byCommand(borrow this, offer: borrow Offer, why: borrow mut String) -> Grant? {
+        let line = this.config.text("authorizedkeyscommand")?;
+        let text = this.listOf(line, "authorizedkeyscommanduser", offer)?;
+        return grantFromKeys(text.view(), offer, this.peer, realSeconds(), why);
+    }
+
+    /// What a command of the configuration writes, run as the user that the keyword `who` names, which must be given.
+    fn listOf(borrow this, line: StringView, who: StringView, offer: borrow Offer) -> String? {
+        let name = this.config.text(who) ?? {
+            logAt(LOG_ERROR, "a command for keys has no user to run as: not run");
+            return null;
+        };
+        let a = this.account.asBorrow()!;
+        let runner = Account.named(name) ?? {
+            logAt(LOG_ERROR, "the user of a command for keys does not exist: not run");
+            return null;
+        };
+        let plain = Base64.encode(offer.key.view(), true);
+        let print = fingerprint(offer.key.view());
+        var id = String.create();
+        id.appendNumber(a.user);
+        var serial = String.create();
+        var keyId = String.create();
+        var authority = String.create();
+        var authorityPrint = String.create();
+        var authorityKind = String.create();
+        match (borrow offer.certificate) {
+            Some(c) => {
+                serial.appendNumber(c.serial);
+                keyId = c.id.clone();
+                authority = Base64.encode(c.authority.view(), true);
+                authorityPrint = fingerprint(c.authority.view());
+                authorityKind = String.from(blobType(c.authority.view()) ?? "");
+            }
+            null => {}
+        }
+        let words = commandWords(line, [
+            Token { letter: 'h', value: a.home.view() },
+            Token { letter: 'u', value: a.name.view() },
+            Token { letter: 'U', value: id.view() },
+            Token { letter: 't', value: blobType(offer.key.view()) ?? "" },
+            Token { letter: 'k', value: plain.view() },
+            Token { letter: 'f', value: print.view() },
+            Token { letter: 's', value: serial.view() },
+            Token { letter: 'i', value: keyId.view() },
+            Token { letter: 'K', value: authority.view() },
+            Token { letter: 'F', value: authorityPrint.view() },
+            Token { letter: 'T', value: authorityKind.view() },
+        ][..]) ?? {
+            logAt(LOG_ERROR, "a command for keys has a token that is not known: not run");
+            return null;
+        };
+        return outputOf(words.view(), runner);
+    }
+}
+
+fn holdsText(list: Slice<String>, text: StringView) -> bool {
+    for (t in list) {
+        if (t.view() == text) { return true; }
+    }
+    return false;
+}
+
+/// Runs a command as `account`, for ten seconds at most, and gives what it writes; null if it fails. Nobody but root may
+/// be able to change its file.
+/// Safety: as `startProgram`: the child uses only what was made before `fork`.
+fn outputOf(words: Slice<String>, account: borrow Account) -> String? {
+    let file = words[0].view();
+    let real = resolvePath(file) ?? {
+        logFile(file, "there is no such command");
+        return null;
+    };
+    if (!file.startsWith("/") || !onlyRootChanges(real.view())) {
+        logFile(file, "not run: others than root can change it, or its path is not absolute");
+        return null;
+    }
+    var arguments = CTexts.create();
+    for (w in words) { arguments.add(w.view()); }
+    var environment = CTexts.create();
+    environment.set("PATH", DEFAULT_PATH);
+    environment.set("USER", account.name.view());
+    environment.set("LOGNAME", account.name.view());
+    environment.set("HOME", account.home.view());
+    let path = CText.of(real.view());
+    let nothing = CText.of("/dev/null");
+    let argv = arguments.ptr();
+    let envp = environment.ptr();
+    let out = makePipe() ?? { return null; };
+    let pid = unsafe { fork() };
+    if (pid < 0) {
+        return null;
+    }
+    if (pid == 0) {
+        if (!account.become()) {
+            unsafe { leave(126); }
+        }
+        unsafe {
+            setsid();
+            let none = open(nothing.ptr(), O_RDWR);
+            dup2(none, 0);
+            // The pipe's end must wait for room, as programs expect.
+            fcntl(out.writer.n, F_SETFL, 0i32);
+            dup2(out.writer.n, 1);
+            dup2(none, 2);
+            signal(SIGPIPE, 0 as extern "C" fn(i32));
+            execve(path.ptr(), argv, envp);
+            leave(127);
+        }
+    }
+    var ends = out;
+    ends.writer.shut();
+    var text = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    let deadline = monotonicMillis() + 10000;
+    var good = true;
+    loop {
+        match (ends.reader.read(mut chunk[..])) {
+            Transfer.Moved(0) => { break; }
+            Transfer.Moved(n) => {
+                text.extend(chunk[..n]);
+                if (text.length > 1024 * 1024) { good = false; }
+            }
+            Transfer.Failed => { good = false; }
+            Transfer.Later => {
+                let now = monotonicMillis();
+                if (now >= deadline) {
+                    good = false;
+                } else {
+                    var one = Vector<PollEntry>.create();
+                    one.push(PollEntry { fd: ends.reader.n, events: truncate<i16>(POLLIN), ready: 0 });
+                    waitFor(mut one, saturatingTruncate<i32>(deadline - now));
+                }
+            }
+        }
+        if (!good) {
+            unsafe { kill(-pid, SIGKILL); }
+            break;
+        }
+    }
+    var status = 0i32;
+    unsafe { waitpid(pid, borrow mut status as *mut i32, 0); }
+    if (!good || status != 0) {
+        logFile(file, "the command failed");
+        return null;
+    }
+    return match (String.fromUtf8(text)) {
+        Ok(t) => Some(t),
+        Err(_) => null,
+    };
+}
+
+/// Whether only root can change what `path` (resolved) names, or put another in its place.
+fn onlyRootChanges(path: StringView) -> bool {
+    var at = path;
+    loop {
+        let Ok(s) = File.status(at) else { return false; };
+        if (s.user != 0 || (s.permissions & 0o022) != 0) {
+            return false;
+        }
+        if (at == "/") {
+            return true;
+        }
+        let slash = at.lastIndexOf("/") ?? { return false; };
+        at = if (slash == 0) "/" else at[..slash];
+    }
+}
+
+/// The name of the address `host`, if that name's own addresses hold it; otherwise the address.
+/// Safety: the address goes from C's list to C's function with its length, and the names into buffers whose lengths are
+/// given; the lists are C's until they are freed.
+fn hostName(host: StringView) -> String {
+    let numeric = CText.of(host);
+    var room = [0u64; 6];
+    let hints = borrow mut room[0] as *mut u64 as *mut addrinfo;
+    var found = 0 as *mut addrinfo;
+    var name = [0u8; 1025];
+    let nameAt = borrow mut name[0] as *mut u8 as *mut CChar;
+    unsafe {
+        Ptr.toBorrowMut(hints).ai_flags = AI_NUMERICHOST;
+        Ptr.toBorrowMut(hints).ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(numeric.ptr(), 0 as *CChar, hints, borrow mut found as *mut *mut addrinfo) != 0) {
+            return String.from(host);
+        }
+        let a = Ptr.toBorrow(found);
+        let failed = getnameinfo(a.ai_addr, a.ai_addrlen, nameAt, 1025, 0 as *mut CChar, 0, NI_NAMEREQD) != 0;
+        freeaddrinfo(found);
+        if (failed) {
+            return String.from(host);
+        }
+        // A name is only what its own server says; the addresses it stands for must hold this one.
+        Ptr.toBorrowMut(hints).ai_flags = 0;
+        if (getaddrinfo(nameAt, 0 as *CChar, hints, borrow mut found as *mut *mut addrinfo) != 0) {
+            return String.from(host);
+        }
+        var good = false;
+        var at = found;
+        while (!at.isNull()) {
+            let b = Ptr.toBorrow(at);
+            var text = [0u8; 256];
+            let textAt = borrow mut text[0] as *mut u8 as *mut CChar;
+            if (getnameinfo(b.ai_addr, b.ai_addrlen, textAt, 256, 0 as *mut CChar, 0, NI_NUMERICHOST) == 0) {
+                good = good || copyText(textAt).view() == host;
+            }
+            at = b.ai_next;
+        }
+        freeaddrinfo(found);
+        return if (good) copyText(nameAt) else String.from(host);
+    }
+}

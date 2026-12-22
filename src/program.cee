@@ -11,7 +11,7 @@ public struct Program {
 
 /// The program for a session whose client asked for `asked` (null for a shell).
 public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?) -> Program {
-    let forced = if (config.forceCommand.length > 0) config.forceCommand.view() else grant.command.view();
+    let forced = config.text("forcecommand") ?? grant.command.view();
     if (forced.length == 0) {
         return programOf(asked, null);
     }
@@ -41,10 +41,57 @@ fn programOf(command: String?, replaced: String?) -> Program {
 
 /// The program for a `subsystem` request; null if there is no such subsystem.
 public fn subsystemCommand(config: borrow Config, name: StringView) -> String? {
-    for (known in config.subsystems.view()) {
-        if (known.name.view() == name) {
-            return Some(known.command.clone());
+    for (known in config.words("subsystem")) {
+        let halves = known.view().splitOnce(" ")!;
+        if (halves.left == name) {
+            return Some(String.from(halves.right));
         }
     }
     return null;
+}
+
+/// A letter after `%` in a value of the configuration, and what it stands for.
+public struct Token<region r> {
+    public letter: u8;
+    public value: StringView<r>;
+}
+
+/// `text` with its `%` tokens replaced; null for one that `tokens` does not have.
+public fn expandTokens(text: StringView, tokens: Slice<Token>) -> String? {
+    var out = String.create();
+    var rest = text;
+    loop {
+        let halves = rest.splitOnce("%") ?? { break; };
+        out.append(halves.left);
+        if (halves.right.length == 0) {
+            return null;
+        }
+        let letter = halves.right[0];
+        var found = letter == '%';
+        if (found) { out.append("%"); }
+        for (t in tokens) {
+            if (t.letter == letter) {
+                out.append(t.value);
+                found = true;
+            }
+        }
+        if (!found) {
+            return null;
+        }
+        rest = halves.right[1..];
+    }
+    out.append(rest);
+    return out;
+}
+
+/// The words of a command that is run without a shell (`AuthorizedKeysCommand`), with their tokens replaced.
+public fn commandWords(command: StringView, tokens: Slice<Token>) -> Vector<String>? {
+    var words = Vector<String>.create();
+    if (splitWords(command, mut words).isErr()) {
+        return null;
+    }
+    for (i in 0..words.length) {
+        words[i] = expandTokens(words[i].view(), tokens) ?? { return null; };
+    }
+    return words;
 }

@@ -32,63 +32,26 @@ struct Account {
         };
     }
 
-    /// Whether the configuration, and who this process runs as, let this account log in at all.
-    fn allowed(borrow this, config: borrow Config) -> bool {
-        let me = effectiveUser();
-        if (me != 0 && me != this.user) {
-            return false; // only root can become someone else
-        }
-        if (this.user == 0 && config.rootLogin == RootLogin.No) {
-            return false;
-        }
-        return config.admits(this.name.view());
-    }
-
-    /// What the key `blob` may do here, by this account's `authorized_keys`; null if it may not log in.
-    fn grant(borrow this, config: borrow Config, blob: Slice<u8>) -> Grant? {
-        if (!config.publicKeys) {
-            return null;
-        }
-        for (pattern in config.authorizedKeysFiles.view()) {
-            let path = this.expand(pattern.view()) ?? { continue; };
-            let text = this.readOwn(path.view(), config.strictModes) ?? { continue; };
-            match (findKey(text.view(), blob)) {
-                Some(g) => {
-                    if (this.user == 0 && config.rootLogin == RootLogin.ForcedCommandsOnly && g.command.length == 0) {
-                        continue;
-                    }
-                    return Some(g);
-                }
-                null => {}
+    /// The names of its groups.
+    /// Safety: the arrays' room is given in entries; `getgrgid`'s record is copied at once.
+    fn groups(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        var ids = Vector<u32>.create();
+        ids.resize(1024, 0);
+        var count: i32 = 1024;
+        let name = CText.of(this.name.view());
+        if (cfg("target.linux")) {
+            let at = ids.viewMut().ptr;
+            if (unsafe { getgrouplist(name.ptr(), this.group, at, borrow mut count as *mut i32) } < 0) {
+                return out;
             }
+        } else {
+            count = 0; // the other systems' call comes with their port
         }
-        return null;
-    }
-
-    /// `%h`, `%u`, `%U` and `%%` in a path, which is under the home directory unless it is absolute.
-    fn expand(borrow this, pattern: StringView) -> String? {
-        var out = String.create();
-        if (!pattern.startsWith("/") && !pattern.startsWith("%h")) {
-            out.append(this.home.view());
-            out.append("/");
+        for (i in 0usize..saturatingTruncate<usize>(count)) {
+            let g = unsafe { getgrgid(ids[i]) };
+            if (!g.isNull()) { out.push(unsafe { copyText(Ptr.toBorrow(g).gr_name) }); }
         }
-        var rest = pattern;
-        loop {
-            let halves = rest.splitOnce("%") ?? { break; };
-            out.append(halves.left);
-            if (halves.right.length == 0) {
-                return null;
-            }
-            match (halves.right[0]) {
-                'h' => { out.append(this.home.view()); }
-                'u' => { out.append(this.name.view()); }
-                'U' => { out.appendNumber(this.user); }
-                '%' => { out.append("%"); }
-                _ => { return null; }
-            }
-            rest = halves.right[1..];
-        }
-        out.append(rest);
         return out;
     }
 
@@ -187,6 +150,22 @@ struct Account {
         // It must not be possible to go back.
         return this.user == 0 || (unsafe { seteuid(0) } != 0 && effectiveUser() == this.user);
     }
+}
+
+/// The path a pattern of the configuration stands for, for this account: `%h`, `%u`, `%U` and `%%`; under the home
+/// directory unless it is absolute.
+fn accountPath(account: borrow Account, pattern: StringView) -> String? {
+    var id = String.create();
+    id.appendNumber(account.user);
+    let path = expandTokens(pattern, [
+        Token { letter: 'h', value: account.home.view() },
+        Token { letter: 'u', value: account.name.view() },
+        Token { letter: 'U', value: id.view() },
+    ][..]) ?? { return null; };
+    if (path.view().startsWith("/")) {
+        return path;
+    }
+    return under(account.home.view(), path.view());
 }
 
 /// Who this process acts as.

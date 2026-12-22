@@ -1,0 +1,686 @@
+// The network process: the protocol, between the client's socket and the programs' descriptors. It runs without rights
+// and without files, so what a client could do to it ends here; for all else it asks the monitor or the user's process.
+
+import ceessh;
+
+/// How much may wait to be sent before the programs' output is left where it is.
+const MAX_OUTPUT: usize = 512 * 1024;
+
+/// A channel's program, as this process sees it.
+struct Session {
+    terminal: bool;
+    /// Programs run once a session (RFC 4254 §6.5).
+    started: bool;
+    /// How it ended, by `waitpid`.
+    ended: i32?;
+    /// The terminal, both ways; or the pipe to the program, with those from it.
+    input: Fd;
+    output: Fd;
+    errors: Fd;
+    /// Input kept for a program that is not reading; the channel's window bounds it.
+    pending: Vector<u8>;
+    inputDone: bool;
+    reported: bool;
+
+    fn create() -> Session => Session {
+        terminal: false,
+        started: false,
+        ended: null,
+        input: Fd { n: -1 },
+        output: Fd { n: -1 },
+        errors: Fd { n: -1 },
+        pending: Vector<u8>.create(),
+        inputDone: false,
+        reported: false,
+    };
+
+    /// Whether everything the program wrote has been read.
+    fn drained(borrow this) -> bool => !this.output.isOpen() && !this.errors.isOpen();
+}
+
+struct Connection {
+    server: Server;
+    socket: Fd;
+    /// The same, or another descriptor for what goes to the client.
+    output: Fd;
+    /// The client's address and port, for the log.
+    from: String;
+    monitor: Link;
+    /// Once someone has logged in.
+    user: Link?;
+    hostKeys: Vector<Vector<u8>>;
+    sessions: Vector<Session?>;
+    graceSeconds: u64;
+    aliveSeconds: u64;
+    aliveCount: u64;
+    /// Signs of life asked for and not answered.
+    unanswered: u64;
+    rekeySeconds: u64;
+    /// When something last came from the client, and when the keys were last changed, in milliseconds.
+    heard: u64;
+    keyed: u64;
+}
+
+/// Limits from the monitor.
+struct Keeping {
+    limits: Limits;
+    alive: u64;
+    aliveCount: u64;
+    rekeyBytes: u64;
+    rekeySeconds: u64;
+}
+
+fn takeLimits(r: borrow mut Reader) -> Result<Keeping, SshError> {
+    let tries = r.u32()?;
+    let channels = r.u64()?;
+    return Ok(Keeping {
+        limits: Limits { authTries: tries, channels: channels as usize },
+        alive: r.u64()?,
+        aliveCount: r.u64()?,
+        rekeyBytes: r.u64()?,
+        rekeySeconds: r.u64()?,
+    });
+}
+
+/// The network process's whole life: the client on descriptors 0 and 3, the monitor on 1.
+/// Safety: the signals' handlers are the system's own.
+fn runNetwork() -> never {
+    unsafe {
+        signal(SIGPIPE, ignoreSignal());
+        // A terminal's interrupt is for the monitor.
+        signal(SIGINT, ignoreSignal());
+    }
+    let socket = Fd.own(0);
+    let output = Fd.own(3);
+    var monitor = Link.of(Fd.own(1));
+    let client = Endpoint.of(0, true);
+    var from = String.create();
+    from.format($"{client.host} port {client.port}");
+    // The rights go before the first byte of the client's is looked at.
+    if (!giveUpRights()) {
+        logAt(LOG_ERROR, "the network process cannot give up its rights");
+        Process.exit(END_CRASH);
+    }
+    let first = monitor.wait(30000) ?? { Process.exit(1); };
+    let made = match (connectionOf(socket, output, from, monitor, first)) {
+        Ok(c) => c,
+        Err(_) => { Process.exit(1); }
+    };
+    var c = made;
+    c.run();
+    Process.exit(0);
+}
+
+fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Message) -> Result<Connection, SshError> {
+    var r = Reader.of(setup.body.view());
+    let kex = takeTexts(mut r)?;
+    let hostKeys = takeTexts(mut r)?;
+    let userKeys = takeTexts(mut r)?;
+    let ciphers = takeTexts(mut r)?;
+    let macs = takeTexts(mut r)?;
+    var software = String.from(SOFTWARE);
+    let addendum = r.text()?;
+    if (addendum.length > 0) {
+        software.append(" ");
+        software.append(addendum);
+    }
+    let grace = r.u64()?;
+    let keeping = takeLimits(mut r)?;
+    var blobs = Vector<Vector<u8>>.create();
+    for (i in 0..r.u32()?) { blobs.push(copyBytes(r.string()?)); }
+    r.end()?;
+    let algorithms = Algorithms {
+        kex: kex,
+        hostKeys: hostKeys,
+        userKeys: userKeys,
+        ciphers: ciphers,
+        macs: macs,
+    };
+    let limits = keeping.limits;
+    let now = monotonicMillis();
+    var c = Connection {
+        server: Server.create(algorithms, software.view(), limits)?,
+        socket: socket,
+        output: output,
+        from: from,
+        monitor: monitor,
+        user: null,
+        hostKeys: blobs,
+        sessions: Vector<Session?>.create(),
+        graceSeconds: grace,
+        aliveSeconds: 0,
+        aliveCount: 0,
+        unanswered: 0,
+        rekeySeconds: keeping.rekeySeconds,
+        heard: now,
+        keyed: now,
+    };
+    c.server.setRekeyBytes(keeping.rekeyBytes);
+    return Ok(c);
+}
+
+impl Connection {
+    /// A line for the log. The monitor's lines say who the client is.
+    fn note(borrow this, text: StringView) {
+        var line = String.create();
+        line.format($"{text} from {this.from}");
+        logLine(line.view());
+    }
+
+    fn run(borrow mut this) {
+        let deadline = this.heard + this.graceSeconds * 1000;
+        var chunk = Vector<u8>.create();
+        chunk.resize(64 * 1024, 0);
+        var polls = Vector<PollEntry>.create();
+        loop {
+            // What has come, then what the programs have: before waiting, since the first may be all the second needs.
+            match (this.turn(mut chunk)) {
+                Ok() => {}
+                Err(e) => {
+                    if (e != SshError.Disconnected) {
+                        var why = String.from("connection ended: ");
+                        why.append(e.message());
+                        this.note(why.view());
+                    }
+                    this.server.disconnect(e);
+                    this.flushLast();
+                    return;
+                }
+            }
+            if (!this.flush()) {
+                return;
+            }
+            polls.clear();
+            let congested = this.server.output().length > MAX_OUTPUT;
+            let want = if (congested) 0i32 else POLLIN;
+            polls.push(PollEntry { fd: this.socket.n, events: truncate<i16>(want), ready: 0 });
+            polls.push(PollEntry { fd: this.monitor.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
+            let user = match (borrow this.user) { Some(u) => u.fd.n, null => -1 };
+            polls.push(PollEntry { fd: user, events: truncate<i16>(POLLIN), ready: 0 });
+            for (i in 0..this.sessions.length) {
+                let room = !congested && this.server.room(truncate<u32>(i)) > 0;
+                this.watch(i, room, mut polls);
+            }
+            if (this.server.output().length > 0) {
+                polls.push(PollEntry { fd: this.output.n, events: truncate<i16>(POLLOUT), ready: 0 });
+            }
+            let now = monotonicMillis();
+            var timeout: i32 = -1;
+            if (!this.server.loggedIn()) {
+                if (this.graceSeconds > 0) {
+                    if (now >= deadline) { return; } // the monitor says so in the log
+                    timeout = saturatingTruncate<i32>(deadline - now);
+                }
+            } else {
+                match (this.keepTime(now)) {
+                    Ok(t) => { timeout = t; }
+                    Err(_) => { return; }
+                }
+                if (this.server.output().length > 0 && !this.flush()) {
+                    return;
+                }
+            }
+            waitFor(mut polls, timeout);
+            if (polls[0].ready != 0) {
+                match (this.socket.read(chunk.viewMut())) {
+                    Transfer.Moved(0) | Transfer.Failed => { return; }
+                    Transfer.Moved(n) => {
+                        this.heard = monotonicMillis();
+                        this.unanswered = 0;
+                        this.server.receive(chunk[..n]);
+                    }
+                    Transfer.Later => {}
+                }
+            }
+            if (polls[1].ready != 0) {
+                // The monitor says nothing unasked: it has gone.
+                return;
+            }
+            if (polls[2].ready != 0 && !this.hearUser()) {
+                return;
+            }
+        }
+    }
+
+    /// Asks for signs of life, and changes the keys, when it is time; how long to wait for the next of these.
+    fn keepTime(borrow mut this, now: u64) -> Result<i32, SshError> {
+        var next = 0xFFFFFFFFFFFFu64;
+        if (this.aliveSeconds > 0) {
+            let due = this.heard + this.aliveSeconds * 1000 * (this.unanswered + 1);
+            if (now >= due) {
+                if (this.aliveCount > 0 && this.unanswered >= this.aliveCount) {
+                    this.note("timeout: the client does not answer");
+                    return Err(SshError.Disconnected);
+                }
+                this.unanswered += 1;
+                this.server.keepAlive()?;
+                next = this.aliveSeconds * 1000;
+            } else {
+                next = due - now;
+            }
+        }
+        if (this.rekeySeconds > 0) {
+            let due = this.keyed + this.rekeySeconds * 1000;
+            if (now >= due) {
+                this.keyed = now;
+                this.server.rekey()?;
+            } else if (due - now < next) {
+                next = due - now;
+            }
+        }
+        return Ok(if (next == 0xFFFFFFFFFFFFu64) -1 else saturatingTruncate<i32>(next));
+    }
+
+    /// Everything that can be done without waiting.
+    fn turn(borrow mut this, chunk: borrow mut Vector<u8>) -> Result<void, SshError> {
+        loop {
+            match (this.server.next()?) {
+                Some(e) => { this.handle(e)?; }
+                null => { break; }
+            }
+            if (this.server.output().length > 2 * MAX_OUTPUT && !this.flush()) {
+                return Err(SshError.Disconnected);
+            }
+        }
+        for (i in 0..this.sessions.length) {
+            this.pump(i, chunk)?;
+        }
+        return Ok();
+    }
+
+    /// Adds a session's descriptors to those waited for.
+    fn watch(borrow this, i: usize, room: bool, polls: borrow mut Vector<PollEntry>) {
+        let s = this.sessions[i].asBorrow() ?? { return; };
+        if (s.terminal) {
+            var want: u32 = if (room) truncate<u32>(POLLIN) else 0;
+            if (s.pending.length > 0) { want = want | truncate<u32>(POLLOUT); }
+            if (want != 0 && s.input.isOpen()) {
+                polls.push(PollEntry { fd: s.input.n, events: truncate<i16>(truncate<i32>(want)), ready: 0 });
+            }
+            return;
+        }
+        if (s.pending.length > 0 && s.input.isOpen()) {
+            polls.push(PollEntry { fd: s.input.n, events: truncate<i16>(POLLOUT), ready: 0 });
+        }
+        if (room && s.output.isOpen()) {
+            polls.push(PollEntry { fd: s.output.n, events: truncate<i16>(POLLIN), ready: 0 });
+        }
+        if (room && s.errors.isOpen()) {
+            polls.push(PollEntry { fd: s.errors.n, events: truncate<i16>(POLLIN), ready: 0 });
+        }
+    }
+
+    /// Sends what the socket takes now; false when the client is gone.
+    fn flush(borrow mut this) -> bool {
+        while (this.server.output().length > 0) {
+            match (this.output.write(this.server.output())) {
+                Transfer.Moved(n) => { this.server.sent(n); }
+                Transfer.Later => { return true; }
+                Transfer.Failed => { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// Sends the last message, for a second at most.
+    fn flushLast(borrow mut this) {
+        for (attempt in 0..10) {
+            if (!this.flush() || this.server.output().length == 0) {
+                return;
+            }
+            var one = Vector<PollEntry>.create();
+            one.push(PollEntry { fd: this.output.n, events: truncate<i16>(POLLOUT), ready: 0 });
+            waitFor(mut one, 100);
+        }
+    }
+
+    /// Asks the user's process; null when it has gone.
+    fn askUser(borrow mut this, kind: u8, body: Slice<u8>) -> Message? {
+        var others = Vector<Message>.create();
+        let link = this.user.asBorrowMut() ?? { return null; };
+        let answer = link.ask(kind, body, mut others);
+        for (m in others.drain()) { let _ = this.told(m); }
+        return answer;
+    }
+
+    /// Takes what the user's process says unasked; false when it has gone.
+    fn hearUser(borrow mut this) -> bool {
+        loop {
+            let link = this.user.asBorrowMut() ?? { return true; };
+            link.fill();
+            let m = link.take() ?? { return !link.ended; };
+            if (this.told(m).isErr()) {
+                return false;
+            }
+        }
+    }
+
+    fn told(borrow mut this, m: Message) -> Result<void, SshError> {
+        var r = Reader.of(m.body.view());
+        if (m.kind == TELL_ENDED) {
+            let id = r.u32()? as usize;
+            let status = truncate<i32>(r.u32()?);
+            if (id < this.sessions.length) {
+                match (this.sessions[id].asBorrowMut()) {
+                    Some(s) => { if (s.started) { s.ended = Some(status); } }
+                    null => {}
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// Moves a session's bytes both ways, and reports its end.
+    fn pump(borrow mut this, i: usize, chunk: borrow mut Vector<u8>) -> Result<void, SshError> {
+        let id = truncate<u32>(i);
+        let s = this.sessions[i].asBorrowMut() ?? { return Ok(); };
+        if (!s.started) {
+            return Ok();
+        }
+        // The client's bytes, to the program.
+        if (s.pending.length > 0) {
+            var used: usize = 0;
+            if (!s.input.isOpen()) {
+                used = s.pending.length;
+            } else {
+                match (s.input.write(s.pending.view())) {
+                    Transfer.Moved(n) => { used = n; }
+                    Transfer.Later => {}
+                    Transfer.Failed => {
+                        // It reads no more: what comes is dropped.
+                        used = s.pending.length;
+                        if (!s.terminal) { s.input.shut(); }
+                    }
+                }
+            }
+            let left = s.pending.length - used;
+            s.pending.copyWithin(used, 0, left);
+            s.pending.truncate(left);
+            this.server.consumed(id, used)?;
+        }
+        if (s.inputDone && s.pending.length == 0 && !s.terminal) {
+            s.input.shut();
+        }
+        // The program's bytes, to the client.
+        if (s.terminal) {
+            if (relay(mut this.server, id, mut s.input, false, mut chunk)?) {
+                s.input.shut();
+            }
+        } else {
+            if (relay(mut this.server, id, mut s.output, false, mut chunk)?) {
+                s.output.shut();
+            }
+            if (relay(mut this.server, id, mut s.errors, true, mut chunk)?) {
+                s.errors.shut();
+            }
+        }
+        // A terminal's programs in the background may keep it open: its session is over when the shell is.
+        let quiet = if (s.terminal) s.ended.isSome() && !this.more(i) else this.sessions[i].asBorrow()!.drained();
+        return if (quiet) this.report(i) else Ok();
+    }
+
+    /// Whether a terminal has something to read at this moment.
+    fn more(borrow this, i: usize) -> bool {
+        let s = this.sessions[i].asBorrow()!;
+        if (!s.input.isOpen()) {
+            return false;
+        }
+        var one = Vector<PollEntry>.create();
+        one.push(PollEntry { fd: s.input.n, events: truncate<i16>(POLLIN), ready: 0 });
+        waitFor(mut one, 0);
+        return (truncate<u32>(one[0].ready as i32) & truncate<u32>(POLLIN)) != 0;
+    }
+
+    /// Tells the client how the program ended, once, and closes the channel.
+    fn report(borrow mut this, i: usize) -> Result<void, SshError> {
+        let id = truncate<u32>(i);
+        let s = this.sessions[i].asBorrowMut()!;
+        let status = s.ended ?? { return Ok(); };
+        if (s.reported) {
+            return Ok();
+        }
+        s.reported = true;
+        let bits = truncate<u32>(status);
+        this.server.eof(id)?;
+        if ((bits & 0x7F) == 0) {
+            this.server.exitStatus(id, (bits >> 8) & 0xFF)?;
+        } else {
+            this.server.exitSignal(id, signalName(truncate<i32>(bits & 0x7F)), (bits & 0x80) != 0)?;
+        }
+        return this.server.close(id);
+    }
+
+    /// Asks the monitor. Without an answer there is no going on.
+    fn askMonitor(borrow mut this, kind: u8, body: Slice<u8>) -> Result<Message, SshError> {
+        var none = Vector<Message>.create();
+        let m = this.monitor.ask(kind, body, mut none) ?? { return Err(SshError.Disconnected); };
+        return Ok(m);
+    }
+
+    fn handle(borrow mut this, event: Event) -> Result<void, SshError> {
+        match (event) {
+            Event.HostKey(algorithm) => {
+                let blob = this.shownKey(algorithm.view()) ?? { return Err(SshError.KeyExchange); };
+                let hash = this.server.exchangeHash(blob.view());
+                var ask = Vector<u8>.create();
+                Wire.string(mut ask, algorithm.view().bytes());
+                Wire.string(mut ask, hash.view());
+                let signature = this.askMonitor(ASK_SIGN, ask.view())?;
+                this.keyed = monotonicMillis();
+                return this.server.finishExchange(blob.view(), hash, signature.body.view());
+            }
+            Event.ProveKeys(blobs) => {
+                var ask = Vector<u8>.create();
+                Wire.string(mut ask, this.server.proofAlgorithm().bytes());
+                for (b in blobs.view()) { Wire.string(mut ask, b.view()); }
+                let answer = this.askMonitor(ASK_PROOF, ask.view())?;
+                var list = Vector<Vector<u8>>.create();
+                var r = Reader.of(answer.body.view());
+                while (r.left() > 0) { list.push(copyBytes(r.string()?)); }
+                return this.server.answerProof(if (list.length > 0) Some(list) else null);
+            }
+            Event.Auth(user, method) => { return this.logIn(user.view(), method); }
+            Event.OpenSession(id) => {
+                while (this.sessions.length <= id as usize) {
+                    this.sessions.push(null);
+                }
+                this.sessions[id as usize] = Some(Session.create());
+                return this.server.accept(id);
+            }
+            Event.Request(id, request) => {
+                let done = this.request(id, request)?;
+                return this.server.answerRequest(id, done);
+            }
+            Event.Data(id, bytes) => {
+                let s = this.sessions[id as usize].asBorrowMut() ?? { return Ok(); };
+                if (s.inputDone) {
+                    return this.server.consumed(id, bytes.length);
+                }
+                s.pending.extend(bytes.view());
+                return Ok();
+            }
+            Event.Eof(id) => {
+                match (this.sessions[id as usize].asBorrowMut()) {
+                    Some(s) => { s.inputDone = true; }
+                    null => {}
+                }
+                return Ok();
+            }
+            Event.Closed(id) => {
+                this.sessions[id as usize] = null;
+                var m = Vector<u8>.create();
+                m.pushBE(id);
+                match (this.user.asBorrowMut()) {
+                    Some(u) => { u.send(TELL_CLOSED, m.view(), []); }
+                    null => {}
+                }
+                return Ok();
+            }
+        }
+    }
+
+    /// The host key, or its certificate, that goes with `algorithm`.
+    fn shownKey(borrow this, algorithm: StringView) -> Vector<u8>? {
+        for (b in this.hostKeys.view()) {
+            if (blobType(b.view()) == Some(keyTypeOf(algorithm))) {
+                return b.clone();
+            }
+        }
+        return null;
+    }
+
+    fn logIn(borrow mut this, user: StringView, method: AuthMethod) -> Result<void, SshError> {
+        var ask = Vector<u8>.create();
+        Wire.string(mut ask, user.bytes());
+        match (method) {
+            AuthMethod.None => { Wire.string(mut ask, "none".bytes()); }
+            AuthMethod.PublicKey(algorithm, blob, signature) => {
+                Wire.string(mut ask, "publickey".bytes());
+                Wire.string(mut ask, algorithm.view().bytes());
+                Wire.string(mut ask, blob.view());
+                Wire.boolean(mut ask, signature.isSome());
+                match (borrow signature) {
+                    Some(s) => { Wire.string(mut ask, s.view()); }
+                    null => { Wire.string(mut ask, []); }
+                }
+            }
+        }
+        var answer = this.askMonitor(ASK_LOGIN, ask.view())?;
+        var r = Reader.of(answer.body.view());
+        let result = r.byte()?;
+        let banner = r.text()?;
+        if (banner.length > 0) { this.server.banner(banner)?; }
+        if (result != 2) {
+            return this.server.answerAuth(if (result == 1) AuthAnswer.KeyWouldDo else AuthAnswer.Failure);
+        }
+        let k = takeLimits(mut r)?;
+        if (answer.fds.length != 1) {
+            return Err(SshError.Disconnected);
+        }
+        this.user = Some(Link.of(answer.fds.remove(0)));
+        this.aliveSeconds = k.alive;
+        this.aliveCount = k.aliveCount;
+        this.rekeySeconds = k.rekeySeconds;
+        this.server.setLimits(k.limits);
+        this.server.setRekeyBytes(k.rekeyBytes);
+        this.server.answerAuth(AuthAnswer.Success)?;
+        return this.server.announceKeys(this.plainKeys().view());
+    }
+
+    fn plainKeys(borrow this) -> Vector<Vector<u8>> {
+        var out = Vector<Vector<u8>>.create();
+        for (b in this.hostKeys.view()) {
+            if (!isCertificate(blobType(b.view()) ?? "")) { out.push(b.clone()); }
+        }
+        return out;
+    }
+
+    /// Does what a session request asks; false if it is refused.
+    fn request(borrow mut this, id: u32, request: SessionRequest) -> Result<bool, SshError> {
+        var ask = Vector<u8>.create();
+        ask.pushBE(id);
+        let s = this.sessions[id as usize].asBorrowMut() ?? { return Ok(false); };
+        match (request) {
+            SessionRequest.Terminal(t) => {
+                if (s.started || s.terminal) {
+                    return Ok(false);
+                }
+                Wire.string(mut ask, t.name.view().bytes());
+                for (n in [t.columns, t.rows, t.width, t.height]) { ask.pushBE(n); }
+                Wire.string(mut ask, t.modes.view());
+                var m = this.askUser(ASK_TERMINAL, ask.view()) ?? { return Err(SshError.Disconnected); };
+                if (m.fds.length != 1) {
+                    return Ok(false);
+                }
+                let mine = this.sessions[id as usize].asBorrowMut()!;
+                mine.input = m.fds.remove(0);
+                mine.terminal = true;
+                return Ok(true);
+            }
+            SessionRequest.Environment(name, value) => {
+                if (s.started) {
+                    return Ok(false);
+                }
+                Wire.string(mut ask, name.view().bytes());
+                Wire.string(mut ask, value.view().bytes());
+                let m = this.askUser(ASK_ENVIRONMENT, ask.view()) ?? { return Err(SshError.Disconnected); };
+                return Ok(m.body.length == 1 && m.body[0] == 1);
+            }
+            SessionRequest.Shell => { return this.start(id, 0, ""); }
+            SessionRequest.Command(c) => { return this.start(id, 1, c.view()); }
+            SessionRequest.Subsystem(name) => { return this.start(id, 2, name.view()); }
+            SessionRequest.Resize(columns, rows, width, height) => {
+                if (!s.terminal || !s.input.isOpen()) {
+                    return Ok(false);
+                }
+                setWindow(s.input.n, columns, rows, width, height);
+                return Ok(true);
+            }
+            SessionRequest.Signal(name) => {
+                if (!s.started) {
+                    return Ok(false);
+                }
+                Wire.string(mut ask, name.view().bytes());
+                match (this.user.asBorrowMut()) {
+                    Some(u) => { u.send(TELL_SIGNAL, ask.view(), []); }
+                    null => {}
+                }
+                return Ok(true);
+            }
+            SessionRequest.Break(_) | SessionRequest.Other(_) => { return Ok(false); }
+        }
+    }
+
+    /// `kind` is 0 for a shell, 1 for a command, 2 for a subsystem.
+    fn start(borrow mut this, id: u32, kind: u8, what: StringView) -> Result<bool, SshError> {
+        if (this.sessions[id as usize].asBorrow()!.started) {
+            return Ok(false);
+        }
+        var ask = Vector<u8>.create();
+        ask.pushBE(id);
+        ask.push(kind);
+        Wire.string(mut ask, what.bytes());
+        var m = this.askUser(ASK_START, ask.view()) ?? { return Err(SshError.Disconnected); };
+        if (m.body.length != 1 || m.body[0] != 1) {
+            return Ok(false);
+        }
+        let s = this.sessions[id as usize].asBorrowMut()!;
+        if (!s.terminal) {
+            if (m.fds.length != 3) {
+                return Ok(false);
+            }
+            s.input = m.fds.remove(0);
+            s.output = m.fds.remove(0);
+            s.errors = m.fds.remove(0);
+        }
+        s.started = true;
+        return Ok(true);
+    }
+}
+
+/// Sends what `from` has, as far as the channel has room; true when it has ended.
+fn relay(
+    server: borrow mut Server,
+    id: u32,
+    from: borrow mut Fd,
+    error: bool,
+    chunk: borrow mut Vector<u8>,
+) -> Result<bool, SshError> {
+    if (!from.isOpen()) {
+        return Ok(false);
+    }
+    // At most a few turns, so that one busy program does not keep the others waiting.
+    for (turn in 0..4) {
+        let room = server.room(id);
+        if (room == 0 || server.output().length > MAX_OUTPUT) {
+            return Ok(false);
+        }
+        let most = if (room < chunk.length) room else chunk.length;
+        match (from.read(borrow mut chunk[..most])) {
+            Transfer.Moved(0) | Transfer.Failed => { return Ok(true); }
+            Transfer.Moved(n) => { server.send(id, chunk[..n], error)?; }
+            Transfer.Later => { return Ok(false); }
+        }
+    }
+    return Ok(false);
+}

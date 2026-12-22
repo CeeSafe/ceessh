@@ -52,6 +52,9 @@ extern "C" {
     const O_NONBLOCK: i32;
     const O_RDWR: i32;
     const O_NOCTTY: i32;
+    const O_WRONLY: i32;
+    const O_CREAT: i32;
+    const O_APPEND: i32;
     const F_GETFL: i32;
     const F_SETFL: i32;
     const F_SETFD: i32;
@@ -62,12 +65,14 @@ extern "C" {
     const POLLHUP: i32;
     const POLLERR: i32;
     const AF_UNSPEC: i32;
+    const AF_INET: i32;
     const AF_INET6: i32;
     const SOCK_STREAM: i32;
     const AI_PASSIVE: i32;
     const AI_NUMERICHOST: i32;
     const AI_NUMERICSERV: i32;
     const NI_NUMERICHOST: i32;
+    const NI_NAMEREQD: i32;
     const NI_NUMERICSERV: i32;
     const SOL_SOCKET: i32;
     const SO_REUSEADDR: i32;
@@ -171,6 +176,7 @@ extern "C" {
 @cfg("target.linux")
 extern "C" {
     fn initgroups(user: *CChar, group: u32) -> i32;
+    fn getgrouplist(user: *CChar, group: u32, into: *mut u32, count: *mut i32) -> i32;
 }
 
 /// `struct pollfd`, which CeeSafe cannot make from the header's.
@@ -357,16 +363,19 @@ unsafe fn control(fd: i32, request: usize, argument: *mut void) -> i32 {
     }
 }
 
-/// Seconds of a clock that only goes forward.
+/// Milliseconds of a clock that only goes forward.
 /// Safety: the kernel fills the struct.
-fn monotonicSeconds() -> u64 {
+fn monotonicMillis() -> u64 {
     var t = ClockTime { seconds: 0, nanoseconds: 0 };
     unsafe { clock_gettime(CLOCK_MONOTONIC, borrow mut t as *mut ClockTime as *mut timespec); }
-    return truncate<u64>(t.seconds);
+    return truncate<u64>(t.seconds) * 1000 + truncate<u64>(t.nanoseconds) / 1000000;
 }
 
-/// A path with every symbolic link, `.` and `..` resolved; null if it names nothing.
-/// Safety: with a null second argument `realpath` allocates the text, which is copied and freed.
+/// Seconds since 1970.
+fn realSeconds() -> u64 => truncate<u64>(Clock.now().seconds);
+
+/// `path` with every link and `..` followed; null if there is no such file.
+/// Safety: C allocates the text, which is copied and freed.
 fn resolvePath(path: StringView) -> String? {
     let c = CText.of(path);
     let p = unsafe { realpath(c.ptr(), 0 as *mut CChar) };
@@ -444,6 +453,19 @@ fn signalName(number: i32) -> StringView<static> {
         }
     }
     return "UNKNOWN@ceessh";
+}
+
+/// A whole small file; null if it cannot be read.
+fn readBytes(path: StringView) -> Vector<u8>? {
+    let Ok(var file) = File.openRegular(path) else { return null; };
+    var bytes = Vector<u8>.create();
+    var chunk = [0u8; 4096];
+    loop {
+        let Ok(n) = file.read(mut chunk[..]) else { return null; };
+        if (n == 0) { return bytes; }
+        bytes.extend(chunk[..n]);
+        if (bytes.length > 64 * 1024 * 1024) { return null; }
+    }
 }
 
 /// A whole small text file; null if it cannot be read or is not UTF-8.

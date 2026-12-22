@@ -1,241 +1,807 @@
-// The server's configuration: `sshd_config`, as OpenSSH's sshd_config(5) describes it. The first value of a keyword
-// is the one that counts. A keyword or value that this server does not have is an error that names it: a security
-// setting is never skipped in silence.
+// The server's configuration: `sshd_config`, as OpenSSH's sshd_config(5) describes it. The first value of a keyword is
+// the one that counts, and one in a `Match` block that applies counts over the main section's. A keyword or value that
+// this server does not have is an error that names it: a security setting is never skipped in silence.
 
-/// Whether root may log in (`PermitRootLogin`).
-@derive(Equal)
-public enum RootLogin {
-    Yes,
-    /// By key, not by password.
-    WithoutPassword,
-    /// By a key whose `authorized_keys` line names a command.
-    ForcedCommandsOnly,
-    No,
+/// Every keyword: its name, its form, where it may stand (`all`, or `main` for the main section only), and its value when
+/// it is not given.
+///
+/// The forms: `flag`, yes or no; `a|b|c`, one of these; `number`; `time`; `word`; `words`, any number on one line;
+/// `more`, words that further lines add to; `line`, the rest of the line as it stands; `only:x`, a feature that is not
+/// here, which may only be set to x; and `kex`, `cipher`, `mac`, `key`, `ca`, lists of algorithms.
+const KEYWORDS: [StringView; 101] = [
+    "Port more main", "AddressFamily any|inet|inet6 main any", "ListenAddress more main", "HostKey more main",
+    "HostCertificate more main", "HostKeyAgent only:none main none", "HostKeyAlgorithms key main",
+    "LoginGraceTime time main 120", "MaxStartups word main 10:30:100", "PerSourceMaxStartups word main none",
+    "PerSourceNetBlockSize word main 32:128", "PerSourcePenalties words main", "PerSourcePenaltyExemptList word main none",
+    "StrictModes flag main yes", "TCPKeepAlive flag main yes", "UseDNS flag main no", "PidFile word main none",
+    "Ciphers cipher main", "MACs mac main", "KexAlgorithms kex main", "Compression only:no main no",
+    "FingerprintHash sha256|md5 main sha256", "VersionAddendum line main none", "Subsystem more all",
+    "SyslogFacility word main AUTH", "LogLevel word all INFO", "PrintMotd flag main no", "PrintLastLog only:no main no",
+    "ModuliFile word main none", "XAuthLocation word main /usr/bin/xauth", "SshdSessionPath word main none",
+    "SshdAuthPath word main none", "UsePAM only:no main no", "SecurityKeyProvider word main internal",
+    "PermitUserEnvironment word main no", "WarnWeakCrypto flag main yes", "UsePrivilegeSeparation word main sandbox",
+    "GSSAPIAuthentication only:no all no", "GSSAPICleanupCredentials flag main yes", "GSSAPIStrictAcceptorCheck flag main yes",
+    "KerberosAuthentication only:no all no", "KerberosOrLocalPasswd flag main yes", "KerberosTicketCleanup flag main yes",
+    "PubkeyAuthentication flag all yes", "PubkeyAcceptedAlgorithms key all", "PubkeyAuthOptions only:none all none",
+    "CASignatureAlgorithms ca all", "RequiredRSASize number all 2048",
+    "AuthorizedKeysFile words all .ssh/authorized_keys .ssh/authorized_keys2", "AuthorizedKeysCommand line all none",
+    "AuthorizedKeysCommandUser word all none", "AuthorizedPrincipalsFile word all none",
+    "AuthorizedPrincipalsCommand line all none", "AuthorizedPrincipalsCommandUser word all none",
+    "TrustedUserCAKeys word all none", "RevokedKeys word all none",
+    "PermitRootLogin yes|prohibit-password|forced-commands-only|no all prohibit-password",
+    "PasswordAuthentication only:no all no", "KbdInteractiveAuthentication only:no all no", "PermitEmptyPasswords flag all no",
+    "HostbasedAuthentication only:no all no", "HostbasedAcceptedAlgorithms key all",
+    "HostbasedUsesNameFromPacketOnly flag all no", "IgnoreRhosts yes|no|shosts-only all yes",
+    "IgnoreUserKnownHosts flag main no", "AuthenticationMethods words all any", "MaxAuthTries number all 6",
+    "MaxSessions number all 10", "AllowUsers more all", "DenyUsers more all", "AllowGroups more all", "DenyGroups more all",
+    "RefuseConnection flag all no", "Banner word all none", "ForceCommand line all none", "ChrootDirectory word all none",
+    "PermitTTY flag all yes", "PermitUserRC flag all yes", "AcceptEnv more all", "SetEnv words all",
+    "ExposeAuthInfo flag all no", "ClientAliveInterval time all 0", "ClientAliveCountMax number all 3",
+    "ChannelTimeout only:none all none", "UnusedConnectionTimeout only:none all none", "RekeyLimit words all default none",
+    "IPQoS words all ef cs0", "AllowTcpForwarding only:no all no", "AllowStreamLocalForwarding only:no all no",
+    "AllowAgentForwarding only:no all no", "DisableForwarding flag all no", "PermitOpen words all any",
+    "PermitListen words all any", "GatewayPorts only:no all no", "StreamLocalBindMask word all 0177",
+    "StreamLocalBindUnlink flag all no", "PermitTunnel only:no all no", "X11Forwarding only:no all no",
+    "X11DisplayOffset number all 10", "X11UseLocalhost flag all yes", "RDomain only:none all none",
+];
+
+/// A keyword's names in older configurations.
+fn presentName(name: StringView) -> StringView => match (name) {
+    "pubkeyacceptedkeytypes" => "pubkeyacceptedalgorithms",
+    "hostbasedacceptedkeytypes" => "hostbasedacceptedalgorithms",
+    "challengeresponseauthentication" | "skeyauthentication" => "kbdinteractiveauthentication",
+    "dsaauthentication" => "pubkeyauthentication",
+    "authorizedkeysfile2" => "authorizedkeysfile",
+    "keepalive" => "tcpkeepalive",
+    other => other,
+};
+
+/// Lines that OpenSSH itself passes over: what they set is gone, and nothing depends on it.
+fn isGone(name: StringView) -> bool => match (name) {
+    "protocol" | "serverkeybits" | "keyregenerationinterval" | "rsaauthentication" | "rhostsrsaauthentication" | "uselogin" | "useprivilegeseparation" =>
+        true,
+    _ => false,
+};
+
+struct Keyword<region r> {
+    shown: StringView<r>;
+    form: StringView<r>;
+    main: bool;
+    initial: StringView<r>;
 }
 
-/// A program that runs for `subsystem` requests of a name.
-public struct Subsystem {
-    public name: String;
-    public command: String;
+fn keywordOf(row: StringView) -> Keyword {
+    let a = row.splitOnce(" ")!;
+    let b = a.right.splitOnce(" ")!;
+    let c = b.right.splitOnce(" ");
+    return Keyword {
+        shown: a.left,
+        form: b.left,
+        main: match (c) { Some(h) => h.left == "main", null => b.right == "main" },
+        initial: match (c) { Some(h) => h.right, null => "" },
+    };
 }
 
-public struct Config {
-    public ports: Vector<u16>;
-    public listen: Vector<String>;
-    public hostKeyFiles: Vector<String>;
-    public authorizedKeysFiles: Vector<String>;
-    public rootLogin: RootLogin;
-    public publicKeys: bool;
-    public strictModes: bool;
-    public terminals: bool;
-    public loginGraceSeconds: u64;
-    public limits: Limits;
-    public acceptEnvironment: Vector<String>;
-    public subsystems: Vector<Subsystem>;
-    public banner: String;
-    public allowUsers: Vector<String>;
-    public denyUsers: Vector<String>;
-    public forceCommand: String;
-    public pidFile: String;
-    public algorithms: Algorithms;
-    /// The keywords seen, in lower case: a second one is ignored, except where a keyword adds to a list.
-    seen: Vector<String>;
+/// A keyword and what it is set to.
+struct Setting {
+    /// In lower case.
+    name: String;
+    words: Vector<String>;
+    given: bool;
+}
+
+/// Who connects, for `Match` and the lists of users: a user's name counts only once they have given it.
+public struct Peer {
+    public user: String;
+    /// Whether there is such a user here.
+    public known: bool;
+    public groups: Vector<String>;
+    /// The name of the client's address, or the address.
+    public host: String;
+    public address: String;
+    public localAddress: String;
+    public localPort: u16;
+}
+
+/// How a configuration's other files are read, for `Include`.
+public interface ConfigFiles {
+    /// A file's text; null if it cannot be read.
+    fn read(borrow this, path: StringView) -> String?;
+    /// The files that `pattern` names, in order. One that is not absolute is in the configuration's folder.
+    fn matching(borrow this, pattern: StringView) -> Vector<String>;
 }
 
 /// A line of the configuration that cannot be used.
 public struct ConfigError {
+    public file: String;
     public line: u32;
     public message: String;
 }
 
-impl Config {
-    public fn defaults() -> Config => Config {
-        ports: Vector<u16>.create(),
-        listen: Vector<String>.create(),
-        hostKeyFiles: Vector<String>.create(),
-        authorizedKeysFiles: Vector<String>.create(),
-        rootLogin: RootLogin.WithoutPassword,
-        publicKeys: true,
-        strictModes: true,
-        terminals: true,
-        loginGraceSeconds: 120,
-        limits: Limits.defaults(),
-        acceptEnvironment: Vector<String>.create(),
-        subsystems: Vector<Subsystem>.create(),
-        banner: String.create(),
-        allowUsers: Vector<String>.create(),
-        denyUsers: Vector<String>.create(),
-        forceCommand: String.create(),
-        pidFile: String.create(),
-        algorithms: Algorithms.defaults(),
-        seen: Vector<String>.create(),
-    };
-
-    /// Fills in what the configuration left out.
-    public fn finish(borrow mut this) {
-        if (this.ports.length == 0) {
-            this.ports.push(22);
+impl ConfigError {
+    /// `file line n: message`.
+    public fn text(borrow this) -> String {
+        var out = String.create();
+        if (this.line == 0) {
+            out.format($"{this.file}: {this.message}");
+        } else {
+            out.format($"{this.file} line {this.line}: {this.message}");
         }
-        if (this.authorizedKeysFiles.length == 0) {
-            this.authorizedKeysFiles.push(String.from(".ssh/authorized_keys"));
-            this.authorizedKeysFiles.push(String.from(".ssh/authorized_keys2"));
-        }
-        if (this.hostKeyFiles.length == 0) {
-            this.hostKeyFiles.push(String.from("/etc/ssh/ssh_host_ed25519_key"));
-            this.hostKeyFiles.push(String.from("/etc/ssh/ssh_host_ecdsa_key"));
-        }
+        return out;
     }
+}
 
-    /// Reads a whole file.
-    public fn read(borrow mut this, text: StringView) -> Result<void, ConfigError> {
+struct ConfigLine {
+    file: String;
+    number: u32;
+    /// How many files this line's file is included in.
+    depth: u32;
+    /// The first line of its file.
+    first: bool;
+    words: Vector<String>;
+    /// All after the keyword, as it stands.
+    rest: String;
+}
+
+/// The lines of a configuration and of the files it includes, read once and used again for each login.
+public struct ConfigSource {
+    lines: Vector<ConfigLine>;
+}
+
+const MAX_INCLUDES: u32 = 16;
+
+impl ConfigSource {
+    public fn create() -> ConfigSource => ConfigSource { lines: Vector<ConfigLine>.create() };
+
+    /// Adds the file `path`.
+    public fn addFile<F: ConfigFiles>(
+        borrow mut this,
+        files: borrow F,
+        path: StringView,
+    ) -> Result<void, ConfigError> => this.add(files, path, 0);
+
+    fn add<F: ConfigFiles>(
+        borrow mut this,
+        files: borrow F,
+        path: StringView,
+        depth: u32,
+    ) -> Result<void, ConfigError> {
+        let text = files.read(path) ?? {
+            return Err(ConfigError { file: String.from(path), line: 0, message: String.from("cannot be read") });
+        };
         var number: u32 = 0;
-        for (line in text.split("\n")) {
+        for (line in text.view().split("\n")) {
             number += 1;
-            match (this.line(line)) {
-                Ok() => {}
-                Err(message) => { return Err(ConfigError { line: number, message: message }); }
+            this.addLine(path, number, depth, line)?;
+            let last = this.lines.length;
+            if (last == 0 || this.lines[last - 1].number != number || this.lines[last - 1].depth != depth ||
+                !this.lines[last - 1].words[0].equalsIgnoreAsciiCase("include")) {
+                continue;
+            }
+            // The line stays, to say that its files' lines follow under what holds at this point.
+            if (depth == MAX_INCLUDES) {
+                return Err(
+                    ConfigError { file: String.from(path), line: number, message: String.from("too many includes") },
+                );
+            }
+            for (i in 1..this.lines[last - 1].words.length) {
+                let found = files.matching(this.lines[last - 1].words[i].view());
+                for (f in found.view()) {
+                    let from = this.lines.length;
+                    this.add(files, f.view(), depth + 1)?;
+                    if (this.lines.length > from) { this.lines[from].first = true; }
+                }
             }
         }
         return Ok();
     }
 
-    /// Takes one line: `Keyword value ...` or `Keyword=value`.
-    public fn line(borrow mut this, line: StringView) -> Result<void, String> {
+    /// Adds one line, as `-o` gives one.
+    public fn addOption(borrow mut this, line: StringView) -> Result<void, ConfigError> {
+        this.addLine("command line", 0, 0, line)?;
+        match (this.lines.length) {
+            0 => {}
+            n => {
+                let word = this.lines[n - 1].words[0].view();
+                if (word.equalsIgnoreAsciiCase("include") || word.equalsIgnoreAsciiCase("match")) {
+                    return Err(this.lines[n - 1].error("is not for the command line"));
+                }
+            }
+        }
+        return Ok();
+    }
+
+    fn addLine(
+        borrow mut this,
+        file: StringView,
+        number: u32,
+        depth: u32,
+        line: StringView,
+    ) -> Result<void, ConfigError> {
         var words = Vector<String>.create();
-        splitWords(line, mut words)?;
+        match (splitWords(line, mut words)) {
+            Ok() => {}
+            Err(message) => { return Err(ConfigError { file: String.from(file), line: number, message: message }); }
+        }
         if (words.length == 0) {
             return Ok();
         }
-        let shown = words.remove(0);
-        var key = String.create();
-        for (c in shown.view().bytes()) {
-            key.appendAscii(if (c >= 'A' && c <= 'Z') c + 32 else c & 0x7F);
-        }
-        if (words.length == 0) {
-            return Err(refusal(shown.view(), "needs a value"));
-        }
-        let repeats = match (key.view()) {
-            "port" | "listenaddress" | "hostkey" | "acceptenv" | "allowusers" | "denyusers" | "subsystem" => true,
-            _ => false,
+        var rest = line.trim();
+        // Past the keyword, blanks and one `=`.
+        var at: usize = 0;
+        while (at < rest.length && rest[at] != ' ' && rest[at] != '\t' && rest[at] != '=') { at += 1; }
+        rest = rest[at..].trimStart();
+        if (rest.startsWith("=")) { rest = rest[1..].trimStart(); }
+        let made = ConfigLine {
+            file: String.from(file),
+            number: number,
+            depth: depth,
+            first: false,
+            words: words,
+            rest: String.from(rest),
         };
-        if (!repeats) {
-            for (s in this.seen.view()) {
-                if (s.view() == key.view()) {
-                    return Ok();
-                }
-            }
-            this.seen.push(key.clone());
+        if (made.words.length < 2) {
+            return Err(made.error("needs a value"));
         }
-        let first = words[0].view();
-        match (key.view()) {
-            "port" => {
-                let port = first.parseInt<u16>() ?? { return Err(refusal(shown.view(), "is not a port")); };
-                if (port == 0) {
-                    return Err(refusal(shown.view(), "is not a port"));
+        this.lines.push(made);
+        return Ok();
+    }
+}
+
+impl ConfigLine {
+    fn error(borrow this, why: StringView) -> ConfigError {
+        var message = this.words[0].clone();
+        message.append(" ");
+        message.append(why);
+        return ConfigError { file: this.file.clone(), line: this.number, message: message };
+    }
+
+    /// Whether a `Match` line applies to `peer`; without one, only `Match all` does.
+    fn applies(borrow this, peer: (borrow Peer)?) -> Result<bool, ConfigError> {
+        var result = true;
+        var i: usize = 1;
+        while (i < this.words.length) {
+            let word = this.words[i].view();
+            i += 1;
+            if (word.equalsIgnoreAsciiCase("all")) {
+                if (this.words.length != 2) {
+                    return Err(this.error("all stands alone"));
                 }
-                this.ports.push(port);
+                return Ok(true);
             }
-            "listenaddress" => { this.listen.push(words.remove(0)); }
-            "hostkey" => { this.hostKeyFiles.push(words.remove(0)); }
-            "authorizedkeysfile" => {
-                for (w in words.drain()) {
-                    if (w.view() != "none") { this.authorizedKeysFiles.push(w); }
+            if (word.equalsIgnoreAsciiCase("invalid-user")) {
+                result = result && (match (peer) { Some(p) => !p.known, null => false });
+                continue;
+            }
+            let halves = word.splitOnce("=");
+            let name = match (halves) { Some(h) => h.left, null => word };
+            let list = match (halves) {
+                Some(h) => h.right,
+                null => {
+                    if (i >= this.words.length) { return Err(this.error("needs a value for each criterion")); }
+                    i += 1;
+                    this.words[i - 1].view()
                 }
+            };
+            let hit = this.criterion(name, list, peer)?;
+            result = result && hit;
+        }
+        return Ok(result);
+    }
+
+    fn criterion(
+        borrow this,
+        name: StringView,
+        list: StringView,
+        peer: (borrow Peer)?,
+    ) -> Result<bool, ConfigError> {
+        if (name.equalsIgnoreAsciiCase("user")) {
+            let p = peer ?? { return Ok(false); };
+            return Ok(matchList(list, p.user.view()) == Listed.Yes);
+        }
+        if (name.equalsIgnoreAsciiCase("group")) {
+            let p = peer ?? { return Ok(false); };
+            return Ok(inGroups(p, list));
+        }
+        if (name.equalsIgnoreAsciiCase("host")) {
+            let p = peer ?? { return Ok(false); };
+            return Ok(matchList(list, p.host.view()) == Listed.Yes);
+        }
+        let here = name.equalsIgnoreAsciiCase("localaddress");
+        if (here || name.equalsIgnoreAsciiCase("address")) {
+            if (!addressListIsGood(list)) {
+                return Err(this.error("has an address that is not one"));
             }
-            "permitrootlogin" => {
-                this.rootLogin = match (first) {
-                    "yes" => RootLogin.Yes,
-                    "prohibit-password" | "without-password" => RootLogin.WithoutPassword,
-                    "forced-commands-only" => RootLogin.ForcedCommandsOnly,
-                    "no" => RootLogin.No,
-                    _ => { return Err(refusal(shown.view(), "has a value that is not known")); }
-                };
+            let p = peer ?? { return Ok(false); };
+            return Ok(matchAddress(list, null, if (here) p.localAddress.view() else p.address.view()) == Listed.Yes);
+        }
+        if (name.equalsIgnoreAsciiCase("localport")) {
+            let port = list.parseInt<u16>() ?? { return Err(this.error("has a port that is not one")); };
+            let p = peer ?? { return Ok(false); };
+            return Ok(p.localPort == port);
+        }
+        if (name.equalsIgnoreAsciiCase("version")) {
+            return Ok(matchList(list, SOFTWARE) == Listed.Yes);
+        }
+        return Err(this.error("has a criterion that is not supported"));
+    }
+}
+
+/// This server's name and version, in its identification line.
+public const SOFTWARE: StringView = "ceessh_0.1";
+
+/// A pattern with `!` that matches one group outweighs the others' matches.
+fn inGroups(peer: borrow Peer, list: StringView) -> bool {
+    var found = false;
+    for (g in peer.groups.view()) {
+        match (matchList(list, g.view())) {
+            Listed.Refused => { return false; }
+            Listed.Yes => { found = true; }
+            Listed.No => {}
+        }
+    }
+    return found;
+}
+
+/// The configuration in force, for everyone or for one client.
+public struct Config {
+    settings: Vector<Setting>;
+}
+
+impl Config {
+    public fn defaults() -> Config {
+        var c = Config { settings: Vector<Setting>.create() };
+        for (row in KEYWORDS) {
+            let k = keywordOf(row);
+            var words = Vector<String>.create();
+            for (w in k.initial.split(" ")) {
+                if (w.length > 0) { words.push(String.from(w)); }
             }
-            "pubkeyauthentication" => { this.publicKeys = yesNo(shown.view(), first)?; }
-            "strictmodes" => { this.strictModes = yesNo(shown.view(), first)?; }
-            "permittty" => { this.terminals = yesNo(shown.view(), first)?; }
-            "logingracetime" => {
-                this.loginGraceSeconds = seconds(first) ?? { return Err(refusal(shown.view(), "is not a time")); };
+            let all = algorithmsOf(k.form);
+            if (all.length > 0) {
+                words = all;
             }
-            "maxauthtries" => {
-                let n = first.parseInt<u32>() ?? { return Err(refusal(shown.view(), "is not a number")); };
-                this.limits.authTries = if (n == 0) 1 else n;
+            c.settings.push(Setting { name: lowered(k.shown), words: words, given: false });
+        }
+        return c;
+    }
+
+    /// The configuration that `source` makes: for `peer`, or the one that every connection begins with.
+    public fn from(source: borrow ConfigSource, peer: (borrow Peer)?) -> Result<Config, ConfigError> {
+        var c = Config.defaults();
+        // The blocks that apply come first, since they count over the main section.
+        c.pass(source, peer, false)?;
+        var fixed = Vector<bool>.create();
+        for (s in c.settings.view()) { fixed.push(s.given); }
+        var main = Config.defaults();
+        main.pass(source, null, true)?;
+        for (i in 0..fixed.length) {
+            if (!fixed[i] && main.settings[i].given) {
+                c.settings[i].words = replace(mut main.settings[i].words, Vector<String>.create());
+                c.settings[i].given = true;
             }
-            "maxsessions" => {
-                this.limits.channels =
-                    first.parseInt<u16>() ?? { return Err(refusal(shown.view(), "is not a number")); } as usize;
+        }
+        return Ok(c);
+    }
+
+    /// Takes the lines outside every `Match` when `main`, and otherwise those in the blocks that apply to `peer`.
+    fn pass(
+        borrow mut this,
+        source: borrow ConfigSource,
+        peer: (borrow Peer)?,
+        main: bool,
+    ) -> Result<void, ConfigError> {
+        // For the present file and those that include it: whether lines count, stand in a block, and may never count.
+        var active = Vector<bool>.create();
+        var inside = Vector<bool>.create();
+        var never = Vector<bool>.create();
+        active.push(main);
+        inside.push(false);
+        never.push(false);
+        for (line in source.lines.view()) {
+            let depth = line.depth as usize;
+            while (active.length > depth + 1) {
+                active.pop();
+                inside.pop();
+                never.pop();
             }
-            "acceptenv" => { append(mut this.acceptEnvironment, words); }
-            "allowusers" => { append(mut this.allowUsers, words); }
-            "denyusers" => { append(mut this.denyUsers, words); }
-            "subsystem" => {
-                if (words.length < 2) {
-                    return Err(refusal(shown.view(), "needs a name and a command"));
-                }
-                let name = words.remove(0);
-                for (s in this.subsystems.view()) {
-                    if (s.name.view() == name.view()) { return Err(refusal(shown.view(), "is given twice")); }
-                }
-                this.subsystems.push(Subsystem { name: name, command: joined(words.view()) });
+            if (line.first) {
+                // A file begins with what holds where it is included, whatever the one before it ended with.
+                active.truncate(depth);
+                inside.truncate(depth);
+                never.truncate(depth);
+                let on = active[depth - 1];
+                let block = inside[depth - 1];
+                let off = never[depth - 1] || (block && !on);
+                active.push(on);
+                inside.push(block);
+                never.push(off);
             }
-            "banner" => { if (first != "none") { this.banner = words.remove(0); } }
-            "forcecommand" => { if (first != "none") { this.forceCommand = joined(words.view()); } }
-            "pidfile" => { if (first != "none") { this.pidFile = words.remove(0); } }
-            "ciphers" => { setAlgorithms(shown.view(), first, mut this.algorithms.ciphers)?; }
-            "macs" => { setAlgorithms(shown.view(), first, mut this.algorithms.macs)?; }
-            "kexalgorithms" => { setAlgorithms(shown.view(), first, mut this.algorithms.kex)?; }
-            // What this server does not do yet: taken when the value asks for exactly that.
-            "passwordauthentication" | "kbdinteractiveauthentication" | "challengeresponseauthentication" | "hostbasedauthentication" | "gssapiauthentication" | "kerberosauthentication" | "usepam" | "allowtcpforwarding" | "allowstreamlocalforwarding" | "allowagentforwarding" | "x11forwarding" | "permittunnel" | "gatewayports" | "printlastlog" | "usedns" | "permituserenvironment" | "permituserrc" | "permitemptypasswords" | "compression" | "printmotd" => {
-                if (first != "no") {
-                    return Err(refusal(shown.view(), "is not supported yet: only 'no' is"));
-                }
+            let name = lowered(line.words[0].view());
+            if (name.view() == "include") {
+                continue;
             }
-            "disableforwarding" => {
-                if (first != "yes") {
-                    return Err(refusal(shown.view(), "is not supported yet: only 'yes' is"));
-                }
+            if (name.view() == "match") {
+                let hit = line.applies(peer)?;
+                active[depth] = !main && hit && !never[depth];
+                inside[depth] = true;
+                continue;
             }
-            _ => { return Err(refusal(shown.view(), "is not supported")); }
+            this.take(line, presentName(name.view()), active[depth], inside[depth])?;
         }
         return Ok();
     }
 
-    /// Whether `AllowUsers` and `DenyUsers` let `user` in. Patterns with a host are not supported and match no one
-    /// in `AllowUsers` and everyone in `DenyUsers`: the safe side of each.
-    public fn admits(borrow this, user: StringView) -> bool {
-        for (p in this.denyUsers.view()) {
-            if (p.view().contains("@") || matches(p.view(), user)) {
-                return false;
+    /// Checks a line, and sets what it says if it counts.
+    fn take(
+        borrow mut this,
+        line: borrow ConfigLine,
+        name: StringView,
+        counts: bool,
+        inside: bool,
+    ) -> Result<void, ConfigError> {
+        if (isGone(name)) {
+            return Ok();
+        }
+        for (i in 0..KEYWORDS.length) {
+            if (this.settings[i].name.view() != name) {
+                continue;
+            }
+            let k = keywordOf(KEYWORDS[i]);
+            if (k.main && inside) {
+                return Err(line.error("is not allowed within a Match block"));
+            }
+            var words = this.valueOf(k, line)?;
+            if (!counts) {
+                return Ok();
+            }
+            let s = borrow mut this.settings[i];
+            if (k.form == "more" && s.given) {
+                for (w in words.drain()) { s.words.push(w); }
+            } else if (!s.given) {
+                s.words = words;
+                s.given = true;
+            }
+            return Ok();
+        }
+        return Err(line.error("is not supported"));
+    }
+
+    /// A line's value in the form its keyword has.
+    fn valueOf(borrow this, k: Keyword, line: borrow ConfigLine) -> Result<Vector<String>, ConfigError> {
+        var out = Vector<String>.create();
+        let first = line.words[1].view();
+        match (k.form) {
+            "words" | "more" => {
+                for (i in 1..line.words.length) { out.push(line.words[i].clone()); }
+                this.check(k.shown, line, mut out)?;
+                return Ok(out);
+            }
+            "line" => {
+                out.push(line.rest.clone());
+                return Ok(out);
+            }
+            "kex" | "cipher" | "mac" | "key" | "ca" => {
+                match (chooseAlgorithms(algorithmsOf(k.form).view(), first)) {
+                    Ok(list) => { return Ok(list); }
+                    Err(unknown) => {
+                        var why = String.from("names an algorithm this server does not have: ");
+                        why.append(unknown.view());
+                        return Err(line.error(why.view()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if (line.words.length != 2) {
+            return Err(line.error("has more than one value"));
+        }
+        match (k.form) {
+            "flag" => { out.push(String.from(if (yesNo(line, first)?) "yes" else "no")); }
+            "number" => {
+                if (first.parseInt<u32>().isNull()) { return Err(line.error("is not a number")); }
+                out.push(String.from(first));
+            }
+            "time" => {
+                let n = seconds(first) ?? { return Err(line.error("is not a time")); };
+                var text = String.create();
+                text.appendNumber(n);
+                out.push(text);
+            }
+            "word" => {
+                out.push(String.from(first));
+                this.check(k.shown, line, mut out)?;
+            }
+            form => {
+                if (form.startsWith("only:")) {
+                    let value = form[5..];
+                    let same = first.equalsIgnoreAsciiCase(value) ||
+                        (value == "no" && first.equalsIgnoreAsciiCase("false"));
+                    if (!same) {
+                        var why = String.create();
+                        why.format($"is not supported yet: only '{value}' is");
+                        return Err(line.error(why.view()));
+                    }
+                    out.push(String.from(value));
+                    return Ok(out);
+                }
+                // One of several.
+                let asked = match (first) {
+                    "without-password" => "prohibit-password",
+                    "true" => "yes",
+                    "false" => "no",
+                    other => other,
+                };
+                for (choice in form.split("|")) {
+                    if (asked.equalsIgnoreAsciiCase(choice)) { out.push(String.from(choice)); }
+                }
+                if (out.length == 0) { return Err(line.error("has a value that is not known")); }
             }
         }
-        if (this.allowUsers.length == 0) {
-            return true;
+        return Ok(out);
+    }
+
+    /// What some keywords ask of their words beyond the form.
+    fn check(
+        borrow this,
+        shown: StringView,
+        line: borrow ConfigLine,
+        words: borrow mut Vector<String>,
+    ) -> Result<void, ConfigError> {
+        match (shown) {
+            "Port" => {
+                if (words.length != 1 || (words[0].view().parseInt<u16>() ?? 0) == 0) {
+                    return Err(line.error("is not a port"));
+                }
+            }
+            "Subsystem" => {
+                if (words.length < 2) {
+                    return Err(line.error("needs a name and a command"));
+                }
+                var one = words[0].clone();
+                one.append(" ");
+                one.append(joined(words[1..]).view());
+                words.clear();
+                words.push(one);
+            }
+            "ListenAddress" => {
+                if (words.length > 1) { return Err(line.error("is not supported with a routing domain")); }
+            }
+            "MaxStartups" => {
+                if (startups(words[0].view()).isNull()) { return Err(line.error("is not start:rate:full")); }
+            }
+            "RekeyLimit" => {
+                let size = words[0].view();
+                if ((size != "default" && size != "none" && bytesOf(size).isNull()) || words.length > 2 ||
+                    (words.length == 2 && words[1].view() != "none" && seconds(words[1].view()).isNull())) {
+                    return Err(line.error("is not a size and a time"));
+                }
+            }
+            "SetEnv" => {
+                for (w in words.view()) {
+                    if ((w.view().indexOf("=") ?? 0) == 0) { return Err(line.error("is not name=value")); }
+                }
+            }
+            "StreamLocalBindMask" => {
+                if ((words[0].view().parseIntRadix<u32>(8) ?? 0o1000) > 0o777) {
+                    return Err(line.error("is not a mask"));
+                }
+            }
+            "LogLevel" => {
+                if (logLevel(words[0].view()).isNull()) { return Err(line.error("is not a level")); }
+            }
+            _ => {}
         }
-        for (p in this.allowUsers.view()) {
-            if (!p.view().contains("@") && matches(p.view(), user)) {
-                return true;
+        return Ok();
+    }
+
+    /// The words of the keyword `name`, which is in lower case.
+    public fn words(borrow this, name: StringView) -> Slice<String> {
+        for (s in this.settings.view()) {
+            if (s.name.view() == name) {
+                return s.words.view();
+            }
+        }
+        panic("no such keyword");
+    }
+
+    /// Whether the configuration sets `name`.
+    public fn has(borrow this, name: StringView) -> bool {
+        for (s in this.settings.view()) {
+            if (s.name.view() == name) {
+                return s.given;
             }
         }
         return false;
     }
 
+    /// Puts `words` in place of a default.
+    public fn initial(borrow mut this, name: StringView, words: Slice<StringView>) {
+        for (i in 0..this.settings.length) {
+            if (this.settings[i].name.view() == name && !this.settings[i].given) {
+                this.settings[i].words.clear();
+                for (w in words) { this.settings[i].words.push(String.from(w)); }
+            }
+        }
+    }
+
+    public fn flag(borrow this, name: StringView) -> bool {
+        let w = this.words(name);
+        return w[0].view() == "yes";
+    }
+
+    /// The one word of `name`; null for `none` or nothing.
+    public fn text(borrow this, name: StringView) -> StringView? {
+        let w = this.words(name);
+        return if (w.length == 0 || w[0].length == 0 || w[0].equalsIgnoreAsciiCase("none")) null else Some(w[0].view());
+    }
+
+    public fn number(borrow this, name: StringView) -> u64 {
+        let w = this.words(name);
+        return w[0].view().parseInt<u64>()!;
+    }
+
+    public fn ports(borrow this) -> Vector<u16> {
+        var out = Vector<u16>.create();
+        for (w in this.words("port")) { out.push(w.view().parseInt<u16>()!); }
+        if (out.length == 0) { out.push(22); }
+        return out;
+    }
+
+    public fn limits(borrow this) -> Limits {
+        let tries = this.number("maxauthtries");
+        return Limits {
+            authTries: if (tries == 0) 1 else saturatingTruncate<u32>(tries),
+            channels: this.number("maxsessions") as usize,
+        };
+    }
+
+    /// The algorithms a server for this configuration offers; `hostKeys` is the caller's to fill.
+    public fn algorithms(borrow this) -> Algorithms => Algorithms {
+        kex: copied(this.words("kexalgorithms")),
+        hostKeys: Vector<String>.create(),
+        userKeys: copied(this.words("pubkeyacceptedalgorithms")),
+        ciphers: copied(this.words("ciphers")),
+        macs: copied(this.words("macs")),
+    };
+
+    /// Whether the lists of users and groups let `peer` in.
+    public fn admits(borrow this, peer: borrow Peer) -> bool {
+        for (p in this.words("denyusers")) {
+            if (userMatches(p.view(), peer)) { return false; }
+        }
+        let users = this.words("allowusers");
+        var good = users.length == 0;
+        for (p in users) {
+            good = good || userMatches(p.view(), peer);
+        }
+        if (!good) {
+            return false;
+        }
+        for (p in this.words("denygroups")) {
+            if (inGroups(peer, p.view())) { return false; }
+        }
+        let groups = this.words("allowgroups");
+        good = groups.length == 0;
+        for (p in groups) {
+            good = good || inGroups(peer, p.view());
+        }
+        return good;
+    }
+
     /// Whether the client may set the environment variable `name`.
     public fn acceptsVariable(borrow this, name: StringView) -> bool {
-        for (p in this.acceptEnvironment.view()) {
+        for (p in this.words("acceptenv")) {
             if (matches(p.view(), name)) {
                 return true;
             }
         }
         return false;
     }
+
+    /// The whole configuration, a keyword to a line, as `sshd -T` shows it.
+    public fn show(borrow this) -> String {
+        var out = String.create();
+        for (i in 0..KEYWORDS.length) {
+            let k = keywordOf(KEYWORDS[i]);
+            let s = borrow this.settings[i];
+            let list = algorithmsOf(k.form).length > 0;
+            if (k.form == "more") {
+                for (w in s.words.view()) { out.format($"{s.name} {w}\n"); }
+            } else {
+                out.append(s.name.view());
+                for (n in 0..s.words.length) {
+                    out.append(if (list && n > 0) "," else " ");
+                    out.append(s.words[n].view());
+                }
+                if (s.words.length == 0) { out.append(" none"); }
+                out.append("\n");
+            }
+        }
+        return out;
+    }
 }
 
-/// Moves `from`'s words to the end of `to`.
-fn append(to: borrow mut Vector<String>, from: Vector<String>) {
-    var words = from;
-    for (w in words.drain()) {
-        to.push(w);
+/// `user`, or `user@host`, whose host may be a list of patterns, addresses and networks.
+fn userMatches(pattern: StringView, peer: borrow Peer) -> bool {
+    let at = pattern.lastIndexOf("@") ?? { return matches(pattern, peer.user.view()); };
+    return matches(pattern[..at], peer.user.view()) &&
+        matchAddress(pattern[at + 1..], Some(peer.host.view()), peer.address.view()) == Listed.Yes;
+}
+
+/// All the algorithms of a form of keyword, in this server's order; empty for other forms.
+fn algorithmsOf(form: StringView) -> Vector<String> {
+    let all = Algorithms.defaults();
+    return match (form) {
+        "kex" => all.kex,
+        "cipher" => all.ciphers,
+        "mac" => all.macs,
+        "key" => splitNames(keyAlgorithms()),
+        "ca" => splitNames(signatureAlgorithms()),
+        _ => Vector<String>.create(),
+    };
+}
+
+fn splitNames(list: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (n in list.split(",")) { out.push(String.from(n)); }
+    return out;
+}
+
+/// The list that `value` makes of `all`: names to use, `+` names to add, `-` patterns to take away, or `^` names to put
+/// first. The error is a name that is not known. What is added is in the list already, since all are.
+fn chooseAlgorithms(all: Slice<String>, value: StringView) -> Result<Vector<String>, String> {
+    let sign = if (value.length > 0) value[0] else 0;
+    let names = if (sign == '+' || sign == '-' || sign == '^') value[1..] else value;
+    var out = Vector<String>.create();
+    if (sign == '-') {
+        for (a in all) {
+            if (matchList(names, a.view()) != Listed.Yes) { out.push(a.clone()); }
+        }
+        return Ok(out);
     }
+    for (n in names.split(",")) {
+        var known = false;
+        for (a in all) {
+            if (matches(n, a.view())) {
+                known = true;
+                if (!holdsName(out.view(), a.view())) { out.push(a.clone()); }
+            }
+        }
+        if (!known) {
+            return Err(String.from(n));
+        }
+    }
+    if (sign == '+') {
+        return Ok(copied(all));
+    }
+    if (sign == '^') {
+        for (a in all) {
+            if (!holdsName(out.view(), a.view())) { out.push(a.clone()); }
+        }
+    }
+    return Ok(out);
+}
+
+fn holdsName(list: Slice<String>, name: StringView) -> bool {
+    for (n in list) {
+        if (n.view() == name) { return true; }
+    }
+    return false;
+}
+
+fn copied(from: Slice<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (s in from) { out.push(s.clone()); }
+    return out;
+}
+
+fn lowered(text: StringView) -> String {
+    var out = String.create();
+    for (c in text.chars()) {
+        out.appendChar(if (c.value >= 'A' as u32 && c.value <= 'Z' as u32) c.value + 32 else c.value);
+    }
+    return out;
 }
 
 fn joined(words: Slice<String>) -> String {
@@ -249,17 +815,10 @@ fn joined(words: Slice<String>) -> String {
     return out;
 }
 
-fn refusal(keyword: StringView, why: StringView) -> String {
-    var out = String.from(keyword);
-    out.append(" ");
-    out.append(why);
-    return out;
-}
-
-fn yesNo(keyword: StringView, value: StringView) -> Result<bool, String> => match (value) {
+fn yesNo(line: borrow ConfigLine, value: StringView) -> Result<bool, ConfigError> => match (value) {
     "yes" | "true" => Ok(true),
     "no" | "false" => Ok(false),
-    _ => Err(refusal(keyword, "must be yes or no")),
+    _ => Err(line.error("must be yes or no")),
 };
 
 /// `120`, `2m`, `1h30m` (sshd_config(5), TIME FORMATS), in seconds.
@@ -294,26 +853,56 @@ public fn seconds(text: StringView) -> u64? {
     return total.checkedAdd(n);
 }
 
-/// Replaces `list` by the names of `value`, each of which must be in it: `list` holds all there are.
-fn setAlgorithms(keyword: StringView, value: StringView, list: borrow mut Vector<String>) -> Result<void, String> {
-    var chosen = Vector<String>.create();
-    for (name in value.split(",")) {
-        var known = false;
-        for (have in list.view()) {
-            if (have.view() == name) { known = true; }
-        }
-        if (!known) {
-            var why = String.from("names an algorithm this server does not have: ");
-            why.append(name);
-            return Err(refusal(keyword, why.view()));
-        }
-        chosen.push(String.from(name));
+/// `4096`, `64K`, `1G`: a number of bytes.
+public fn bytesOf(text: StringView) -> u64? {
+    if (text.length == 0) {
+        return null;
     }
-    list = chosen;
-    return Ok();
+    let unit: u64 = match (text[text.length - 1]) {
+        'k' | 'K' => 1 << 10,
+        'm' | 'M' => 1 << 20,
+        'g' | 'G' => 1 << 30,
+        _ => 1,
+    };
+    let digits = if (unit == 1) text else text[..text.length - 1];
+    return digits.parseInt<u64>()?.checkedMul(unit);
 }
 
-/// The words of a line, up to a comment: separated by blanks (and one `=` after the first), with `"` around a word
+/// `MaxStartups`: from how many connections on some are refused, how many in a hundred, and from when all are.
+public struct Startups {
+    public start: u32;
+    public rate: u32;
+    public full: u32;
+}
+
+/// `10:30:100`, or one number for all.
+public fn startups(text: StringView) -> Startups? {
+    let a = text.splitOnce(":") ?? {
+        let n = text.parseInt<u32>()?;
+        return if (n == 0) null else Some(Startups { start: n, rate: 100, full: n });
+    };
+    let b = a.right.splitOnce(":")?;
+    let out = Startups {
+        start: a.left.parseInt<u32>()?,
+        rate: b.left.parseInt<u32>()?,
+        full: b.right.parseInt<u32>()?,
+    };
+    return if (out.start == 0 || out.rate == 0 || out.rate > 100 || out.start > out.full) null else Some(out);
+}
+
+/// How much `LogLevel` lets into the log: 0 for nothing, 3 for the usual, 4 and up for more.
+public fn logLevel(name: StringView) -> u32? {
+    var n: u32 = 0;
+    for (known in ["QUIET", "FATAL", "ERROR", "INFO", "VERBOSE", "DEBUG", "DEBUG1", "DEBUG2", "DEBUG3"]) {
+        if (known.equalsIgnoreAsciiCase(name)) {
+            return n;
+        }
+        n += 1;
+    }
+    return null;
+}
+
+/// The words of a line, up to a comment: separated by blanks (and one `=` after the first), with `"` or `'` around a word
 /// that holds blanks.
 fn splitWords(line: StringView, words: borrow mut Vector<String>) -> Result<void, String> {
     let text = line.bytes();
@@ -327,19 +916,21 @@ fn splitWords(line: StringView, words: borrow mut Vector<String>) -> Result<void
             return Ok();
         }
         var word = Vector<u8>.create();
-        var quoted = false;
+        var quote: u8 = 0;
         while (at < text.length) {
             let c = text[at];
-            if (c == '"') {
-                quoted = !quoted;
-            } else if (!quoted && (c == ' ' || c == '\t' || c == '\r' || (c == '=' && words.length == 0))) {
+            if (quote != 0) {
+                if (c == quote) { quote = 0; } else { word.push(c); }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == ' ' || c == '\t' || c == '\r' || (c == '=' && words.length == 0)) {
                 break;
             } else {
                 word.push(c);
             }
             at += 1;
         }
-        if (quoted) {
+        if (quote != 0) {
             return Err(String.from("a quote is not closed"));
         }
         match (String.fromUtf8(word)) {
@@ -347,32 +938,4 @@ fn splitWords(line: StringView, words: borrow mut Vector<String>) -> Result<void
             Err(_) => { return Err(String.from("a word is not UTF-8")); }
         }
     }
-}
-
-/// Whether `text` matches `pattern`, in which `*` stands for any characters and `?` for one (ssh_config(5), PATTERNS).
-public fn matches(pattern: StringView, text: StringView) -> bool {
-    let p = pattern.bytes();
-    let t = text.bytes();
-    var i: usize = 0;
-    var k: usize = 0;
-    var star: usize? = null;
-    var mark: usize = 0;
-    while (k < t.length) {
-        if (i < p.length && p[i] == '*') {
-            star = Some(i);
-            mark = k;
-            i += 1;
-        } else if (i < p.length && (p[i] == '?' || p[i] == t[k])) {
-            i += 1;
-            k += 1;
-        } else {
-            i = (star ?? { return false; }) + 1;
-            mark += 1;
-            k = mark;
-        }
-    }
-    while (i < p.length && p[i] == '*') {
-        i += 1;
-    }
-    return i == p.length;
 }

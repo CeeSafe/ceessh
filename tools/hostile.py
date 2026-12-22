@@ -322,10 +322,10 @@ def main():
     with socket.socket() as x:
         x.bind(("127.0.0.1", 0))
         port = x.getsockname()[1]
-    Path(d, "config").write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/id.pub\n"
+    Path(d, "config").write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nPerSourcePenalties no\nMaxStartups 500\nAuthorizedKeysFile {d}/id.pub\n"
                                  "StrictModes no\nLoginGraceTime 4\nMaxAuthTries 4\n")
     log = open(f"{d}/log", "wb")
-    p = subprocess.Popen([server, "-f", f"{d}/config"], stderr=log)
+    p = subprocess.Popen([server, "-De", "-f", f"{d}/config"], stderr=log)
     time.sleep(0.4)
     key = paramiko.Ed25519Key.from_private_key_file(f"{d}/id")
     bad = []

@@ -20,9 +20,14 @@ public enum PublicKey {
 public fn signatureAlgorithms() -> StringView =>
     "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256";
 
+/// Every algorithm a user or a host may show a key with: those, and a certificate's first.
+public fn keyAlgorithms() -> StringView =>
+    "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256";
+
 /// The key type that signature algorithm `name` is for: RSA's algorithms name a hash, its keys do not.
 public fn keyTypeOf(name: StringView) -> StringView => match (name) {
     "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+    "rsa-sha2-256-cert-v01@openssh.com" | "rsa-sha2-512-cert-v01@openssh.com" => "ssh-rsa-cert-v01@openssh.com",
     other => other,
 };
 
@@ -33,6 +38,24 @@ public fn blobType(blob: Slice<u8>) -> StringView? {
         Ok(t) => Some(t),
         Err(_) => null,
     };
+}
+
+/// How many bits an RSA key's modulus has; null for a key of another type.
+public fn rsaBits(blob: Slice<u8>) -> u64? {
+    if (blobType(blob)? != "ssh-rsa") {
+        return null;
+    }
+    var r = Reader.of(blob);
+    let _ = r.string();
+    let _ = r.string();
+    let Ok(n) = r.mpint() else { return null; };
+    var bits = n.length as u64 * 8;
+    var top: u8 = 0x80;
+    while (n.length > 0 && top != 0 && (n[0] & top) == 0) {
+        bits -= 1;
+        top >>= 1;
+    }
+    return bits;
 }
 
 /// `SHA256:` and the key's digest in base64 without padding, as OpenSSH shows a key.

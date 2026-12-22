@@ -46,6 +46,7 @@ class Bed:
         run([server, "-K", str(self.dir / "host_ed25519")])
         run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f", str(self.dir / "host_p256")])
         run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-f", str(self.dir / "host_p384")])
+        run(["ssh-keygen", "-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", str(self.dir / "host_rsa")])
         for name, kind in (("ed25519", ["ed25519"]), ("p256", ["ecdsa", "-b", "256"]), ("p384", ["ecdsa", "-b", "384"]),
                            ("rsa", ["rsa", "-b", "3072"]), ("other", ["ed25519"]), ("forced", ["ed25519"])):
             run(["ssh-keygen", "-q", "-t", *kind, "-N", "", "-C", name, "-f", str(self.dir / name)])
@@ -62,6 +63,8 @@ ListenAddress 127.0.0.1
 HostKey {self.dir}/host_ed25519
 HostKey {self.dir}/host_p256
 HostKey {self.dir}/host_p384
+HostKey {self.dir}/host_rsa
+PerSourcePenalties no
 AuthorizedKeysFile {self.dir}/keys
 StrictModes no
 MaxAuthTries 4
@@ -70,7 +73,7 @@ Subsystem external {sftp_server()}
 AcceptEnv LANG TEST_*
 {extra}""")
         self.log = open(self.dir / "log", "wb")
-        self.process = subprocess.Popen([server, "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL)
+        self.process = subprocess.Popen([server, "-De", "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL)
         deadline = time.time() + 10
         while True:
             try:
@@ -133,7 +136,7 @@ def kex_algorithms(bed):
 
 @check
 def host_key_algorithms(bed):
-    for a in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384"):
+    for a in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "rsa-sha2-512", "rsa-sha2-256"):
         same(bed.ssh("echo", a, more=["-o", f"HostKeyAlgorithms={a}"]).stdout.decode().strip(), a)
 
 
@@ -390,7 +393,7 @@ def strict_modes(bed):
         shutil.copy(bed.dir / "ed25519.pub", keys)
         config = Path(d, "config")
         config.write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {bed.dir}/host_ed25519\nAuthorizedKeysFile {keys}\n")
-        p = subprocess.Popen([bed.server, "-f", str(config)], stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([bed.server, "-De", "-f", str(config)], stderr=subprocess.DEVNULL)
         try:
             time.sleep(0.4)
             go = ["ssh", *bed.options(), "-p", str(port), f"{me()}@127.0.0.1", "true"]

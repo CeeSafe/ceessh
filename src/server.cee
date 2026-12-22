@@ -45,9 +45,9 @@ public struct Limits {
 public enum AuthMethod {
     /// `none`: it asks what is allowed.
     None,
-    /// A public key: the signature algorithm, the key's blob, and whether the request held the key's good signature.
-    /// Without one, the client asks whether the key would do.
-    PublicKey(String, Vector<u8>, bool),
+    /// A public key: the signature algorithm, the key's blob, and the signature, which `verifyLogin` checks. Without
+    /// one, the client asks whether the key would do.
+    PublicKey(String, Vector<u8>, Vector<u8>?),
 }
 
 /// The answer to an attempt to log in.
@@ -89,8 +89,10 @@ public enum SessionRequest {
 
 /// What the caller must do or answer. Answer before calling `next` again.
 public enum Event {
-    /// Sign the key exchange with the host key of this type: `signExchange`.
+    /// Sign the key exchange with the host key that has this algorithm: `signExchange`.
     HostKey(String),
+    /// The client wants proof that the server has these keys, given as blobs: `answerProof`.
+    ProveKeys(Vector<Vector<u8>>),
     /// The user of this name asks to log in: `answerAuth`.
     Auth(String, AuthMethod),
     /// The client opens a session channel: `accept` or `refuse`.
@@ -213,11 +215,56 @@ impl Server {
     }
 
     /// Answers `HostKey`.
-    public fn signExchange(borrow mut this, key: borrow HostKey) -> Result<void, SshError> {
-        let blob = key.blob();
-        let hash = this.transport.hashWith(blob.view());
-        let signature = key.sign(hash.view());
-        return this.transport.signed(blob.view(), hash, signature.view());
+    public fn signExchange(borrow mut this, keys: borrow HostKeys) -> Result<void, SshError> {
+        let algorithm = this.hostAlgorithm();
+        let blob = keys.blob(algorithm.view()) ?? { return Err(SshError.KeyExchange); };
+        let hash = this.exchangeHash(blob.view());
+        let signature = keys.sign(algorithm.view(), hash.view()) ?? { return Err(SshError.KeyExchange); };
+        return this.finishExchange(blob.view(), hash, signature.view());
+    }
+
+    /// The same in two steps, for a caller whose keys are elsewhere: what must be signed when the server shows `blob`.
+    public fn exchangeHash(borrow mut this, blob: Slice<u8>) -> Vector<u8> => this.transport.hashWith(blob);
+
+    public fn finishExchange(
+        borrow mut this,
+        blob: Slice<u8>,
+        hash: Vector<u8>,
+        signature: Slice<u8>,
+    ) -> Result<void, SshError> => this.transport.signed(blob, hash, signature);
+
+    /// The host key algorithm that the last key exchange chose.
+    public fn hostAlgorithm(borrow this) -> String => match (borrow this.transport.choice) {
+        Some(c) => c.hostKey.clone(),
+        null => String.create(),
+    };
+
+    /// Tells the client every key this server has (`hostkeys-00@openssh.com`), so that it can learn new ones and forget
+    /// old ones. It may ask for proof: `ProveKeys`.
+    public fn announceKeys(borrow mut this, blobs: Slice<Vector<u8>>) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        m.push(MSG_GLOBAL_REQUEST);
+        Wire.string(mut m, "hostkeys-00@openssh.com".bytes());
+        Wire.boolean(mut m, false);
+        for (b in blobs) { Wire.string(mut m, b.view()); }
+        return this.transport.send(m);
+    }
+
+    /// The client expects the algorithm of the key exchange, if that was with an RSA key.
+    public fn proofAlgorithm(borrow this) -> StringView<static> =>
+        if (plainName(this.hostAlgorithm().view()) == "rsa-sha2-256") "rsa-sha2-256" else "rsa-sha2-512";
+
+    /// Answers `ProveKeys` with the signatures, in order; null for a refusal.
+    public fn answerProof(borrow mut this, signatures: Vector<Vector<u8>>?) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        match (signatures) {
+            Some(list) => {
+                m.push(MSG_REQUEST_SUCCESS);
+                for (s in list.view()) { Wire.string(mut m, s.view()); }
+            }
+            null => { m.push(MSG_REQUEST_FAILURE); }
+        }
+        return this.transport.send(m);
     }
 
     fn message(borrow mut this, m: Slice<u8>) -> Result<Event?, SshError> {
@@ -246,7 +293,7 @@ impl Server {
                     if (this.phase == AuthPhase.Before) {
                         return Err(SshError.Unexpected);
                     }
-                    return this.authRequest(m, r);
+                    return this.authRequest(r);
                 }
                 _ => { return Err(SshError.Unexpected); }
             }
@@ -289,7 +336,7 @@ impl Server {
         return Ok(null);
     }
 
-    fn authRequest(borrow mut this, whole: Slice<u8>, request: Reader) -> Result<Event?, SshError> {
+    fn authRequest(borrow mut this, request: Reader) -> Result<Event?, SshError> {
         var r = request;
         let user = r.text()?;
         let service = r.text()?;
@@ -318,22 +365,16 @@ impl Server {
                 let signed = r.boolean()?;
                 let algorithm = r.text()?;
                 let blob = r.string()?;
-                let known = listHas(signatureAlgorithms(), algorithm) && blobType(blob) == keyTypeOf(algorithm);
-                var good = false;
+                let known = holdsName(this.transport.algorithms.userKeys.view(), algorithm) &&
+                    blobType(blob) == keyTypeOf(algorithm);
+                var signature: Vector<u8>? = null;
                 if (signed) {
-                    let covered = whole[..whole.length - r.left()];
-                    let signature = r.string()?;
-                    r.end()?;
-                    if (known) {
-                        good = match (PublicKey.parse(blob)) {
-                            Ok(key) => key.verify(algorithm, this.signedText(covered).view(), signature),
-                            Err(_) => false,
-                        };
-                    }
-                } else {
-                    r.end()?;
+                    var s = Vector<u8>.create();
+                    s.extend(r.string()?);
+                    signature = Some(s);
                 }
-                if (!known || (signed && !good)) {
+                r.end()?;
+                if (!known) {
                     this.fail()?;
                     return Ok(null);
                 }
@@ -345,7 +386,7 @@ impl Server {
                 copy.extend(blob);
                 return Ok(Some(Event.Auth(
                     String.from(user),
-                    AuthMethod.PublicKey(String.from(algorithm), copy, signed),
+                    AuthMethod.PublicKey(String.from(algorithm), copy, signature),
                 )));
             }
             _ => {
@@ -355,15 +396,33 @@ impl Server {
         }
     }
 
-    /// What a login's signature covers (RFC 4252 §7): the session, then the request up to the signature.
-    fn signedText(borrow this, request: Slice<u8>) -> Vector<u8> {
-        var out = Vector<u8>.create();
-        Wire.string(mut out, this.transport.session.view());
-        out.extend(request);
-        return out;
+    /// The identifier of the session, which logins sign: the first key exchange's hash.
+    public fn session(borrow this) -> Slice<u8> => this.transport.session.view();
+
+    /// Puts other limits in place, once it is known who logs in.
+    public fn setLimits(borrow mut this, limits: Limits) {
+        this.limits = limits;
     }
 
-    /// Answers `Auth`. `KeyWouldDo` is for a key that came without a signature; `Success` for one that had it.
+    /// How many bytes one set of keys may protect (`RekeyLimit`); at most a gigabyte in any case.
+    public fn setRekeyBytes(borrow mut this, bytes: u64) {
+        this.transport.rekeyBytes = if (bytes == 0 || bytes > REKEY_BYTES) REKEY_BYTES else bytes;
+    }
+
+    /// Changes the keys now, unless they are being changed already.
+    public fn rekey(borrow mut this) -> Result<void, SshError> =>
+        if (this.transport.phase == KexPhase.Idle) this.transport.offer() else Ok();
+
+    /// Asks the client for a sign of life (`ClientAliveInterval`): whatever it answers is one.
+    public fn keepAlive(borrow mut this) -> Result<void, SshError> {
+        var m = Vector<u8>.create();
+        m.push(MSG_GLOBAL_REQUEST);
+        Wire.string(mut m, "keepalive@openssh.com".bytes());
+        Wire.boolean(mut m, true);
+        return this.transport.send(m);
+    }
+
+    /// Answers `Auth`. `KeyWouldDo` is for a key that came without a signature; `Success` for one that `verifyLogin` takes.
     public fn answerAuth(borrow mut this, answer: AuthAnswer) -> Result<void, SshError> {
         if (!this.waiting) {
             return Err(SshError.Unexpected);
@@ -415,8 +474,18 @@ impl Server {
 
     fn globalRequest(borrow mut this, request: Reader) -> Result<Event?, SshError> {
         var r = request;
-        let _ = r.text()?;
-        if (r.boolean()?) {
+        let name = r.text()?;
+        let wanted = r.boolean()?;
+        if (name == "hostkeys-prove-00@openssh.com" && wanted) {
+            var blobs = Vector<Vector<u8>>.create();
+            while (r.left() > 0) {
+                var b = Vector<u8>.create();
+                b.extend(r.string()?);
+                blobs.push(b);
+            }
+            return Ok(Some(Event.ProveKeys(blobs)));
+        }
+        if (wanted) {
             // Nothing is offered yet; a keep-alive only wants any answer.
             var m = Vector<u8>.create();
             m.push(MSG_REQUEST_FAILURE);
@@ -751,4 +820,40 @@ impl Server {
         Wire.string(mut m, "".bytes());
         return this.transport.send(m);
     }
+}
+
+/// What proves in the session `session` that a server has the key `blob`: this, signed with it, under `proofAlgorithm`
+/// for an RSA key.
+public fn proofText(session: Slice<u8>, blob: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    Wire.string(mut out, "hostkeys-prove-00@openssh.com".bytes());
+    Wire.string(mut out, session);
+    Wire.string(mut out, blob);
+    return out;
+}
+
+/// Whether `signature` is the one that logs `user` in with the key or certificate `blob` in the session `session`
+/// (RFC 4252 §7).
+public fn verifyLogin(
+    session: Slice<u8>,
+    user: StringView,
+    algorithm: StringView,
+    blob: Slice<u8>,
+    signature: Slice<u8>,
+) -> bool {
+    if (session.length == 0 || blobType(blob) != keyTypeOf(algorithm)) {
+        return false;
+    }
+    let offer = Offer.of(blob) ?? { return false; };
+    let Ok(key) = PublicKey.parse(offer.key.view()) else { return false; };
+    var text = Vector<u8>.create();
+    Wire.string(mut text, session);
+    text.push(MSG_USERAUTH_REQUEST);
+    Wire.string(mut text, user.bytes());
+    Wire.string(mut text, "ssh-connection".bytes());
+    Wire.string(mut text, "publickey".bytes());
+    Wire.boolean(mut text, true);
+    Wire.string(mut text, algorithm.bytes());
+    Wire.string(mut text, blob);
+    return key.verify(plainName(algorithm), text.view(), signature);
 }

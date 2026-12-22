@@ -3,7 +3,10 @@
 import ceetls.Ed25519PrivateKey;
 import ceetls.P256PrivateKey;
 import ceetls.P384PrivateKey;
+import ceetls.RsaHash;
+import ceetls.RsaPrivateKey;
 import ceetls.Sha384;
+import ceetls.Sha512;
 
 /// Why a private key file could not be read.
 @derive(Equal)
@@ -22,6 +25,8 @@ public enum HostKey {
     Ed25519(Ed25519PrivateKey),
     P256(P256PrivateKey),
     P384(P384PrivateKey),
+    /// With its public key's blob.
+    Rsa(RsaPrivateKey, Vector<u8>),
 }
 
 const BEGIN_KEY: StringView = "-----BEGIN OPENSSH PRIVATE KEY-----";
@@ -35,8 +40,9 @@ impl HostKey {
         return Ok(HostKey.Ed25519(k));
     }
 
-    /// The name of the key's type, which is also its signature algorithm's.
-    public fn algorithm(borrow this) -> StringView<static> => match (this) {
+    /// The name of the key's type.
+    public fn kind(borrow this) -> StringView<static> => match (this) {
+        HostKey.Rsa(_, _) => "ssh-rsa",
         HostKey.Ed25519(_) => "ssh-ed25519",
         HostKey.P256(_) => "ecdsa-sha2-nistp256",
         HostKey.P384(_) => "ecdsa-sha2-nistp384",
@@ -45,7 +51,11 @@ impl HostKey {
     /// The public key's blob.
     public fn blob(borrow this) -> Vector<u8> {
         var out = Vector<u8>.create();
-        Wire.string(mut out, this.algorithm().bytes());
+        match (this) {
+            HostKey.Rsa(_, b) => { return b.clone(); }
+            _ => {}
+        }
+        Wire.string(mut out, this.kind().bytes());
         match (this) {
             HostKey.Ed25519(k) => {
                 let p = k.publicKey();
@@ -61,14 +71,32 @@ impl HostKey {
                 Wire.string(mut out, "nistp384".bytes());
                 Wire.string(mut out, p[..]);
             }
+            HostKey.Rsa(_, _) => {}
         }
         return out;
     }
 
-    /// The signature blob of `data`.
-    public fn sign(borrow this, data: Slice<u8>) -> Vector<u8> {
+    /// The signature blob of `data` under `algorithm`, one that `keyTypeOf` says is this key's; an RSA key signs with
+    /// SHA-512 unless it says otherwise. Empty if the signature cannot be made.
+    public fn sign(borrow this, algorithm: StringView, data: Slice<u8>) -> Vector<u8> {
         var out = Vector<u8>.create();
-        Wire.string(mut out, this.algorithm().bytes());
+        match (this) {
+            HostKey.Rsa(k, _) => {
+                let short = algorithm == "rsa-sha2-256";
+                var s = Vector<u8>.create();
+                s.resize(k.modulusLength(), 0);
+                let good = if (short) k.signPkcs1(RsaHash.Sha256, Sha256.of(data)[..], s.viewMut()) else k.signPkcs1(
+                    RsaHash.Sha512, Sha512.of(data)[..], s.viewMut(),
+                );
+                if (good) {
+                    Wire.string(mut out, (if (short) "rsa-sha2-256" else "rsa-sha2-512").bytes());
+                    Wire.string(mut out, s.view());
+                }
+                return out;
+            }
+            _ => {}
+        }
+        Wire.string(mut out, this.kind().bytes());
         var inner = Vector<u8>.create();
         match (this) {
             HostKey.Ed25519(k) => {
@@ -85,6 +113,7 @@ impl HostKey {
                 Wire.mpint(mut inner, s[..48]);
                 Wire.mpint(mut inner, s[48..]);
             }
+            HostKey.Rsa(_, _) => {}
         }
         Wire.string(mut out, inner.view());
         return out;
@@ -149,6 +178,25 @@ impl HostKey {
                 let d = HostKey.scalar(mut s, 48)?;
                 let k = P384PrivateKey.fromBytes(d.view()) ?? { return Err(SshError.Malformed); };
                 HostKey.P384(k)
+            }
+            "ssh-rsa" => {
+                let n = s.mpint()?;
+                let e = s.mpint()?;
+                let d = s.mpint()?;
+                let inverse = s.mpint()?;
+                let p = s.mpint()?;
+                let q = s.mpint()?;
+                // The file has d alone, and signing takes it modulo p - 1 and q - 1.
+                var dp = remainderOfPrime(d, p) ?? { return Err(SshError.Malformed); };
+                var dq = remainderOfPrime(d, q) ?? { return Err(SshError.Malformed); };
+                let k = RsaPrivateKey.fromComponents(n, e, p, q, dp.view(), dq.view(), inverse);
+                wipeBytes(dp.viewMut());
+                wipeBytes(dq.viewMut());
+                var blob = Vector<u8>.create();
+                Wire.string(mut blob, "ssh-rsa".bytes());
+                Wire.mpint(mut blob, e);
+                Wire.mpint(mut blob, n);
+                HostKey.Rsa(k ?? { return Err(SshError.Malformed); }, blob)
             }
             _ => { return Ok(Err(KeyFileError.Unsupported)); }
         };
@@ -225,12 +273,141 @@ impl HostKey {
 
     /// The line of a `.pub` file.
     public fn publicLine(borrow this, comment: StringView) -> String {
-        var out = String.from(this.algorithm());
+        var out = String.from(this.kind());
         out.append(" ");
         out.append(Base64.encode(this.blob().view(), true).view());
         out.append(" ");
         out.append(comment);
         out.append("\n");
         return out;
+    }
+}
+
+/// `number` modulo `prime` - 1, both big-endian; null unless the prime is odd and has a sensible length. Every bit takes
+/// the same work, whatever it is.
+fn remainderOfPrime(number: Slice<u8>, prime: Slice<u8>) -> Vector<u8>? {
+    if (prime.length < 32 || prime.length > 1024 || number.length > 2048 || (prime[prime.length - 1] & 1) == 0) {
+        return null;
+    }
+    let size = prime.length;
+    var out = Vector<u8>.create();
+    out.resize(size, 0);
+    var less = Vector<u8>.create();
+    less.resize(size, 0);
+    for (byte in number) {
+        for (k in 0u32..8) {
+            // Twice what there is, and the next bit; then once less the modulus, if that is not below zero.
+            var carry = (byte >> (7 - k)) & 1;
+            for (i in 1..size + 1) {
+                let b = out[size - i];
+                out[size - i] = (b << 1) | carry;
+                carry = b >> 7;
+            }
+            var borrowed: u32 = 0;
+            for (i in 1..size + 1) {
+                let m = if (i == 1) prime[size - 1] - 1 else prime[size - i];
+                let d = (out[size - i] as u32).wrappingSub(m as u32).wrappingSub(borrowed);
+                less[size - i] = truncate<u8>(d);
+                borrowed = (d >> 8) & 1;
+            }
+            // Keep the difference when the doubling overflowed or nothing was borrowed.
+            let keep = 0u8.wrappingSub(carry | (1 - truncate<u8>(borrowed)));
+            for (i in 0..size) { out[i] = (less[i] & keep) | (out[i] & ~keep); }
+        }
+    }
+    wipeBytes(less.viewMut());
+    return out;
+}
+
+/// The keys a server shows, each with its certificate if it has one.
+public struct HostKeys {
+    keys: Vector<HostKey>;
+    certificates: Vector<Vector<u8>>;
+
+    public fn create() -> HostKeys => HostKeys {
+        keys: Vector<HostKey>.create(),
+        certificates: Vector<Vector<u8>>.create(),
+    };
+
+    public fn count(borrow this) -> usize => this.keys.length;
+
+    /// Adds a key, unless there is one of its type; false then.
+    public fn add(borrow mut this, key: HostKey) -> bool {
+        for (k in this.keys.view()) {
+            if (k.kind() == key.kind()) { return false; }
+        }
+        this.keys.push(key);
+        this.certificates.push(Vector<u8>.create());
+        return true;
+    }
+
+    /// Adds a certificate (a key blob) to the key it is for; false if it is not a host's, or for none of the keys.
+    public fn certify(borrow mut this, blob: Slice<u8>) -> bool {
+        let Ok(c) = Certificate.parse(blob) else { return false; };
+        match (c.kind) {
+            CertificateKind.Host => {}
+            CertificateKind.User => { return false; }
+        }
+        for (i in 0..this.keys.length) {
+            if (this.keys[i].blob().view() == c.key.view()) {
+                this.certificates[i].clear();
+                this.certificates[i].extend(blob);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Which key answers for `algorithm`.
+    fn at(borrow this, algorithm: StringView) -> usize? {
+        for (i in 0..this.keys.length) {
+            if (this.keys[i].kind() == keyTypeOf(plainName(algorithm)) &&
+                (!isCertificate(algorithm) || this.certificates[i].length > 0)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// Those of `wanted` that these keys can do.
+    public fn algorithms(borrow this, wanted: Slice<String>) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (a in wanted) {
+            if (this.at(a.view()).isSome()) { out.push(a.clone()); }
+        }
+        return out;
+    }
+
+    /// What the server shows under `algorithm`: the key's blob, or its certificate.
+    public fn blob(borrow this, algorithm: StringView) -> Vector<u8>? {
+        let i = this.at(algorithm)?;
+        return if (isCertificate(algorithm)) Some(this.certificates[i].clone()) else Some(this.keys[i].blob());
+    }
+
+    /// The signature of `data` under `algorithm`.
+    public fn sign(borrow this, algorithm: StringView, data: Slice<u8>) -> Vector<u8>? {
+        let s = this.keys[this.at(algorithm)?].sign(plainName(algorithm), data);
+        return if (s.length == 0) null else Some(s);
+    }
+
+    /// Every key's blob, and then the certificates.
+    public fn blobs(borrow this) -> Vector<Vector<u8>> {
+        var out = Vector<Vector<u8>>.create();
+        for (k in this.keys.view()) { out.push(k.blob()); }
+        for (c in this.certificates.view()) {
+            if (c.length > 0) { out.push(c.clone()); }
+        }
+        return out;
+    }
+
+    /// The signature of `data` by the key whose blob is `blob`; for an RSA key, under `rsa`.
+    public fn signWith(borrow this, blob: Slice<u8>, rsa: StringView, data: Slice<u8>) -> Vector<u8>? {
+        for (k in this.keys.view()) {
+            if (k.blob().view() == blob) {
+                let s = k.sign(rsa, data);
+                return if (s.length == 0) null else Some(s);
+            }
+        }
+        return null;
     }
 }

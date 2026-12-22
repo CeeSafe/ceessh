@@ -1,0 +1,112 @@
+// The configuration's files, and what the configuration names: the host keys.
+
+import ceessh;
+
+/// Where files that are not named whole are looked for.
+const CONFIG_FOLDER: StringView = "/etc/ssh/";
+
+struct SystemFiles {}
+
+impl ConfigFiles for SystemFiles {
+    fn read(borrow this, path: StringView) -> String? => readText(path);
+
+    fn matching(borrow this, pattern: StringView) -> Vector<String> {
+        var full = String.create();
+        if (!pattern.startsWith("/")) { full.append(CONFIG_FOLDER); }
+        full.append(pattern);
+        var out = Vector<String>.create();
+        out.push(String.create());
+        for (part in full.view()[1..].split("/")) {
+            var next = Vector<String>.create();
+            let plain = part.indexOf("*").isNull() && part.indexOf("?").isNull();
+            for (folder in out.view()) {
+                if (plain) {
+                    next.push(under(folder.view(), part));
+                    continue;
+                }
+                let Ok(entries) = Directory.entries(if (folder.length == 0) "/" else folder.view()) else { continue; };
+                for (e in entries.view()) {
+                    let bytes = nameBytes(e.name.clone());
+                    let name = StringView.fromUtf8(bytes.view()) ?? { continue; };
+                    // A pattern finds a hidden file only by its dot, as in a shell.
+                    if (matches(part, name) && (!name.startsWith(".") || part.startsWith("."))) {
+                        next.push(under(folder.view(), name));
+                    }
+                }
+            }
+            out = next;
+        }
+        out.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+        var there = Vector<String>.create();
+        for (f in out.view()) {
+            if (File.status(f.view()).isOk()) { there.push(f.clone()); }
+        }
+        return there;
+    }
+}
+
+fn under(folder: StringView, name: StringView) -> String {
+    var out = String.from(folder);
+    out.append("/");
+    out.append(name);
+    return out;
+}
+
+/// The host keys that can be used, one for each type, with their certificates. The usual files need not all be there; the
+/// ones the configuration names should.
+fn loadKeys(config: borrow Config) -> HostKeys {
+    var keys = HostKeys.create();
+    let usual = !config.has("hostkey");
+    let me = effectiveUser();
+    for (path in config.words("hostkey")) {
+        let Ok(status) = File.status(path.view()) else {
+            if (!usual) { logFile(path.view(), "there is no such host key"); }
+            continue;
+        };
+        if ((status.permissions & 0o077) != 0 && (status.user == me || me == 0)) {
+            logFile(path.view(), "can be read by others: not used");
+            continue;
+        }
+        var text = readText(path.view()) ?? {
+            logFile(path.view(), "cannot be read");
+            continue;
+        };
+        match (HostKey.fromFile(text.view().bytes())) {
+            Ok(k) => { let _ = keys.add(k); }
+            Err(e) => {
+                logFile(path.view(), match (e) {
+                    KeyFileError.Encrypted => "has a passphrase: not used",
+                    KeyFileError.Unsupported => "is of a type that is not supported: not used",
+                    _ => "is not an OpenSSH private key: not used",
+                });
+            }
+        }
+    }
+    for (path in config.words("hostcertificate")) {
+        let text = readText(path.view()) ?? {
+            logFile(path.view(), "cannot be read");
+            continue;
+        };
+        if (!certifyKeys(mut keys, text.view())) {
+            logFile(path.view(), "is not a certificate of one of the host keys: not used");
+        }
+    }
+    return keys;
+}
+
+/// Adds the certificate of a `-cert.pub` file.
+fn certifyKeys(keys: borrow mut HostKeys, text: StringView) -> bool {
+    let first = text.trim().splitOnce(" ") ?? { return false; };
+    let data = match (first.right.trim().splitOnce(" ")) {
+        Some(h) => h.left,
+        null => first.right.trim(),
+    };
+    let blob = Base64.decode(data.bytes()) ?? { return false; };
+    return keys.certify(blob.view());
+}
+
+fn logFile(path: StringView, what: StringView) {
+    var line = String.create();
+    line.format($"{path}: {what}");
+    logAt(LOG_ERROR, line.view());
+}

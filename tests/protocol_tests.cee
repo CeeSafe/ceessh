@@ -66,13 +66,26 @@ const KEY_LINE: StringView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL5aHr2Fh59iEl
 
 fn keyBlob() -> Vector<u8> => Base64.decode(KEY_LINE["ssh-ed25519 ".length..].bytes())!;
 
-fn grantFor(options: StringView) -> Grant? {
+fn peerOf(user: StringView, address: StringView) -> Peer => Peer {
+    user: String.from(user),
+    known: true,
+    groups: Vector<String>.create(),
+    host: String.from(address),
+    address: String.from(address),
+    localAddress: String.from("192.0.2.9"),
+    localPort: 22,
+};
+
+fn grantAt(options: StringView, address: StringView, now: u64) -> Grant? {
     var text = String.from("# a comment\n\nssh-ed25519 AAAA other\n");
     text.append(options);
     text.append(KEY_LINE);
     text.append(" someone@somewhere\n");
-    return findKey(text.view(), keyBlob().view());
+    var why = String.create();
+    return grantFromKeys(text.view(), Offer.of(keyBlob().view())!, peerOf("me", address), now, mut why);
 }
+
+fn grantFor(options: StringView) -> Grant? => grantAt(options, "10.1.2.3", 1767225600); // 2026
 
 @test
 fn authorizedKeys() -> Result<void, TestFailure> {
@@ -84,29 +97,53 @@ fn authorizedKeys() -> Result<void, TestFailure> {
     Check.isTrue(grantFor("restrict,pty ")!.terminal, "pty after restrict")?;
     // An option that is not known may be a restriction: the key is not used.
     for (o in [
-        "from=\"10.0.0.0/8\" ", "expiry-time=\"20260101\" ", "cert-authority ", "command=\"x ", "command=\"\" ", "command ",
+        "from=\"10.2.0.0/16\" ", "from=\"!10.1.2.3,*\" ", "expiry-time=\"20251231Z\" ", "expiry-time=\"2026\" ", "cert-authority ", "command=\"x ", "command=\"\" ", "command ",
         "no-pty=\"x\" ", "no-ptyx ", "command=\"a\",command=\"b\" ", "no-pty\"x\" ",
     ]) {
         Check.isTrue(grantFor(o).isNull(), o)?;
     }
-    Check.isTrue(findKey(KEY_LINE, "other".bytes()).isNull(), "another key")?;
+    for (o in [
+        "from=\"192.0.2.1,10.0.0.0/8\" ", "expiry-time=\"20260102Z\" ", "from=\"10.1.*\",expiry-time=\"202601010001Z\" ",
+        "no-touch-required ", "permitopen=\"a:1\",permitopen=\"b:2\" ",
+    ]) {
+        Check.isTrue(grantFor(o).isSome(), o)?;
+    }
     // The key inside another line's comment or option is not a key.
     var trick = String.from("command=\"");
     trick.append(KEY_LINE);
     trick.append("\" ssh-ed25519 AAAA\nssh-ed25519 AAAA ");
     trick.append(KEY_LINE);
-    Check.isTrue(findKey(trick.view(), keyBlob().view()).isNull(), "a key in a comment")?;
+    var why = String.create();
+    let hit = grantFromKeys(trick.view(), Offer.of(keyBlob().view())!, peerOf("me", "::1"), 0, mut why);
+    Check.isTrue(hit.isNull(), "a key in a comment")?;
     return Ok();
 }
 
-fn refusedLine(line: StringView) -> bool {
-    var c = Config.defaults();
-    return c.read(line).isErr();
+struct NoFiles {}
+
+impl ConfigFiles for NoFiles {
+    fn read(borrow this, path: StringView) -> String? => match (path) {
+        "main" => Some(String.from("Include one two\nMatch User x\nInclude three\nPermitTTY no\n")),
+        "one" => Some(String.from("Match User y\nBanner /one\n")),
+        "two" => Some(String.from("Banner /two\n")),
+        "three" => Some(String.from("ForceCommand  a  \"b\"\nMatch all\nMaxSessions 3\n")),
+        _ => null,
+    };
+    fn matching(borrow this, pattern: StringView) -> Vector<String> {
+        var out = Vector<String>.create();
+        out.push(String.from(pattern));
+        return out;
+    }
+}
+
+fn configOf(text: StringView, peer: (borrow Peer)?) -> Result<Config, ConfigError> {
+    var source = ConfigSource.create();
+    for (line in text.split("\n")) { source.addLine("a file", 1, 0, line)?; }
+    return Config.from(source, peer);
 }
 
 @test
 fn configuration() -> Result<void, TestFailure> {
-    var c = Config.defaults();
     let text = """
         # sshd_config
         Port 2200
@@ -116,27 +153,99 @@ fn configuration() -> Result<void, TestFailure> {
         PermitRootLogin no   # trailing
         Subsystem sftp "/usr/libexec/sftp server" -l INFO
         AcceptEnv LANG LC_*
-        AllowUsers a* bob
+        AllowUsers a* bob carol@10.0.0.0/8,!10.1.2.3 dave@10.*
         DenyUsers alice
         Ciphers aes256-ctr,aes128-ctr
         PasswordAuthentication no
+        Match User bob
+            Banner /bob
+            AcceptEnv BOB
+        Match Address 10.0.0.0/8 User "dave,!x"
+            Banner /ten
+            MaxAuthTries 2
+        Match Address 10.1.2.3
+            Banner /late
         """;
-    Check.isTrue(c.read(text).isOk(), "the file is taken")?;
-    c.finish();
-    Check.equalU64(2, c.ports.length as u64)?;
-    Check.equalU64(90, c.loginGraceSeconds)?; // the first value counts
-    Check.isTrue(c.rootLogin == RootLogin.No, "PermitRootLogin")?;
-    Check.equalText("/usr/libexec/sftp server -l INFO", c.subsystems[0].command.view())?;
+    let Ok(c) = configOf(text, null) else { return Check.isTrue(false, "the file is taken"); };
+    Check.equalU64(2, c.ports().length as u64)?;
+    Check.equalU64(90, c.number("logingracetime"))?; // the first value counts
+    Check.equalText("no", c.text("permitrootlogin")!)?;
+    Check.equalText("/usr/libexec/sftp server -l INFO", subsystemCommand(c, "sftp")!.view())?;
     Check.isTrue(c.acceptsVariable("LC_ALL") && !c.acceptsVariable("LD_PRELOAD"), "AcceptEnv")?;
-    Check.isTrue(c.admits("bob") && c.admits("adam") && !c.admits("alice") && !c.admits("carol"), "users")?;
-    Check.equalU64(2, c.algorithms.ciphers.length as u64)?;
+    let from = "10.1.2.3";
+    for (good in ["bob", "adam", "dave"]) { Check.isTrue(c.admits(peerOf(good, from)), good)?; }
+    for (bad in ["alice", "carol", "eve"]) { Check.isTrue(!c.admits(peerOf(bad, from)), bad)?; }
+    Check.isTrue(c.admits(peerOf("carol", "10.1.2.4")), "a network")?;
+    Check.isTrue(!c.admits(peerOf("dave", "11.0.0.1")), "a pattern of addresses")?;
+    Check.equalU64(2, c.algorithms().ciphers.length as u64)?;
+    Check.isTrue(c.text("banner").isNull(), "no block applies to no one")?;
+    // For a client, the first block that applies counts over the main section.
+    let bobPeer = peerOf("bob", from);
+    let Ok(bob) = configOf(text, Some(borrow bobPeer)) else { return Check.isTrue(false, "bob's"); };
+    Check.equalText("/bob", bob.text("banner")!)?;
+    Check.isTrue(bob.acceptsVariable("BOB") && !bob.acceptsVariable("LANG"), "a block's list takes the place")?;
+    let davePeer = peerOf("dave", from);
+    let Ok(dave) = configOf(text, Some(borrow davePeer)) else { return Check.isTrue(false, "dave's"); };
+    Check.equalText("/ten", dave.text("banner")!)?;
+    Check.equalU64(2, dave.limits().authTries as u64)?;
     for (bad in [
-        "PasswordAuthentication yes", "Match User x", "NoSuchKeyword 1", "Port 0", "Port x", "Port", "Ciphers 3des-cbc",
+        "PasswordAuthentication yes", "Match Nothing x", "Match User", "Match all User x", "Match Address 10.0.0.1/8",
+        "Match User x\nPort 22", "NoSuchKeyword 1", "Port 0", "Port x", "Port", "Ciphers 3des-cbc", "Ciphers +x",
         "PermitRootLogin maybe", "AllowTcpForwarding yes", "LoginGraceTime 1y", "Banner \"x", "UsePAM yes",
+        "Match User x\nPermitTTY maybe", "MaxStartups 10:30:5",
     ]) {
-        Check.isTrue(refusedLine(bad), bad)?;
+        Check.isTrue(configOf(bad, null).isErr(), bad)?;
+    }
+    // Files within files: a block ends with its file, and one under a block that does not apply never does.
+    var source = ConfigSource.create();
+    Check.isTrue(source.addFile(NoFiles {}, "main").isOk(), "the files are read")?;
+    let xPeer = peerOf("x", from);
+    let Ok(x) = Config.from(source, Some(borrow xPeer)) else { return Check.isTrue(false, "x's"); };
+    Check.equalText("/two", x.text("banner")!)?;
+    Check.equalText("a  \"b\"", x.text("forcecommand")!)?;
+    Check.isTrue(!x.flag("permittty") && x.number("maxsessions") == 3, "under the block")?;
+    let yPeer = peerOf("y", from);
+    let Ok(y) = Config.from(source, Some(borrow yPeer)) else { return Check.isTrue(false, "y's"); };
+    Check.equalText("/one", y.text("banner")!)?;
+    Check.isTrue(y.flag("permittty") && y.number("maxsessions") == 10, "outside the block")?;
+    return Ok();
+}
+
+@test
+fn algorithmLists() -> Result<void, TestFailure> {
+    for (pair in [
+        "-aes*|chacha20-poly1305@openssh.com", "aes256-ctr|aes256-ctr",
+        "^aes256-ctr|aes256-ctr,chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr",
+    ]) {
+        let h = pair.splitOnce("|")!;
+        var line = String.from("Ciphers ");
+        line.append(h.left);
+        let Ok(c) = configOf(line.view(), null) else { return Check.isTrue(false, h.left); };
+        Check.equalText(h.right, joinNames(c.words("ciphers")).view())?;
     }
     return Ok();
+}
+
+@test
+fn addresses() -> Result<void, TestFailure> {
+    for (bad in [
+        "", "1.2.3", "1.2.3.4.5", "256.1.1.1", "1.2.3.-4", "+1.2.3.4", ":", ":::", "1::2::3", "1:2:3:4:5:6:7", "12345::", "::1.2.3",
+        "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::8:9",
+    ]) {
+        Check.isTrue(Address.parse(bad).isNull(), bad)?;
+    }
+    for (good in [
+        "10.1.2.3|10.0.0.0/8", "10.1.2.3|10.1.2.3", "2001:db8::1|2001:db8::/32", "::ffff:10.1.2.3|10.0.0.0/8", "fe80::1%eth0|fe80::/10",
+        "2001:db8:0:0:0:0:0:1|2001:db8::1", "::1|::1", "1.2.3.4|0.0.0.0/0", "10.1.2.3|!11.0.0.0/8,10.*",
+    ]) {
+        let h = good.splitOnce("|")!;
+        Check.isTrue(matchAddress(h.right, null, h.left) == Listed.Yes, good)?;
+    }
+    for (bad in ["10.1.2.3|10.1.2.0/31", "10.1.2.3|::/0", "::1|0.0.0.0/0", "11.0.0.1|10.0.0.0/8", "10.1.2.3|10.1.2.3/8"]) {
+        let h = bad.splitOnce("|")!;
+        Check.isTrue(matchAddress(h.right, null, h.left) == Listed.No, bad)?;
+    }
+    return Check.isTrue(matchAddress("10.*,!10.1.2.3", null, "10.1.2.3") == Listed.Refused, "refused");
 }
 
 @test
@@ -145,7 +254,7 @@ fn hostKeyFiles() -> Result<void, TestFailure> {
     let Ok(text) = key.toFile("a comment") else { return Check.fail("no file"); };
     let Ok(back) = HostKey.fromFile(text.view().bytes()) else { return Check.fail("not read back"); };
     Check.equalBytes(key.blob().view(), back.blob().view())?;
-    let signature = back.sign("data".bytes());
+    let signature = back.sign("", "data".bytes());
     let Ok(public) = PublicKey.parse(key.blob().view()) else { return Check.fail("no public key"); };
     Check.isTrue(public.verify("ssh-ed25519", "data".bytes(), signature.view()), "its signature")?;
     Check.isTrue(!public.verify("ssh-ed25519", "datb".bytes(), signature.view()), "other data")?;

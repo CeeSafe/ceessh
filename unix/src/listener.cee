@@ -1,0 +1,482 @@
+// The listener: it accepts connections and starts a monitor for each, within the configuration's limits, and keeps
+// clients out that misbehaved a moment ago.
+
+import ceessh;
+
+/// A connection being served.
+struct Child {
+    pid: i32;
+    /// The read end of a pipe whose other end closes when the user has logged in.
+    waiting: Fd;
+    /// The client's network, for the limits of one source.
+    source: Address?;
+}
+
+/// A source of connections that is being punished.
+struct Penalty {
+    source: Address;
+    /// Until when, in milliseconds of the clock that goes only forward.
+    until: u64;
+}
+
+struct Punishments {
+    on: bool;
+    crash: u64;
+    failure: u64;
+    noLogin: u64;
+    unknownUser: u64;
+    tooLate: u64;
+    refused: u64;
+    most: u64;
+    least: u64;
+    sources: usize;
+    exempt: String;
+}
+
+/// `PerSourcePenalties`, in milliseconds; the error is a word that is not understood.
+fn punishmentsOf(config: borrow Config) -> Result<Punishments, String> {
+    var p = Punishments {
+        on: true,
+        crash: 90000,
+        failure: 5000,
+        noLogin: 1000,
+        unknownUser: 5000,
+        tooLate: 10000,
+        refused: 10000,
+        most: 600000,
+        least: 15000,
+        sources: 65536,
+        exempt: String.from(config.text("persourcepenaltyexemptlist") ?? ""),
+    };
+    for (w in config.words("persourcepenalties")) {
+        if (w.view() == "no") {
+            p.on = false;
+            continue;
+        }
+        if (w.view() == "yes") {
+            continue;
+        }
+        let h = w.view().splitOnce(":") ?? { return Err(w.clone()); };
+        if (h.left == "overflow" || h.left == "overflow6") {
+            // When there are too many sources, the oldest go: `permissive`. Turning everyone away is not offered.
+            if (h.right != "permissive") { return Err(w.clone()); }
+            continue;
+        }
+        if (h.left == "max-sources4" || h.left == "max-sources6") {
+            p.sources = h.right.parseInt<u32>() ?? { return Err(w.clone()); } as usize;
+            continue;
+        }
+        let time = (seconds(h.right) ?? { return Err(w.clone()); }) * 1000;
+        match (h.left) {
+            "crash" => { p.crash = time; }
+            "authfail" => { p.failure = time; }
+            "noauth" => { p.noLogin = time; }
+            "invaliduser" => { p.unknownUser = time; }
+            "grace-exceeded" => { p.tooLate = time; }
+            "refuseconnection" => { p.refused = time; }
+            "max" => { p.most = time; }
+            "min" => { p.least = time; }
+            _ => { return Err(w.clone()); }
+        }
+    }
+    return Ok(p);
+}
+
+struct Listener {
+    config: Config;
+    listeners: Vector<Fd>;
+    children: Vector<Child>;
+    startups: Startups;
+    perSource: u32?;
+    /// How many bits of an address are its network.
+    bits4: u32;
+    bits6: u32;
+    punishments: Punishments;
+    penalties: Vector<Penalty>;
+    arguments: Vector<String>;
+}
+
+/// What the signals ask for; the handlers write a letter to `WAKE_PIPE` and nothing else.
+static mut WAKE_PIPE: i32 = -1;
+
+/// Safety: `write` may be called in a signal handler, and the descriptor is set once, before the handlers are.
+@callback
+fn listenerSignal(number: i32) {
+    let letter: u8 = if (number == SIGCHLD) 'c' else if (number == SIGHUP) 'h' else 't';
+    let b = [letter];
+    unsafe { write(WAKE_PIPE, borrow b[0] as *u8 as *void, 1); }
+}
+
+/// Listens where the configuration says, until a signal ends it. `again` is this program's whole command line, for SIGHUP;
+/// `arguments` are its options, for the other processes.
+/// Safety: the handlers and their descriptor are set before any child can end; descriptors are this process's own.
+fn listenAndServe(config: Config, arguments: Vector<String>, again: Vector<String>) -> never {
+    let punishments = match (punishmentsOf(config)) {
+        Ok(p) => p,
+        Err(word) => {
+            var line = String.create();
+            line.format($"PerSourcePenalties has a word that is not known: {word}");
+            die(line.view());
+        }
+    };
+    let bits = config.text("persourcenetblocksize") ?? "32:128";
+    let halves = bits.splitOnce(":");
+    let four = (match (halves) { Some(h) => h.left, null => bits }).parseInt<u32>() ?? 32;
+    let six = (match (halves) { Some(h) => h.right, null => "128" }).parseInt<u32>() ?? 128;
+    let rate = startups(config.text("maxstartups") ?? "10:30:100")!;
+    let perSource = match (config.text("persourcemaxstartups")) {
+        Some(t) => t.parseInt<u32>(),
+        null => null,
+    };
+    var l = Listener {
+        config: config,
+        listeners: Vector<Fd>.create(),
+        children: Vector<Child>.create(),
+        startups: rate,
+        perSource: perSource,
+        bits4: if (four > 32) 32 else four,
+        bits6: if (six > 128) 128 else six,
+        punishments: punishments,
+        penalties: Vector<Penalty>.create(),
+        arguments: arguments,
+    };
+    openListeners(l.config, mut l.listeners);
+    if (l.listeners.length == 0) {
+        die("cannot listen on any address");
+    }
+    let wake = makePipe() ?? { die("no pipe"); };
+    unsafe {
+        WAKE_PIPE = wake.writer.n;
+        signal(SIGPIPE, ignoreSignal());
+        for (s in [SIGCHLD, SIGHUP, SIGTERM, SIGINT]) { signal(s, listenerSignal); }
+    }
+    let pidFile = String.from(l.config.text("pidfile") ?? "");
+    if (pidFile.length > 0) { writePid(pidFile.view()); }
+    var polls = Vector<PollEntry>.create();
+    var letters = [0u8; 64];
+    loop {
+        polls.clear();
+        polls.push(PollEntry { fd: wake.reader.n, events: truncate<i16>(POLLIN), ready: 0 });
+        for (s in l.listeners.view()) {
+            polls.push(PollEntry { fd: s.n, events: truncate<i16>(POLLIN), ready: 0 });
+        }
+        let first = polls.length;
+        for (c in l.children.view()) {
+            polls.push(PollEntry { fd: c.waiting.n, events: truncate<i16>(POLLIN), ready: 0 });
+        }
+        waitFor(mut polls, -1);
+        // The pipes of the logins first, by their places in the list.
+        for (i in 0..l.children.length) {
+            if (polls[first + i].ready != 0) { l.children[i].waiting.shut(); }
+        }
+        if (polls[0].ready != 0) {
+            loop {
+                match (wake.reader.read(mut letters[..])) {
+                    Transfer.Moved(n) => {
+                        for (c in letters[..n]) {
+                            if ((c == 'h' || c == 't') && pidFile.length > 0) { let _ = File.remove(pidFile.view()); }
+                            if (c == 't') {
+                                logLine("ending: a signal asks for it");
+                                Process.exit(0);
+                            }
+                            if (c == 'h') { l.restart(again.view()); }
+                        }
+                        if (n == 0) { break; }
+                    }
+                    _ => { break; }
+                }
+            }
+            l.reap();
+        }
+        for (i in 1..first) {
+            if (polls[i].ready != 0) { l.accept(polls[i].fd); }
+        }
+    }
+}
+
+impl Listener {
+    /// Starts this program again in its own place, with the configuration as it is now. The connections go on.
+    /// Safety: the texts live until `execve` or the end of the process.
+    fn restart(borrow mut this, again: Slice<String>) {
+        logLine("starting again: a signal asks for it");
+        this.listeners.clear();
+        let program = programPath();
+        let path = CText.of(program.view());
+        var words = CTexts.create();
+        for (a in again) { words.add(a.view()); }
+        var environment = CTexts.create();
+        environment.set("PATH", DEFAULT_PATH);
+        environment.set("CEESSHD_AGAIN", "1");
+        let argv = words.ptr();
+        let envp = environment.ptr();
+        unsafe { execve(path.ptr(), argv, envp); }
+        die("cannot start again");
+    }
+
+    /// Collects the monitors that have ended, and punishes the sources of those that ended badly.
+    /// Safety: `waitpid` writes one integer.
+    fn reap(borrow mut this) {
+        loop {
+            var status = 0i32;
+            let pid = unsafe { waitpid(-1, borrow mut status as *mut i32, WNOHANG) };
+            if (pid <= 0) {
+                return;
+            }
+            for (i in 0..this.children.length) {
+                if (this.children[i].pid != pid) {
+                    continue;
+                }
+                let child = this.children.swapRemove(i);
+                let bits = truncate<u32>(status);
+                let code = if ((bits & 0x7F) != 0) END_CRASH else truncate<i32>((bits >> 8) & 0xFF);
+                match (child.source) {
+                    Some(s) => { this.punish(s, code); }
+                    null => {}
+                }
+                break;
+            }
+        }
+    }
+
+    fn punish(borrow mut this, source: Address, code: i32) {
+        let p = borrow this.punishments;
+        let time = match (code) {
+            END_NO_LOGIN => p.noLogin,
+            END_TOO_LATE => p.tooLate,
+            END_CRASH => p.crash,
+            END_FAILED_LOGIN => p.failure,
+            END_REFUSED => p.refused,
+            END_NO_SUCH_USER => p.unknownUser,
+            _ => 0,
+        };
+        if (!p.on || time == 0) {
+            return;
+        }
+        let now = monotonicMillis();
+        let limit = now + p.most;
+        let most = p.sources;
+        for (i in 0..this.penalties.length) {
+            if (this.penalties[i].source == source) {
+                let from = if (this.penalties[i].until > now) this.penalties[i].until else now;
+                this.penalties[i].until = if (from + time > limit) limit else from + time;
+                return;
+            }
+        }
+        // Those that are over make room, and then the oldest.
+        var i: usize = 0;
+        while (i < this.penalties.length) {
+            if (this.penalties[i].until <= now) { this.penalties.swapRemove(i); } else { i += 1; }
+        }
+        if (this.penalties.length >= most && most > 0) { this.penalties.remove(0); }
+        this.penalties.push(Penalty { source: source, until: if (now + time > limit) limit else now + time });
+    }
+
+    /// Whether `source`'s penalties have added up to one that counts, and are not over.
+    fn isPunished(borrow this, source: borrow Address, host: StringView) -> bool {
+        if (!this.punishments.on ||
+            matchAddress(this.punishments.exempt.view(), null, host) == Listed.Yes) {
+            return false;
+        }
+        let now = monotonicMillis();
+        for (p in this.penalties.view()) {
+            if (p.source == source) { return p.until > now + this.punishments.least; }
+        }
+        return false;
+    }
+
+    /// Why a new connection from `source` is not served; null if it is.
+    fn refusal(borrow this, source: (borrow Address)?, host: StringView) -> StringView<static>? {
+        var waiting: u32 = 0;
+        var same: u32 = 0;
+        for (c in this.children.view()) {
+            if (!c.waiting.isOpen()) {
+                continue;
+            }
+            waiting += 1;
+            match (borrow c.source) {
+                Some(a) => { match (source) { Some(s) => { if (a == s) { same += 1; } } null => {} } }
+                null => {}
+            }
+        }
+        match (source) {
+            Some(s) => { if (this.isPunished(s, host)) { return "its source is being punished"; } }
+            null => {}
+        }
+        match (this.perSource) {
+            Some(n) => { if (same >= n) { return "too many from its source are logging in"; } }
+            null => {}
+        }
+        let s = this.startups;
+        if (waiting < s.start) {
+            return null;
+        }
+        if (waiting >= s.full) {
+            return "too many are logging in";
+        }
+        // The chance grows from `rate` in a hundred to certainty.
+        let chance = s.rate + (100 - s.rate) * (waiting - s.start) / (s.full - s.start);
+        var b = [0u8; 4];
+        let _ = Random.fill(mut b[..]);
+        return if (b[..].readLE<u32>(0) % 100 < chance) "too many are logging in" else null;
+    }
+
+    /// Safety: the descriptor is a listening one; what `accept` gives is this process's own.
+    fn accept(borrow mut this, from: i32) {
+        for (turn in 0..16) {
+            let n = unsafe { accept(from, 0 as *mut sockaddr, 0 as *mut u32) };
+            if (n < 0) {
+                return;
+            }
+            let client = Fd.own(n);
+            let peer = Endpoint.of(n, true);
+            let whole = Address.parse(peer.host.view());
+            let source = match (borrow whole) {
+                Some(a) => Some(a.network(if (peer.host.view().indexOf(":").isNull()) this.bits4 else this.bits6)),
+                null => null,
+            };
+            match (this.refusal(source.asBorrow(), peer.host.view())) {
+                Some(why) => {
+                    var line = String.create();
+                    line.format($"refused a connection from {peer.host} port {peer.port}: {why}");
+                    logAt(LOG_VERBOSE, line.view());
+                    let _ = client.write("Not allowed at this time\r\n".bytes());
+                    continue;
+                }
+                null => {}
+            }
+            var pair = makePipe() ?? { return; };
+            let pid = startSelf("-M", this.arguments.view(), [n, pair.writer.n][..]);
+            if (pid <= 0) {
+                logAt(LOG_ERROR, "a process for a connection cannot be started");
+                return;
+            }
+            this.children.push(Child {
+                pid: pid,
+                waiting: replace(mut pair.reader, Fd { n: -1 }),
+                source: source,
+            });
+        }
+    }
+}
+
+/// Safety: `getpid` takes nothing and cannot fail.
+fn writePid(path: StringView) {
+    let pid = unsafe { getpid() };
+    var line = String.create();
+    line.format($"{pid}\n");
+    let written = match (File.create(path)) {
+        Ok(var f) => f.write(line.view().bytes()).isOk(),
+        Err(_) => false,
+    };
+    if (!written) {
+        var text = String.create();
+        text.format($"{path}: cannot be written");
+        logLine(text.view());
+    }
+}
+
+/// A listening socket for each address and port of the configuration.
+fn openListeners(config: borrow Config, listeners: borrow mut Vector<Fd>) {
+    let family = match (config.text("addressfamily") ?? "any") {
+        "inet" => AF_INET,
+        "inet6" => AF_INET6,
+        _ => AF_UNSPEC,
+    };
+    for (port in config.ports().view()) {
+        if (config.words("listenaddress").length == 0) {
+            listenAt(null, port, family, listeners);
+        }
+        for (address in config.words("listenaddress")) {
+            // An address with a port of its own is listened on once.
+            let own = portOf(address.view());
+            let same = own.port ?? port;
+            var done = false;
+            for (l in listeners.view()) {
+                let e = Endpoint.of(l.n, false);
+                done = done || (own.port.isSome() && e.host.view() == own.host && e.port.view().parseInt<u16>() == Some(
+                    same,
+                ));
+            }
+            if (!done) { listenAt(Some(own.host), same, family, listeners); }
+        }
+    }
+}
+
+struct HostPort<region r> {
+    host: StringView<r>;
+    port: u16?;
+}
+
+/// `host`, `host:port`, `address6` or `[address6]:port`.
+fn portOf(text: StringView) -> HostPort {
+    if (text.startsWith("[")) {
+        let h = text[1..].splitOnce("]") ?? { return HostPort { host: text, port: null }; };
+        return HostPort { host: h.left, port: if (h.right.startsWith(":")) h.right[1..].parseInt<u16>() else null };
+    }
+    let h = text.splitOnce(":") ?? { return HostPort { host: text, port: null }; };
+    if (h.right.indexOf(":").isSome()) {
+        return HostPort { host: text, port: null };
+    }
+    return HostPort { host: h.left, port: h.right.parseInt<u16>() };
+}
+
+/// Adds a listening socket for each address that `host` (or every address, for null) and `port` stand for.
+/// Safety: the hints are zeroed bytes of `struct addrinfo`'s size and alignment; the list is C's until it is freed.
+fn listenAt(host: StringView?, port: u16, family: i32, listeners: borrow mut Vector<Fd>) {
+    let number = port.toString();
+    let service = CText.of(number.view());
+    let name = CText.of(host ?? "");
+    var room = [0u64; 6];
+    let hints = borrow mut room[0] as *mut u64 as *mut addrinfo;
+    var found = 0 as *mut addrinfo;
+    let shown = host ?? "*";
+    unsafe {
+        let h = Ptr.toBorrowMut(hints);
+        h.ai_family = family;
+        h.ai_socktype = SOCK_STREAM;
+        h.ai_flags = truncate<i32>(truncate<u32>(AI_PASSIVE) | truncate<u32>(AI_NUMERICSERV));
+        let node = if (host.isNull()) 0 as *CChar else name.ptr();
+        if (getaddrinfo(node, service.ptr(), hints, borrow mut found as *mut *mut addrinfo) != 0) {
+            logLine("an address to listen on is not known");
+            return;
+        }
+        var at = found;
+        while (!at.isNull()) {
+            let a = Ptr.toBorrow(at);
+            // The server this one takes over from may not have let go of the port yet: ten seconds at most.
+            var tries = 0;
+            loop {
+                let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
+                if (n < 0) {
+                    break; // this system has no addresses of the family
+                }
+                let fd = Fd.own(n);
+                setOption(n, SOL_SOCKET, SO_REUSEADDR, 1);
+                if (a.ai_family == AF_INET6) {
+                    setOption(n, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+                }
+                if (bind(n, a.ai_addr, a.ai_addrlen) == 0 && listen(n, 128) == 0) {
+                    let here = Endpoint.of(n, false);
+                    var line = String.create();
+                    line.format($"listening on {here.host} port {here.port}");
+                    logLine(line.view());
+                    listeners.push(fd);
+                    break;
+                }
+                let why = errno;
+                tries += 1;
+                if (why != EADDRINUSE || tries > 40) {
+                    let kind = if (a.ai_family == AF_INET6) "IPv6" else "IPv4";
+                    var line = String.create();
+                    line.format($"cannot listen on {shown} port {port} ({kind}): error {why}");
+                    logLine(line.view());
+                    break;
+                }
+                var none = Vector<PollEntry>.create();
+                waitFor(mut none, 250);
+            }
+            at = a.ai_next;
+        }
+        freeaddrinfo(found);
+    }
+}

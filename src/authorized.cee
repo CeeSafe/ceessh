@@ -1,26 +1,188 @@
-// `authorized_keys` (sshd(8), AUTHORIZED_KEYS FILE FORMAT): the keys a user may log in with, and what each allows.
+// `authorized_keys` (sshd(8), AUTHORIZED_KEYS FILE FORMAT) and the lists of principals: who may log in, and what they may
+// do then.
 
-/// What a line of `authorized_keys` allows the key it names.
+/// What a login allows.
 public struct Grant {
     /// The command that runs in place of whatever the client asks for; empty for none.
     public command: String;
     public terminal: bool;
+    /// Forwarding of ports and of Unix sockets.
+    public ports: bool;
+    public agent: bool;
+    public x11: bool;
+    /// Whether `~/.ssh/rc` runs.
+    public userRc: bool;
+    /// `NAME=value`, for the session's environment where the configuration permits.
+    public environment: Vector<String>;
+    /// Where to, and on which addresses, ports may be forwarded: empty for anywhere.
+    public opens: Vector<String>;
+    public listens: Vector<String>;
+
+    fn everything() -> Grant => Grant {
+        command: String.create(),
+        terminal: true,
+        ports: true,
+        agent: true,
+        x11: true,
+        userRc: true,
+        environment: Vector<String>.create(),
+        opens: Vector<String>.create(),
+        listens: Vector<String>.create(),
+    };
+
+    fn nothing() -> Grant {
+        var g = Grant.everything();
+        g.restrict();
+        return g;
+    }
+
+    fn restrict(borrow mut this) {
+        this.terminal = false;
+        this.ports = false;
+        this.agent = false;
+        this.x11 = false;
+        this.userRc = false;
+    }
+
+    /// What both this and `other` allow; null if each demands a command of its own.
+    fn and(this, other: Grant) -> Grant? {
+        var g = other;
+        if (this.command.length > 0 && g.command.length > 0 && this.command.view() != g.command.view()) {
+            return null;
+        }
+        if (g.command.length == 0) { g.command = this.command.clone(); }
+        g.terminal = g.terminal && this.terminal;
+        g.ports = g.ports && this.ports;
+        g.agent = g.agent && this.agent;
+        g.x11 = g.x11 && this.x11;
+        g.userRc = g.userRc && this.userRc;
+        for (e in this.environment.view()) { g.environment.push(e.clone()); }
+        for (o in this.opens.view()) { g.opens.push(o.clone()); }
+        for (l in this.listens.view()) { g.listens.push(l.clone()); }
+        return g;
+    }
 }
 
-/// The first line of `text` that names the key `blob`, as what it allows; null if none does. A line with an option
-/// that this server does not have is passed over, since an option may be there to restrict the key.
-public fn findKey(text: StringView, blob: Slice<u8>) -> Grant? {
+/// A key that a client logs in with, and the certificate it came in, if any.
+public struct Offer {
+    /// The plain key's blob.
+    public key: Vector<u8>;
+    public certificate: Certificate?;
+
+    /// Null for a blob that is neither.
+    public fn of(blob: Slice<u8>) -> Offer? {
+        let kind = blobType(blob)?;
+        if (!isCertificate(kind)) {
+            var key = Vector<u8>.create();
+            key.extend(blob);
+            return Offer { key: key, certificate: null };
+        }
+        let Ok(c) = Certificate.parse(blob) else { return null; };
+        return Offer { key: c.key.clone(), certificate: Some(c) };
+    }
+
+    /// The key as the log names it.
+    public fn shown(borrow this) -> String {
+        var out = String.create();
+        let kind = blobType(this.key.view()) ?? "";
+        let print = fingerprint(this.key.view());
+        out.format($"{kind} {print}");
+        match (borrow this.certificate) {
+            Some(c) => {
+                let ca = fingerprint(c.authority.view());
+                out.format($" certificate \"{c.id}\" serial {c.serial} CA {ca}");
+            }
+            null => {}
+        }
+        return out;
+    }
+}
+
+/// The first line of `text`, a user's `authorized_keys`, that lets `peer` log in with what they offer at the time `now`
+/// (seconds since 1970), as what it allows. A line with an option that this server does not have is passed over, since
+/// an option may be there to restrict the key. `why` says why the last line that named the key did not count.
+public fn grantFromKeys(
+    text: StringView,
+    offer: borrow Offer,
+    peer: borrow Peer,
+    now: u64,
+    why: borrow mut String,
+) -> Grant? {
     for (line in text.split("\n")) {
         let l = line.trim();
         if (l.length == 0 || l.startsWith("#")) {
             continue;
         }
-        match (grantOf(l, blob)) {
+        match (grantOf(l, offer, peer, now, mut why)) {
             Some(g) => { return Some(g); }
             null => {}
         }
     }
     return null;
+}
+
+/// What a certificate allows whose authority is one of the keys in `authorities` (`TrustedUserCAKeys`). `principals` is
+/// the text of the list of names that may log in as this user (`AuthorizedPrincipalsFile`); without one, that is the
+/// user's own name.
+public fn grantFromAuthority(
+    authorities: StringView,
+    principals: StringView?,
+    offer: borrow Offer,
+    peer: borrow Peer,
+    now: u64,
+    why: borrow mut String,
+) -> Grant? {
+    let c = offer.certificate.asBorrow() ?? { return null; };
+    if (!listsKey(authorities, c.authority.view())) {
+        return null;
+    }
+    let good = c.grant(peer, now, mut why) ?? { return null; };
+    let list = principals ?? {
+        if (!c.isFor(peer.user.view())) {
+            why = String.from("a certificate for other users");
+            return null;
+        }
+        return good;
+    };
+    for (line in list.split("\n")) {
+        // Options, then the name.
+        let l = line.trim();
+        if (l.length == 0 || l.startsWith("#")) {
+            continue;
+        }
+        let end = firstWord(l);
+        let name = if (end < l.length) l[end..].trim() else l;
+        var hit = false;
+        for (p in c.principals.view()) { hit = hit || p.view() == name; }
+        if (!hit) {
+            continue;
+        }
+        if (end == l.length) {
+            return good;
+        }
+        let o = Line.read(l[..end]) ?? { continue; };
+        if (o.authority || !o.holds(peer, now, mut why)) {
+            continue;
+        }
+        return good.and(o.grant);
+    }
+    why = String.from("a certificate for other users");
+    return null;
+}
+
+/// Whether one of the keys in `text`, a public key to a line, is `blob`.
+public fn listsKey(text: StringView, blob: Slice<u8>) -> bool {
+    for (line in text.split("\n")) {
+        let l = line.trim();
+        if (l.length == 0 || l.startsWith("#")) {
+            continue;
+        }
+        let end = firstWord(l);
+        if (isKeyType(l[..end]) && sameKey(l[end..], blob)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// The first word of a line, whose quoted parts may hold blanks, and the rest.
@@ -44,23 +206,53 @@ fn isKeyType(word: StringView) -> bool => match (word) {
     _ => false,
 };
 
-fn grantOf(line: StringView, blob: Slice<u8>) -> Grant? {
-    var grant = Grant { command: String.create(), terminal: true };
+fn grantOf(
+    line: StringView,
+    offer: borrow Offer,
+    peer: borrow Peer,
+    now: u64,
+    why: borrow mut String,
+) -> Grant? {
+    var options: StringView = "";
     var rest = line;
     var end = firstWord(rest);
-    var kind = rest[..end];
-    if (!isKeyType(kind)) {
-        // Look at the key before the options, so that only this key's options matter.
-        let options = kind;
+    if (!isKeyType(rest[..end])) {
+        options = rest[..end];
         rest = rest[end..].trimStart();
         end = firstWord(rest);
-        kind = rest[..end];
-        if (!isKeyType(kind) || !sameKey(rest[end..], blob) || !readOptions(options, mut grant)) {
+        if (!isKeyType(rest[..end])) {
             return null;
         }
-        return Some(grant);
     }
-    return if (sameKey(rest[end..], blob)) Some(grant) else null;
+    // Look at the key before the options, so that only this key's options matter.
+    let certificate = offer.certificate.asBorrow() ?? {
+        if (!sameKey(rest[end..], offer.key.view())) {
+            return null;
+        }
+        let l = Line.read(options) ?? {
+            why = String.from("an option of its line is not supported");
+            return null;
+        };
+        return if (l.authority || !l.holds(peer, now, mut why)) null else Some(l.grant);
+    };
+    // A certificate: the line is its authority's.
+    if (!sameKey(rest[end..], certificate.authority.view())) {
+        return null;
+    }
+    let l = Line.read(options) ?? {
+        why = String.from("an option of its line is not supported");
+        return null;
+    };
+    if (!l.authority || !l.holds(peer, now, mut why)) {
+        return null;
+    }
+    let good = certificate.grant(peer, now, mut why) ?? { return null; };
+    let names = if (l.principals.length > 0) l.principals.view() else peer.user.view();
+    if (!certificate.isFor(names)) {
+        why = String.from("a certificate for other users");
+        return null;
+    }
+    return good.and(l.grant);
 }
 
 /// Whether the text after a key's type holds the key `blob`.
@@ -70,63 +262,171 @@ fn sameKey(text: StringView, blob: Slice<u8>) -> bool {
     return key.view() == blob;
 }
 
-/// Reads a line's options into `grant`; false if one is not known, or malformed.
-fn readOptions(text: StringView, grant: borrow mut Grant) -> bool {
-    let t = text.bytes();
-    var at: usize = 0;
-    while (at < t.length) {
-        var end = at;
-        while (end < t.length && t[end] != ',' && t[end] != '=') {
-            end += 1;
-        }
-        let name = text[at..end];
-        var value: String? = null;
-        if (end < t.length && t[end] == '=') {
-            if (end + 1 >= t.length || t[end + 1] != '"') {
-                return false;
+/// A line's options: what they allow, and when they do.
+struct Line {
+    grant: Grant;
+    /// `cert-authority`: the key is not a user's but one that signs certificates.
+    authority: bool;
+    principals: String;
+    from: String?;
+    /// Seconds since 1970, or null for no end.
+    expires: u64?;
+
+    /// Null if an option is not known, malformed, or given twice where that makes no sense.
+    fn read(text: StringView) -> Line? {
+        var l = Line {
+            grant: Grant.everything(),
+            authority: false,
+            principals: String.create(),
+            from: null,
+            expires: null,
+        };
+        let t = text.bytes();
+        var at: usize = 0;
+        while (at < t.length) {
+            var end = at;
+            while (end < t.length && t[end] != ',' && t[end] != '=') {
+                end += 1;
             }
-            var k = end + 2;
-            var v = Vector<u8>.create();
-            while (k < t.length && t[k] != '"') {
-                if (t[k] == '\\' && k + 1 < t.length && t[k + 1] == '"') {
+            let name = lowered(text[at..end]);
+            var value: String? = null;
+            if (end < t.length && t[end] == '=') {
+                if (end + 1 >= t.length || t[end + 1] != '"') {
+                    return null;
+                }
+                var k = end + 2;
+                var v = Vector<u8>.create();
+                while (k < t.length && t[k] != '"') {
+                    if (t[k] == '\\' && k + 1 < t.length && t[k + 1] == '"') {
+                        k += 1;
+                    }
+                    v.push(t[k]);
                     k += 1;
                 }
-                v.push(t[k]);
-                k += 1;
+                if (k >= t.length) {
+                    return null;
+                }
+                end = k + 1;
+                match (String.fromUtf8(v)) {
+                    Ok(s) => { value = Some(s); }
+                    Err(_) => { return null; }
+                }
             }
-            if (k >= t.length) {
-                return false;
+            if (end < t.length && t[end] != ',') {
+                return null;
             }
-            end = k + 1;
-            match (String.fromUtf8(v)) {
-                Ok(s) => { value = Some(s); }
-                Err(_) => { return false; }
+            let good = match (value) {
+                Some(v) => l.set(name.view(), v),
+                null => l.turn(name.view()),
+            };
+            if (!good) {
+                return null;
             }
+            at = end + 1;
         }
-        if (end < t.length && t[end] != ',') {
-            return false;
-        }
-        if (name.equalsIgnoreAsciiCase("command")) {
-            if (grant.command.length > 0) {
-                return false;
-            }
-            grant.command = value ?? { return false; };
-            if (grant.command.length == 0) {
-                return false;
-            }
-        } else if (value.isSome()) {
-            return false;
-        } else if (name.equalsIgnoreAsciiCase("restrict") || name.equalsIgnoreAsciiCase("no-pty")) {
-            grant.terminal = false;
-        } else if (name.equalsIgnoreAsciiCase("pty")) {
-            grant.terminal = true;
-        } else if (!(name.equalsIgnoreAsciiCase("no-port-forwarding") ||
-            name.equalsIgnoreAsciiCase("no-agent-forwarding") ||
-            name.equalsIgnoreAsciiCase("no-x11-forwarding") ||
-            name.equalsIgnoreAsciiCase("no-user-rc"))) {
-            return false; // those four forbid what this server does not do
-        }
-        at = end + 1;
+        return l;
     }
-    return true;
+
+    /// An option without a value.
+    fn turn(borrow mut this, name: StringView) -> bool {
+        let on = !name.startsWith("no-");
+        match (if (on) name else name[3..]) {
+            "pty" => { this.grant.terminal = on; }
+            "port-forwarding" => { this.grant.ports = on; }
+            "agent-forwarding" => { this.grant.agent = on; }
+            "x11-forwarding" => { this.grant.x11 = on; }
+            "user-rc" => { this.grant.userRc = on; }
+            "restrict" => {
+                if (!on) { return false; }
+                this.grant.restrict();
+            }
+            "cert-authority" => {
+                if (!on) { return false; }
+                this.authority = true;
+            }
+            // For the keys of security devices, which are not taken yet: neither gives nor takes anything here.
+            "touch-required" => { return !on; }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    /// An option with a value.
+    fn set(borrow mut this, name: StringView, value: String) -> bool {
+        match (name) {
+            "command" => {
+                if (this.grant.command.length > 0 || value.length == 0) { return false; }
+                this.grant.command = value;
+            }
+            "environment" => {
+                let halves = value.splitOnce("=") ?? { return false; };
+                if (halves.left.length == 0) { return false; }
+                this.grant.environment.push(value);
+            }
+            "from" => {
+                if (this.from.isSome()) { return false; }
+                this.from = Some(value);
+            }
+            "expiry-time" => {
+                let end = timeOf(value.view()) ?? { return false; };
+                // The earliest of several counts.
+                if (end < (this.expires ?? NEVER)) { this.expires = Some(end); }
+            }
+            "principals" => {
+                if (this.principals.length > 0 || value.length == 0) { return false; }
+                this.principals = value;
+            }
+            "permitopen" => { this.grant.opens.push(value); }
+            "permitlisten" => { this.grant.listens.push(value); }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    /// Whether the line counts for `peer` at the time `now`.
+    fn holds(borrow this, peer: borrow Peer, now: u64, why: borrow mut String) -> bool {
+        match (borrow this.from) {
+            Some(list) => {
+                if (matchAddress(list.view(), Some(peer.host.view()), peer.address.view()) != Listed.Yes) {
+                    why = String.from("its line is for other addresses");
+                    return false;
+                }
+            }
+            null => {}
+        }
+        if (now >= (this.expires ?? NEVER)) {
+            why = String.from("it has expired");
+            return false;
+        }
+        return true;
+    }
+}
+
+/// A time that does not come.
+const NEVER: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// `YYYYMMDD`, `YYYYMMDDHHMM` or `YYYYMMDDHHMMSS`, in the system's time zone, or in UTC with a `Z`: seconds since 1970.
+fn timeOf(text: StringView) -> u64? {
+    let utc = text.endsWith("Z");
+    let t = if (utc) text[..text.length - 1] else text;
+    if (t.length != 8 && t.length != 12 && t.length != 14) {
+        return null;
+    }
+    for (c in t.bytes()) {
+        if (c < '0' || c > '9') { return null; }
+    }
+    var iso = String.from(t[..4]);
+    iso.append("-");
+    iso.append(t[4..6]);
+    iso.append("-");
+    iso.append(t[6..8]);
+    iso.append("T");
+    iso.append(if (t.length > 8) t[8..10] else "00");
+    iso.append(":");
+    iso.append(if (t.length > 8) t[10..12] else "00");
+    iso.append(":");
+    iso.append(if (t.length > 12) t[12..14] else "00");
+    let at = DateTime.parse(iso.view())?.secondsSinceEpochAsUtc();
+    let offset = if (utc) 0 else Clock.localOffset(UnixTime { seconds: at, nanoseconds: 0 }) as i64;
+    return if (at - offset < 0) null else Some(truncate<u64>(at - offset));
 }

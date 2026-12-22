@@ -1,0 +1,156 @@
+// Giving up rights: what the network process does before it reads a byte of the client's.
+
+import ceessh;
+
+@header("sys/resource.h", "sys/stat.h", "unistd.h", "grp.h", "sys/syscall.h")
+extern "C" {
+    const SYS_read: isize;
+    struct rlimit;
+    fn chroot(path: *CChar) -> i32;
+    fn setgroups(count: usize, ids: *u32) -> i32;
+    @cfg("target.linux")
+    fn prctl(option: i32, ...) -> i32;
+}
+
+/// Where the network process is shut in: a folder with nothing in it that only root can change.
+const EMPTY_FOLDERS: [StringView; 5] =
+    ["/run/sshd", "/var/empty", "/var/empty/sshd", "/usr/share/empty.sshd", "/run/ceesshd"];
+
+/// Becomes a user without rights in an empty root directory, for good, and lets the kernel refuse every call that the
+/// protocol has no use for. Without root's rights to give up there is only the last. False if any of it fails.
+/// Safety: the calls take numbers, and the names live through theirs.
+fn giveUpRights() -> bool {
+    if (effectiveUser() == 0) {
+        let account = Account.named("sshd") ?? Account.named("nobody") ?? {
+            logAt(LOG_ERROR, "there is neither a user sshd nor a user nobody");
+            return false;
+        };
+        if (account.user == 0) {
+            return false;
+        }
+        let folder = emptyFolder() ?? {
+            logAt(LOG_ERROR, "there is no empty folder for the network process, and none can be made");
+            return false;
+        };
+        let c = CText.of(folder);
+        let root = CText.of("/");
+        let group = [account.group];
+        unsafe {
+            if (chroot(c.ptr()) != 0 || chdir(root.ptr()) != 0 || setgroups(1, borrow group[0] as *u32) != 0 ||
+                setgid(account.group) != 0 || setuid(account.user) != 0) {
+                return false;
+            }
+            // It must not be possible to go back.
+            if (seteuid(0) == 0 || geteuid() == 0) {
+                return false;
+            }
+        }
+    }
+    if (cfg("target.linux")) {
+        return filterCalls();
+    }
+    return true;
+}
+
+/// The first of the folders that is there, and root's alone to change; or a new one.
+fn emptyFolder() -> StringView<static>? {
+    for (f in EMPTY_FOLDERS) {
+        let Ok(s) = File.status(f) else { continue; };
+        if (s.user == 0 && (s.permissions & 0o022) == 0 && onlyRootChanges(f)) {
+            return f;
+        }
+    }
+    for (f in ["/run/ceesshd", "/var/empty"]) {
+        if (Directory.createWith(f, 0o755).isOk()) {
+            return f;
+        }
+    }
+    return null;
+}
+
+/// `struct sock_filter`.
+@repr(C)
+struct FilterStep {
+    code: u16;
+    ifTrue: u8;
+    ifFalse: u8;
+    value: u32;
+}
+
+/// `struct sock_fprog`.
+@repr(C)
+struct FilterProgram {
+    length: u16;
+    steps: *FilterStep;
+}
+
+/// The calls of the network process: for each its number on x86-64, then on AArch64; 9999 is one that a machine lacks.
+const ALLOWED_CALLS: [u32; 82] = [
+    0, 63, 1, 64, 19, 65, 20, 66,                        // read, write, readv, writev
+    3, 57, 7, 9999, 271, 73,                             // close, poll, ppoll
+    44, 206, 45, 207, 46, 211, 47, 212,                  // sendto, recvfrom, sendmsg, recvmsg
+    48, 210, 51, 204, 52, 205,                           // shutdown, getsockname, getpeername
+    60, 93, 231, 94,                                     // exit, exit_group
+    12, 214, 9, 222, 11, 215, 25, 216, 28, 233, 10, 226, // brk, mmap, munmap, mremap, madvise, mprotect
+    228, 113, 96, 169, 201, 9999, 35, 101, 230, 115,     // clock_gettime, gettimeofday, time, nanosleep, clock_nanosleep
+    318, 278, 202, 98,                                   // getrandom, futex
+    14, 135, 15, 139, 13, 134, 219, 128,                 // rt_sigprocmask, rt_sigreturn, rt_sigaction, restart_syscall
+    72, 25, 32, 23, 39, 172, 186, 178,                   // fcntl, dup, getpid, gettid
+    102, 174, 107, 175, 5, 80, 262, 79,                  // getuid, geteuid, fstat, newfstatat
+];
+
+/// Installs a filter (seccomp) that ends the process at any other call, but refuses `ioctl` only when it is not for a
+/// terminal's size. A kernel without filters goes on without.
+/// Safety: the program is a live array of the length given, which the kernel copies.
+fn filterCalls() -> bool {
+    // The language does not say which machine this is; the number of `read` does.
+    let intel = SYS_read == 0;
+    if (!intel && SYS_read != 63) {
+        return true;
+    }
+    var steps = Vector<FilterStep>.create();
+    // The machine's kind first: another's calls have other numbers.
+    steps.push(load(4));
+    steps.push(jumpIf(if (intel) 0xC000003Eu32 else 0xC00000B7, 1, 0));
+    steps.push(finish(FILTER_KILL));
+    steps.push(load(0));
+    for (i in 0usize..ALLOWED_CALLS.length / 2) {
+        steps.push(jumpIf(ALLOWED_CALLS[2 * i + (if (intel) 0 else 1)], 0, 1));
+        steps.push(finish(FILTER_ALLOW));
+    }
+    let ioctlNumber: u32 = if (intel) 16 else 29;
+    steps.push(jumpIf(ioctlNumber, 0, 4));
+    steps.push(load(24));             // the low half of the second argument
+    steps.push(jumpIf(0x5414, 0, 1)); // TIOCSWINSZ
+    steps.push(finish(FILTER_ALLOW));
+    steps.push(finish(FILTER_REFUSE));
+    steps.push(finish(FILTER_KILL));
+    let program = FilterProgram { length: truncate<u16>(steps.length), steps: steps.view().ptr };
+    if (cfg("target.linux")) {
+        unsafe {
+            prctl(4, 0usize, 0usize, 0usize, 0usize);             // PR_SET_DUMPABLE: no debugger, no memory image
+            if (prctl(38, 1usize, 0usize, 0usize, 0usize) != 0) { // PR_SET_NO_NEW_PRIVS
+                logAt(LOG_VERBOSE, "this kernel has no filter for system calls");
+                return true;
+            }
+            // PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+            if (prctl(22, 2usize, borrow program as *FilterProgram as usize, 0usize, 0usize) != 0) {
+                logAt(LOG_VERBOSE, "this kernel has no filter for system calls");
+            }
+        }
+    }
+    return true;
+}
+
+const FILTER_ALLOW: u32 = 0x7FFF0000;
+const FILTER_KILL: u32 = 0x80000000;
+/// An error to the caller: EPERM.
+const FILTER_REFUSE: u32 = 0x00050001;
+
+/// Loads 32 bits of `struct seccomp_data`: the call's number at 0, the machine at 4, the arguments from 16 on.
+fn load(at: u32) -> FilterStep => FilterStep { code: 0x20, ifTrue: 0, ifFalse: 0, value: at };
+
+fn jumpIf(value: u32, ifTrue: u8, ifFalse: u8) -> FilterStep =>
+    FilterStep { code: 0x15, ifTrue: ifTrue, ifFalse: ifFalse, value: value };
+
+fn finish(answer: u32) -> FilterStep => FilterStep { code: 0x06, ifTrue: 0, ifFalse: 0, value: answer };

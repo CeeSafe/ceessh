@@ -1,111 +1,47 @@
-// ceesshd: the command line, the listener, and a new process of this program for each connection.
+// ceesshd: the command line, and which of this program's processes this one is.
 
 import ceessh;
 
 const USAGE: StringView = """
-    usage: ceesshd [-Ddeit] [-f config] [-h host_key] [-o option] [-p port]
+    usage: ceesshd [-DdeGiqTtV] [-C connection] [-E log_file] [-f config] [-h host_key]
+                   [-o option] [-p port] [-c host_certificate] [-g login_grace_time]
            ceesshd -K file      make an Ed25519 host key in file and file.pub
            ceesshd -S [-R] [-d directory] [-u umask]
                                 serve SFTP on standard input and output, as internal-sftp does
-      -D  stay in the foreground (it always does)
-      -e  log to standard error (it always does)
-      -d  serve one connection, without a new process, then end
+      -D  stay in the foreground
+      -d  serve one connection in the foreground, with the log on standard error, then end
+      -e  log to standard error, and not to the system's log
+      -E  log to a file
       -i  serve the connection on standard input and output
+      -q  log nothing
       -t  check the configuration and the host keys, and end
+      -T  the same, and show the configuration; -C user=,addr=,host=,laddr=,lport= says for whom
+      -G  show the configuration without looking for the host keys
+      -V  show the version
     """;
 
 struct Options {
-    config: Config;
-    configFile: String;
+    source: ConfigSource;
+    /// What comes from the command line, which counts over the file.
+    given: Vector<String>;
+    configFile: String?;
+    foreground: bool;
     once: bool;
     onStreams: bool;
     test: bool;
-    /// The arguments as given, for the processes that serve connections.
-    given: Vector<String>;
+    show: bool;
+    check: bool;
+    onErrors: bool;
+    quiet: bool;
+    logFile: String;
+    connection: Vector<String>;
+    /// The options as given, for this program's other processes.
+    passed: Vector<String>;
 }
 
 fn die(text: StringView) -> never {
-    logLine(text);
+    logAt(LOG_ERROR, text);
     Process.exit(255);
-}
-
-/// Safety: `dup2` onto itself gives standard output's descriptor back, checked by its use.
-fn main() {
-    if (Process.argument(1) == Some("-S")) {
-        serveSftp();
-    }
-    var o = Options {
-        config: Config.defaults(),
-        configFile: String.create(),
-        once: false,
-        onStreams: false,
-        test: false,
-        given: Vector<String>.create(),
-    };
-    readArguments(mut o);
-    if (o.configFile.length > 0) {
-        let text = readText(o.configFile.view()) ?? {
-            var line = String.create();
-            line.format($"{o.configFile}: cannot be read");
-            die(line.view());
-        };
-        match (o.config.read(text.view())) {
-            Ok() => {}
-            Err(e) => {
-                var line = String.create();
-                line.format($"{o.configFile} line {e.line}: {e.message}");
-                die(line.view());
-            }
-        }
-    }
-    let usualKeys = o.config.hostKeyFiles.length == 0;
-    o.config.finish();
-    let keys = loadKeys(o.config, usualKeys);
-    if (o.test) {
-        return;
-    }
-    if (o.onStreams) {
-        // Two descriptors of one socket: each is closed once.
-        let out = unsafe { dup2(1, 1) };
-        serve(o.config, keys, Fd.own(0), Fd.own(out));
-        return;
-    }
-    listenAndServe(o, keys);
-}
-
-fn readArguments(o: borrow mut Options) {
-    var i: usize = 1;
-    while (i < Process.argumentCount()) {
-        let a = Process.argument(i) ?? { die("an argument is not UTF-8"); };
-        i += 1;
-        if (!a.startsWith("-") || a.length < 2) {
-            usage();
-        }
-        o.given.push(String.from(a));
-        // Options with a value: `-p22` or `-p 22`. Others may stand together: `-De`.
-        var at: usize = 1;
-        while (at < a.length) {
-            let c = a[at];
-            at += 1;
-            match (c) {
-                'D' | 'e' => {}
-                'd' => { o.once = true; }
-                'i' => { o.onStreams = true; }
-                't' => { o.test = true; }
-                'f' | 'h' | 'o' | 'p' | 'K' => {
-                    var value = a[at..];
-                    if (value.length == 0) {
-                        value = Process.argument(i) ?? { usage(); };
-                        i += 1;
-                        o.given.push(String.from(value));
-                    }
-                    takeOption(mut o, c, value);
-                    at = a.length;
-                }
-                _ => { usage(); }
-            }
-        }
-    }
 }
 
 fn usage() -> never {
@@ -113,26 +49,292 @@ fn usage() -> never {
     Process.exit(1);
 }
 
-fn takeOption(o: borrow mut Options, letter: u8, value: StringView) {
-    var line = String.create();
+fn main() {
+    let mode = Process.argument(1) ?? "";
+    if (mode == "-S") {
+        serveSftp();
+    }
+    // This program's own processes, which the listener and the monitor start. A user who starts one gets nothing by it:
+    // it has their rights alone.
+    openLog();
+    let inside = Environment.variable("CEESSHD_LOG").isSome();
+    if (inside && mode == "-N") {
+        runNetwork();
+    }
+    let part = inside && (mode == "-M" || mode == "-U");
+    var o = readArguments(if (part) 2 else 1);
+    readFiles(mut o);
+    if (inside && mode == "-U") {
+        runUser(o.source);
+    }
+    let config = match (Config.from(o.source, null)) {
+        Ok(c) => c,
+        Err(e) => { die(e.text().view()); }
+    };
+    if (part) {
+        serveOne(o, config, true);
+    }
+    startLog(o, config);
+    if (o.show) {
+        showConfig(o, config);
+    }
+    let keys = if (o.show && !o.check) HostKeys.create() else loadKeys(config);
+    if ((o.check || !o.show) && keys.count() == 0) {
+        die("no host key can be used");
+    }
+    if (o.test) {
+        Process.exit(0);
+    }
+    if (o.onStreams) {
+        serveOne(o, config, false);
+    }
+    if (o.once) {
+        serveOnce(o, config);
+    }
+    if (!o.foreground && Environment.variable("CEESSHD_AGAIN").isNull()) {
+        goBehind(o.onErrors);
+    }
+    var again = Vector<String>.create();
+    for (i in 0..Process.argumentCount()) { again.push(String.from(Process.argument(i) ?? "")); }
+    listenAndServe(config, o.passed, again);
+}
+
+fn readArguments(first: usize) -> Options {
+    var o = Options {
+        source: ConfigSource.create(),
+        given: Vector<String>.create(),
+        configFile: null,
+        foreground: false,
+        once: false,
+        onStreams: false,
+        test: false,
+        show: false,
+        check: true,
+        onErrors: false,
+        quiet: false,
+        logFile: String.create(),
+        connection: Vector<String>.create(),
+        passed: Vector<String>.create(),
+    };
+    var i = first;
+    while (i < Process.argumentCount()) {
+        let a = Process.argument(i) ?? { die("an argument is not UTF-8"); };
+        i += 1;
+        if (!a.startsWith("-") || a.length < 2) {
+            usage();
+        }
+        // Options with a value: `-p22` or `-p 22`. Others may stand together: `-De`.
+        var at: usize = 1;
+        while (at < a.length) {
+            let c = a[at];
+            at += 1;
+            match (c) {
+                'D' => { o.foreground = true; }
+                'e' => { o.onErrors = true; }
+                'd' => { o.once = true; }
+                'i' => { o.onStreams = true; }
+                'q' => { o.quiet = true; }
+                't' => { o.test = true; }
+                'T' => { o.test = true; o.show = true; }
+                'G' => { o.test = true; o.show = true; o.check = false; }
+                'V' => {
+                    Console.writeLine(SOFTWARE);
+                    Process.exit(0);
+                }
+                // Which addresses to use is AddressFamily's to say; the others are gone from OpenSSH too.
+                '4' => { takeOption(mut o, "AddressFamily inet"); }
+                '6' => { takeOption(mut o, "AddressFamily inet6"); }
+                'r' => {}
+                'f' | 'h' | 'o' | 'p' | 'K' | 'C' | 'E' | 'c' | 'g' | 'u' => {
+                    var value = a[at..];
+                    if (value.length == 0) {
+                        value = Process.argument(i) ?? { usage(); };
+                        i += 1;
+                    }
+                    takeValue(mut o, c, value);
+                    at = a.length;
+                }
+                _ => { usage(); }
+            }
+        }
+    }
+    return o;
+}
+
+fn takeValue(o: borrow mut Options, letter: u8, value: StringView) {
     match (letter) {
         'f' => {
-            o.configFile = String.from(value);
-            return;
+            o.configFile = Some(String.from(value));
+            o.passed.push(String.from("-f"));
+            o.passed.push(String.from(value));
         }
         'K' => { makeKey(value); }
-        'p' => { line.append("Port "); }
-        'h' => { line.append("HostKey "); }
-        _ => {}
-    }
-    line.append(value);
-    match (o.config.line(line.view())) {
-        Ok() => {}
-        Err(message) => {
-            var text = String.create();
-            text.format($"command line: {message}");
-            die(text.view());
+        'C' => { o.connection.push(String.from(value)); }
+        'E' => { o.logFile = String.from(value); }
+        'u' => {}
+        'o' => { takeOption(o, value); }
+        _ => {
+            var line = String.from(match (letter) {
+                'h' => "HostKey \"",
+                'c' => "HostCertificate \"",
+                'g' => "LoginGraceTime \"",
+                _ => "Port \"",
+            });
+            line.append(value);
+            line.append("\"");
+            takeOption(o, line.view());
         }
+    }
+}
+
+fn takeOption(o: borrow mut Options, line: StringView) {
+    match (o.source.addOption(line)) {
+        Ok() => {}
+        Err(e) => { die(e.text().view()); }
+    }
+    o.passed.push(String.from("-o"));
+    o.passed.push(String.from(line));
+}
+
+/// Adds the configuration's file, and the files it includes. Without `-f`, the usual one may be missing.
+fn readFiles(o: borrow mut Options) {
+    let path = match (borrow o.configFile) {
+        Some(p) => p.clone(),
+        null => String.from("/etc/ssh/sshd_config"),
+    };
+    if (path.view() == "none" || (o.configFile.isNull() && File.status(path.view()).isErr())) {
+        return;
+    }
+    match (o.source.addFile(SystemFiles {}, path.view())) {
+        Ok() => {}
+        Err(e) => { die(e.text().view()); }
+    }
+}
+
+/// Where the log goes, by the options and the configuration.
+/// Safety: the descriptor is a new file's, and stays standard error's.
+fn startLog(o: borrow Options, config: borrow Config) {
+    if (o.logFile.length > 0) {
+        let c = CText.of(o.logFile.view());
+        let how = truncate<i32>(truncate<u32>(O_WRONLY) | truncate<u32>(O_CREAT) | truncate<u32>(O_APPEND));
+        let n = unsafe { open(c.ptr(), how, 0o600i32) };
+        if (n < 0) {
+            die("the log file cannot be opened");
+        }
+        unsafe { dup2(n, 2); }
+    }
+    let level = if (o.quiet) 0 else logLevel(config.text("loglevel") ?? "INFO") ?? LOG_INFO;
+    let facility = facilityOf(config.text("syslogfacility") ?? "AUTH") ?? { die("SyslogFacility is not one"); };
+    setLog(o.onErrors || o.once || o.test || o.logFile.length > 0, facility, level);
+}
+
+/// `-T`: the configuration in force, for the connection that `-C` describes, if any.
+fn showConfig(o: borrow Options, config: borrow Config) {
+    if (o.connection.length == 0) {
+        Console.write(config.show());
+        return;
+    }
+    var peer = Peer {
+        user: String.create(),
+        known: true,
+        groups: Vector<String>.create(),
+        host: String.create(),
+        address: String.create(),
+        localAddress: String.create(),
+        localPort: 0,
+    };
+    for (list in o.connection.view()) {
+        for (item in list.view().split(",")) {
+            let h = item.splitOnce("=") ?? {
+                if (item == "invalid-user") { peer.known = false; }
+                continue;
+            };
+            match (h.left) {
+                "user" => {
+                    peer.user = String.from(h.right);
+                    match (Account.named(h.right)) {
+                        Some(a) => { peer.groups = a.groups(); }
+                        null => { peer.known = false; }
+                    }
+                }
+                "host" => { peer.host = String.from(h.right); }
+                "addr" => { peer.address = String.from(h.right); }
+                "laddr" => { peer.localAddress = String.from(h.right); }
+                "lport" => { peer.localPort = h.right.parseInt<u16>() ?? { usage(); }; }
+                "rdomain" => {}
+                _ => { usage(); }
+            }
+        }
+    }
+    match (Config.from(o.source, Some(borrow peer))) {
+        Ok(c) => { Console.write(c.show()); }
+        Err(e) => { die(e.text().view()); }
+    }
+}
+
+/// The monitor of the connection on standard input, whose pipe to the listener is descriptor 1 if `ours`.
+fn serveOne(options: Options, config: Config, ours: bool) -> never {
+    var o = options;
+    let keys = loadKeys(config);
+    if (keys.count() == 0) {
+        die("no host key can be used");
+    }
+    let socket = Fd.own(0);
+    let other = Fd.own(1);
+    if (ours) {
+        Process.exit(serveConnection(o.source, config, keys, socket, null, other, o.passed));
+    }
+    Process.exit(serveConnection(o.source, config, keys, socket, Some(other), Fd { n: -1 }, o.passed));
+}
+
+/// `-d`: one connection, from a listening socket of this process's own.
+/// Safety: as `Listener.accept`.
+fn serveOnce(options: Options, config: Config) -> never {
+    var listeners = Vector<Fd>.create();
+    openListeners(config, mut listeners);
+    if (listeners.length == 0) {
+        die("cannot listen on any address");
+    }
+    loop {
+        var polls = Vector<PollEntry>.create();
+        for (l in listeners.view()) { polls.push(PollEntry { fd: l.n, events: truncate<i16>(POLLIN), ready: 0 }); }
+        waitFor(mut polls, -1);
+        for (p in polls.view()) {
+            if (p.ready == 0) {
+                continue;
+            }
+            let n = unsafe { accept(p.fd, 0 as *mut sockaddr, 0 as *mut u32) };
+            if (n < 0) {
+                continue;
+            }
+            listeners.clear();
+            let keys = loadKeys(config);
+            var o = options;
+            Process.exit(serveConnection(o.source, config, keys, Fd.own(n), null, Fd { n: -1 }, o.passed));
+        }
+    }
+}
+
+/// Leaves the terminal: goes on in a process of its own, in the root directory, with nothing on its streams but the log.
+/// Safety: `fork` in a process with one thread; the descriptors are the streams.
+fn goBehind(keepErrors: bool) {
+    let nothing = CText.of("/dev/null");
+    let root = CText.of("/");
+    unsafe {
+        let pid = fork();
+        if (pid < 0) {
+            die("cannot go on in the background");
+        }
+        if (pid > 0) {
+            leave(0);
+        }
+        setsid();
+        chdir(root.ptr());
+        let n = open(nothing.ptr(), O_RDWR);
+        dup2(n, 0);
+        dup2(n, 1);
+        if (!keepErrors) { dup2(n, 2); }
+        if (n > 2) { close(n); }
     }
 }
 
@@ -157,121 +359,6 @@ fn makeKey(path: StringView) -> never {
     Process.exit(0);
 }
 
-/// The host keys that can be used, one for each type; the program ends if there is none. The usual files need not all be
-/// there; the ones the configuration names should.
-fn loadKeys(config: borrow Config, usual: bool) -> Vector<HostKey> {
-    var keys = Vector<HostKey>.create();
-    for (path in config.hostKeyFiles.view()) {
-        let Ok(status) = File.status(path.view()) else {
-            if (usual) { continue; }
-            var line = String.create();
-            line.format($"no host key at {path}");
-            logLine(line.view());
-            continue;
-        };
-        if ((status.permissions & 0o077) != 0) {
-            var line = String.create();
-            line.format($"{path} can be read by others: not used");
-            logLine(line.view());
-            continue;
-        }
-        let text = readText(path.view()) ?? { continue; };
-        match (HostKey.fromFile(text.view().bytes())) {
-            Ok(k) => {
-                var known = false;
-                for (have in keys.view()) {
-                    if (have.algorithm() == k.algorithm()) { known = true; }
-                }
-                if (!known) { keys.push(k); }
-            }
-            Err(e) => {
-                let why = match (e) {
-                    KeyFileError.Encrypted => "has a passphrase",
-                    KeyFileError.Unsupported => "is of a type that is not supported",
-                    _ => "is not an OpenSSH private key",
-                };
-                var line = String.create();
-                line.format($"{path} {why}: not used");
-                logLine(line.view());
-            }
-        }
-    }
-    if (keys.length == 0) {
-        die("no host key can be used");
-    }
-    return keys;
-}
-
-/// Listens where the configuration says, and gives each connection a process of its own.
-/// Safety: descriptors are this process's own; the child of `fork` only starts this program again.
-fn listenAndServe(options: Options, keys: Vector<HostKey>) {
-    let program = programPath();
-    var o = options;
-    var listeners = Vector<Fd>.create();
-    for (port in o.config.ports.view()) {
-        if (o.config.listen.length == 0) {
-            listenAt(null, port, mut listeners);
-        }
-        for (address in o.config.listen.view()) {
-            listenAt(Some(address.view()), port, mut listeners);
-        }
-    }
-    if (listeners.length == 0) {
-        die("cannot listen on any address");
-    }
-    if (o.config.pidFile.length > 0) {
-        writePid(o.config.pidFile.view());
-    }
-    if (!o.once) {
-        // Children are not waited for: the system forgets them as they end.
-        unsafe { signal(SIGCHLD, ignoreSignal()); }
-    }
-    var arguments = CTexts.create();
-    arguments.add(program.view());
-    for (a in o.given.view()) {
-        arguments.add(a.view());
-    }
-    arguments.add("-i");
-    var environment = CTexts.create();
-    environment.set("PATH", DEFAULT_PATH);
-    let path = CText.of(program.view());
-    let argv = arguments.ptr();
-    let envp = environment.ptr();
-    var polls = Vector<PollEntry>.create();
-    loop {
-        polls.clear();
-        for (l in listeners.view()) {
-            polls.push(PollEntry { fd: l.n, events: truncate<i16>(POLLIN), ready: 0 });
-        }
-        waitFor(mut polls, -1);
-        for (p in polls.view()) {
-            if (p.ready == 0) {
-                continue;
-            }
-            let n = unsafe { accept(p.fd, 0 as *mut sockaddr, 0 as *mut u32) };
-            if (n < 0) {
-                continue;
-            }
-            let client = Fd.own(n);
-            if (o.once) {
-                var mine = client;
-                let second = unsafe { fcntl(n, F_DUPFD_CLOEXEC, 3i32) };
-                serve(o.config, keys, replace(mut mine, Fd { n: -1 }), Fd.own(second));
-                return;
-            }
-            if (unsafe { fork() } == 0) {
-                unsafe {
-                    dup2(n, 0);
-                    dup2(n, 1);
-                    signal(SIGCHLD, 0 as extern "C" fn(i32));
-                    execve(path.ptr(), argv, envp);
-                    leave(255);
-                }
-            }
-        }
-    }
-}
-
 /// This program's own file, by an absolute path.
 fn programPath() -> String {
     let given = Process.argument(0) ?? "";
@@ -282,82 +369,4 @@ fn programPath() -> String {
         Ok(p) => p,
         Err(_) => { die("start ceesshd by its absolute path"); }
     };
-}
-
-/// Safety: `getpid` takes nothing and cannot fail.
-fn writePid(path: StringView) {
-    let pid = unsafe { getpid() };
-    var line = String.create();
-    line.format($"{pid}\n");
-    let written = match (File.create(path)) {
-        Ok(var f) => f.write(line.view().bytes()).isOk(),
-        Err(_) => false,
-    };
-    if (!written) {
-        var text = String.create();
-        text.format($"{path}: cannot be written");
-        logLine(text.view());
-    }
-}
-
-/// Adds a listening socket for each address that `host` (or every address, for null) and `port` stand for.
-/// Safety: the hints are zeroed bytes of `struct addrinfo`'s size and alignment; the list is C's until it is freed.
-fn listenAt(host: StringView?, port: u16, listeners: borrow mut Vector<Fd>) {
-    let number = port.toString();
-    let service = CText.of(number.view());
-    // `[::1]` as well as `::1`.
-    let name = CText.of((host ?? "").trim());
-    var room = [0u64; 6];
-    let hints = borrow mut room[0] as *mut u64 as *mut addrinfo;
-    var found = 0 as *mut addrinfo;
-    let shown = host ?? "*";
-    unsafe {
-        let h = Ptr.toBorrowMut(hints);
-        h.ai_family = AF_UNSPEC;
-        h.ai_socktype = SOCK_STREAM;
-        h.ai_flags = truncate<i32>(truncate<u32>(AI_PASSIVE) | truncate<u32>(AI_NUMERICSERV));
-        let node = if (host.isNull()) 0 as *CChar else name.ptr();
-        if (getaddrinfo(node, service.ptr(), hints, borrow mut found as *mut *mut addrinfo) != 0) {
-            logLine("an address to listen on is not known");
-            return;
-        }
-        var at = found;
-        while (!at.isNull()) {
-            let a = Ptr.toBorrow(at);
-            // The server this one takes over from may not have let go of the port yet: ten seconds at most.
-            var tries = 0;
-            loop {
-                let n = socket(a.ai_family, a.ai_socktype, a.ai_protocol);
-                if (n < 0) {
-                    break; // this system has no addresses of the family
-                }
-                let fd = Fd.own(n);
-                setOption(n, SOL_SOCKET, SO_REUSEADDR, 1);
-                if (a.ai_family == AF_INET6) {
-                    setOption(n, IPPROTO_IPV6, IPV6_V6ONLY, 1);
-                }
-                if (bind(n, a.ai_addr, a.ai_addrlen) == 0 && listen(n, 128) == 0) {
-                    let here = Endpoint.of(n, false);
-                    var line = String.create();
-                    line.format($"listening on {here.host} port {here.port}");
-                    logLine(line.view());
-                    listeners.push(fd);
-                    break;
-                }
-                let why = errno;
-                tries += 1;
-                if (why != EADDRINUSE || tries > 40) {
-                    let family = if (a.ai_family == AF_INET6) "IPv6" else "IPv4";
-                    var line = String.create();
-                    line.format($"cannot listen on {shown} port {port} ({family}): error {why}");
-                    logLine(line.view());
-                    break;
-                }
-                var none = Vector<PollEntry>.create();
-                waitFor(mut none, 250);
-            }
-            at = a.ai_next;
-        }
-        freeaddrinfo(found);
-    }
 }

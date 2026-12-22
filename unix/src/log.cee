@@ -1,8 +1,142 @@
-// The log: lines on standard error, which a service manager keeps (`-e`; syslog comes with stage 6).
+// The log: lines on standard error (`-e`, `-E`), or to the system's log.
+//
+// Each process of a connection writes its own lines. How is in the environment variable `CEESSHD_LOG`, which only this
+// program's own processes are given: `e` or `s`, the facility's number, and the level.
 
-/// One line, with the process it is about.
-/// Safety: `getpid` takes nothing and cannot fail.
+import ceessh;
+
+@header("sys/socket.h", "sys/un.h", "time.h")
+extern "C" {
+    const SOCK_DGRAM: i32;
+    fn connect(fd: i32, address: *sockaddr, length: u32) -> i32;
+}
+
+const LOG_ERROR: u32 = 2;
+const LOG_INFO: u32 = 3;
+const LOG_VERBOSE: u32 = 4;
+const LOG_DEBUG: u32 = 5;
+
+/// One thread writes these, before anything is logged.
+static mut LOG_SOCKET: i32 = -1;
+static mut LOG_FACILITY: u32 = 4;
+static mut LOG_LEVEL: u32 = 3;
+
+/// `struct sockaddr_un`.
+@repr(C)
+struct UnixAddress {
+    family: u16;
+    path: [u8; 108];
+}
+
+impl UnixAddress {
+    /// Null for a path that is too long.
+    fn of(path: StringView) -> UnixAddress? {
+        if (path.length >= 108) {
+            return null;
+        }
+        var a = UnixAddress { family: truncate<u16>(AF_UNIX), path: [0u8; 108] };
+        a.path[..path.length].copyFrom(path.bytes());
+        return a;
+    }
+
+    fn length(borrow this) -> u32 {
+        var n: usize = 0;
+        while (n < 108 && this.path[n] != 0) { n += 1; }
+        return truncate<u32>(n + 3);
+    }
+
+    fn ptr(borrow this) -> *sockaddr => this as *UnixAddress as *sockaddr;
+}
+
+/// The number of a `SyslogFacility`.
+fn facilityOf(name: StringView) -> u32? => match (name) {
+    "DAEMON" | "daemon" => Some(3),
+    "USER" | "user" => Some(1),
+    "AUTH" | "auth" => Some(4),
+    "AUTHPRIV" | "authpriv" => Some(10),
+    other => {
+        let n = other.length;
+        if (n == 6 && (other.startsWith("LOCAL") || other.startsWith("local")) && other[5] >= '0' && other[5] <= '7') {
+            return Some(16 + (other[5] - '0') as u32);
+        }
+        return null;
+    }
+};
+
+/// Sets the log up from the environment; before anything else, and before a `chroot`.
+/// Safety: the statics are set by the one thread there is.
+fn openLog() {
+    let how = Environment.variable("CEESSHD_LOG") ?? { return; };
+    var parts = Vector<StringView>.create();
+    for (p in how.split(" ")) { parts.push(p); }
+    if (parts.length == 3) {
+        setLog(parts[0] == "e", parts[1].parseInt<u32>() ?? 4, parts[2].parseInt<u32>() ?? 3);
+    }
+}
+
+/// Safety: as `openLog`; the address is a live local of the length given.
+fn setLog(onErrors: bool, facility: u32, level: u32) {
+    unsafe {
+        LOG_FACILITY = facility;
+        LOG_LEVEL = level;
+        if (onErrors) {
+            return;
+        }
+        let n = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (n < 0) {
+            return;
+        }
+        let a = UnixAddress.of("/dev/log")!;
+        if (connect(n, a.ptr(), a.length()) == 0) {
+            fcntl(n, F_SETFD, FD_CLOEXEC);
+            LOG_SOCKET = n;
+        } else {
+            close(n);
+        }
+    }
+}
+
+/// `CEESSHD_LOG`'s value for the processes that this one starts.
+/// Safety: as `openLog`.
+fn logSetting() -> String {
+    let way = if (unsafe { LOG_SOCKET } >= 0) "s" else "e";
+    let facility = unsafe { LOG_FACILITY };
+    let level = unsafe { LOG_LEVEL };
+    var out = String.create();
+    out.format($"{way} {facility} {level}");
+    return out;
+}
+
 fn logLine(text: StringView) {
+    logAt(LOG_INFO, text);
+}
+
+/// One line, with the process it is about, if the configuration wants lines of `level`.
+/// Safety: `getpid` takes nothing and cannot fail; the bytes live through the call.
+fn logAt(level: u32, text: StringView) {
+    if (level > unsafe { LOG_LEVEL }) {
+        return;
+    }
     let pid = unsafe { getpid() };
-    Console.writeErrorLine($"ceesshd[{pid}]: {text}");
+    // What a client sent may hold anything: no line of its own making, and nothing a terminal would obey.
+    var safe = String.create();
+    for (c in text.chars()) {
+        if (c.value < 32 || (c.value >= 127 && c.value < 160)) { safe.append("?"); } else { safe.appendChar(c.value); }
+    }
+    let n = unsafe { LOG_SOCKET };
+    if (n < 0) {
+        Console.writeErrorLine($"ceesshd[{pid}]: {safe}");
+        return;
+    }
+    let priority = unsafe { LOG_FACILITY } * 8 + (if (level <= LOG_ERROR) 3u32 else if (level == LOG_INFO) 6 else 7);
+    let now = Clock.localNow();
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = months[now.date().month() as usize - 1];
+    let day = now.date().day();
+    let hour = now.time().hour();
+    let minute = now.time().minute();
+    let second = now.time().second();
+    var line = String.create();
+    line.format($"<{priority}>{month} {day:2} {hour:02}:{minute:02}:{second:02} ceesshd[{pid}]: {safe}");
+    unsafe { write(n, line.view().bytes().ptr as *void, line.length); }
 }

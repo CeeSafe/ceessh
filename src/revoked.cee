@@ -1,0 +1,125 @@
+// Revoked keys: a list of public keys, or OpenSSH's binary lists (PROTOCOL.krl), as `ssh-keygen -k` makes them.
+
+const KRL_MAGIC: u64 = 0x5353484B524C0A00;
+
+/// Whether `list`, the content of a `RevokedKeys` file, names the key, the certificate, or its authority. A list that
+/// cannot be read whole revokes everything.
+public fn isRevoked(list: Slice<u8>, offer: borrow Offer) -> bool {
+    if (list.length >= 8 && list.readBE<u64>(0) == KRL_MAGIC) {
+        return match (inBinaryList(list[8..], offer)) {
+            Ok(hit) => hit,
+            Err(_) => true,
+        };
+    }
+    let text = StringView.fromUtf8(list) ?? { return true; };
+    return listsKey(text, offer.key.view()) || (match (borrow offer.certificate) {
+        Some(c) => listsKey(text, c.authority.view()),
+        null => false,
+    });
+}
+
+fn inBinaryList(data: Slice<u8>, offer: borrow Offer) -> Result<bool, SshError> {
+    var r = Reader.of(data);
+    if (r.u32()? != 1) {
+        return Err(SshError.Malformed);
+    }
+    let _ = r.take(24)?; // the list's own version, its date, and flags
+    let _ = r.string()?;
+    let _ = r.string()?;
+    var hit = false;
+    while (r.left() > 0) {
+        let kind = r.byte()?;
+        var s = Reader.of(r.string()?);
+        match (kind) {
+            1 => { hit = revokesCertificate(mut s, offer)? || hit; }
+            2 | 3 | 5 => {
+                while (s.left() > 0) {
+                    let entry = s.string()?;
+                    hit = hit || isEntry(kind, entry, offer.key.view());
+                    match (borrow offer.certificate) {
+                        Some(c) => { hit = hit || isEntry(kind, entry, c.authority.view()); }
+                        null => {}
+                    }
+                }
+            }
+            4 => { return Ok(hit); } // a signature, which nothing checks: only root writes the file
+            255 => {
+                let _ = s.string()?;
+                if (s.boolean()?) { return Err(SshError.Malformed); } // one that must be understood
+            }
+            _ => { return Err(SshError.Malformed); }
+        }
+    }
+    return Ok(hit);
+}
+
+/// Whether an entry, a key or the digest of one, is the key `blob`.
+fn isEntry(kind: u8, entry: Slice<u8>, blob: Slice<u8>) -> bool {
+    match (kind) {
+        2 => { return entry == blob; }
+        3 => {
+            let d = Sha1.of(blob);
+            return entry == d[..];
+        }
+        _ => {
+            let d = Sha256.of(blob);
+            return entry == d[..];
+        }
+    }
+}
+
+/// A section about the certificates of one authority, or of any.
+fn revokesCertificate(s: borrow mut Reader, offer: borrow Offer) -> Result<bool, SshError> {
+    let authority = s.string()?;
+    let _ = s.string()?;
+    var hit = false;
+    let certificate = offer.certificate.asBorrow();
+    let ours = match (certificate) {
+        Some(c) => authority.length == 0 || authority == c.authority.view(),
+        null => false,
+    };
+    let serial = match (certificate) { Some(c) => c.serial, null => 0 };
+    // Zero is what an authority gives that numbers nothing: it names no certificate.
+    let numbered = ours && serial != 0;
+    while (s.left() > 0) {
+        let kind = s.byte()?;
+        var e = Reader.of(s.string()?);
+        match (kind) {
+            0x20 => {
+                while (e.left() > 0) {
+                    let n = e.u64()?;
+                    hit = hit || (numbered && n == serial);
+                }
+            }
+            0x21 => {
+                let from = e.u64()?;
+                let to = e.u64()?;
+                hit = hit || (numbered && serial >= from && serial <= to);
+            }
+            0x22 => {
+                let from = e.u64()?;
+                let bits = e.mpint()?;
+                if (numbered && serial >= from && serial - from < bits.length as u64 * 8) {
+                    let at = serial - from;
+                    let byte = bits[bits.length - 1 - truncate<usize>(at / 8)];
+                    hit = hit || ((byte >> truncate<u32>(at % 8)) & 1) != 0;
+                }
+            }
+            0x23 => {
+                while (e.left() > 0) {
+                    let id = e.string()?;
+                    match (certificate) {
+                        Some(c) => { hit = hit || (ours && id == c.id.view().bytes()); }
+                        null => {}
+                    }
+                }
+            }
+            0x39 => {
+                let _ = e.string()?;
+                if (e.boolean()?) { return Err(SshError.Malformed); }
+            }
+            _ => { return Err(SshError.Malformed); }
+        }
+    }
+    return Ok(hit);
+}

@@ -1,112 +1,416 @@
-// One session channel: the program it runs, and the bytes between them.
+// The user's process: it is the user, and starts their programs and holds what these need, for the network process, which
+// it hears from through the link.
 
 import ceessh;
 
-/// Input kept for a program that is not reading; the channel's window bounds it.
-struct Session {
+/// A channel, as this process sees it.
+struct Place {
     /// The variables the client set and may set, by name and value.
     names: Vector<String>;
     values: Vector<String>;
+    /// Until the program starts.
     terminal: Terminal?;
     terminalName: String;
-    /// Programs run once a session (RFC 4254 §6.5).
     started: bool;
     pid: i32;
-    /// The program has ended with this wait status.
-    ended: i32?;
-    input: Fd;
-    output: Fd;
-    errors: Fd;
-    pending: Vector<u8>;
-    inputDone: bool;
-    reported: bool;
+    ended: bool;
 
-    fn create() -> Session => Session {
+    fn create() -> Place => Place {
         names: Vector<String>.create(),
         values: Vector<String>.create(),
         terminal: null,
         terminalName: String.create(),
         started: false,
         pid: 0,
-        ended: null,
-        input: Fd { n: -1 },
-        output: Fd { n: -1 },
-        errors: Fd { n: -1 },
-        pending: Vector<u8>.create(),
-        inputDone: false,
-        reported: false,
+        ended: false,
     };
 
-    /// Hangs up on a program that still runs when its channel or connection goes.
-    /// Safety: the process group is one this session started and has not yet waited for, so its number is its own.
-    fn hangUp(borrow mut this) {
-        if (this.pid > 0 && this.ended.isNull()) {
-            unsafe { kill(-this.pid, SIGHUP); }
-        }
-    }
-
     /// Sends the program's process group a signal.
-    /// Safety: as `hangUp`.
-    fn signal(borrow this, number: i32) -> bool {
-        if (this.pid <= 0 || this.ended.isSome() || number == 0) {
-            return false;
+    /// Safety: the group is one this process started and has not yet waited for, so its number is its own.
+    fn signal(borrow this, number: i32) {
+        if (this.pid > 0 && !this.ended && number != 0) {
+            unsafe { kill(-this.pid, number); }
         }
-        return unsafe { kill(-this.pid, number) } == 0;
     }
-
-    /// Whether the program has a terminal, read and written through `input`.
-    fn isTerminal(borrow this) -> bool => this.terminalName.length > 0;
-
-    /// Whether everything the program wrote has been read.
-    fn drained(borrow this) -> bool => !this.output.isOpen() && !this.errors.isOpen();
 }
 
-/// How a session's program is started.
-struct Start<region r> {
-    account: borrow(r) Account;
-    /// Null for a login shell.
-    command: StringView<r>?;
-    /// `command` is this program's own SFTP server and its options, not one for the shell.
-    sftp: bool;
-    client: borrow(r) Endpoint;
-    server: borrow(r) Endpoint;
+struct UserSide {
+    config: Config;
+    account: Account;
+    grant: Grant;
+    client: Endpoint;
+    here: Endpoint;
+    /// How the user logged in, for `ExposeAuthInfo`.
+    proof: String;
+    proofFile: String;
+    link: Link;
+    places: Vector<Place?>;
+}
+
+/// The write end of the pipe that `SIGCHLD` wakes the loop through.
+static mut CHILD_PIPE: i32 = -1;
+
+/// Safety: `write` may be called in a signal handler, and the descriptor is set once, before the handler is.
+@callback
+fn childEnded(number: i32) {
+    let b = [0u8; 1];
+    unsafe { write(CHILD_PIPE, borrow b[0] as *u8 as *void, 1); }
+}
+
+/// `SIG_IGN`, which C spells as the address 1.
+/// Safety: the address is never called; the kernel knows it.
+fn ignoreSignal() -> extern "C" fn(i32) => 1usize as extern "C" fn(i32);
+
+/// The user's process's whole life: the network process on descriptor 0, and on 1 the monitor's one message, which says
+/// who logged in. `source` is the configuration, read again.
+/// Safety: the handler and its descriptor are set before any child can end, and the pipe lives to the end.
+fn runUser(source: ConfigSource) -> never {
+    let link = Link.of(Fd.own(0));
+    var told = Link.of(Fd.own(1));
+    let m = told.wait(30000) ?? { Process.exit(1); };
+    told.fd.shut();
+    let made = match (userSideOf(source, m, link)) {
+        Ok(u) => u,
+        Err(_) => { Process.exit(1); }
+    };
+    var u = made ?? { Process.exit(1); };
+    let wake = makePipe() ?? { Process.exit(1); };
+    unsafe {
+        CHILD_PIPE = wake.writer.n;
+        signal(SIGPIPE, ignoreSignal());
+        signal(SIGCHLD, childEnded);
+    }
+    u.run(wake.reader);
+    for (i in 0..u.places.length) {
+        match (u.places[i].asBorrow()) {
+            Some(p) => { p.signal(SIGHUP); }
+            null => {}
+        }
+    }
+    if (u.proofFile.length > 0) {
+        let _ = File.remove(u.proofFile.view());
+    }
+    Process.exit(0);
+}
+
+/// Null if this process cannot become the user, or the configuration's cage for them is not safe.
+fn userSideOf(source: ConfigSource, m: Message, link: Link) -> Result<UserSide?, SshError> {
+    var r = Reader.of(m.body.view());
+    let name = r.text()?;
+    let host = String.from(r.text()?);
+    let client = Endpoint { host: String.from(r.text()?), port: String.from(r.text()?) };
+    let here = Endpoint { host: String.from(r.text()?), port: String.from(r.text()?) };
+    let grant = takeGrant(mut r)?;
+    let proof = String.from(r.text()?);
+    r.end()?;
+    let account = Account.named(name) ?? { return Ok(null); };
+    let peer = Peer {
+        user: String.from(name),
+        known: true,
+        groups: account.groups(),
+        host: host,
+        address: client.host.clone(),
+        localAddress: here.host.clone(),
+        localPort: here.port.view().parseInt<u16>() ?? 0,
+    };
+    let config = match (Config.from(source, Some(borrow peer))) {
+        Ok(c) => c,
+        Err(_) => { return Ok(null); }
+    };
+    match (config.text("chrootdirectory")) {
+        Some(pattern) => {
+            let path = accountPath(account, pattern) ?? { return Ok(null); };
+            if (!enterCage(path.view())) { return Ok(null); }
+        }
+        null => {}
+    }
+    if (!account.become()) {
+        var line = String.create();
+        line.format($"cannot become {name}");
+        logAt(LOG_ERROR, line.view());
+        return Ok(null);
+    }
+    return Ok(Some(UserSide {
+        config: config,
+        account: account,
+        grant: grant,
+        client: client,
+        here: here,
+        proof: proof,
+        proofFile: String.create(),
+        link: link,
+        places: Vector<Place?>.create(),
+    }));
+}
+
+/// Makes `path` the root directory for this process and all it starts (`ChrootDirectory`). Every directory of it must be
+/// root's alone to change: a user who could put files there could give programs in it other libraries.
+/// Safety: the paths live through the calls.
+fn enterCage(path: StringView) -> bool {
+    let real = resolvePath(path) ?? {
+        logFile(path, "the directory of ChrootDirectory is not there");
+        return false;
+    };
+    if (effectiveUser() != 0 || !onlyRootChanges(real.view())) {
+        logFile(path, "others than root can change the directory of ChrootDirectory, or this program is not root's");
+        return false;
+    }
+    let c = CText.of(real.view());
+    let root = CText.of("/");
+    if (unsafe { chroot(c.ptr()) } != 0 || unsafe { chdir(root.ptr()) } != 0) {
+        logFile(path, "cannot be made the root directory");
+        return false;
+    }
+    return true;
+}
+
+impl UserSide {
+    fn run(borrow mut this, wake: Fd) {
+        var polls = Vector<PollEntry>.create();
+        var chunk = [0u8; 256];
+        loop {
+            loop {
+                let m = this.link.take() ?? { break; };
+                match (this.answer(m)) {
+                    Ok(true) => {}
+                    _ => { return; }
+                }
+            }
+            if (this.link.ended || !this.reap()) {
+                return;
+            }
+            polls.clear();
+            polls.push(PollEntry { fd: this.link.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
+            polls.push(PollEntry { fd: wake.n, events: truncate<i16>(POLLIN), ready: 0 });
+            waitFor(mut polls, -1);
+            if (polls[0].ready != 0) { this.link.fill(); }
+            loop {
+                match (wake.read(mut chunk[..])) {
+                    Transfer.Moved(n) => { if (n == 0) { break; } }
+                    _ => { break; }
+                }
+            }
+        }
+    }
+
+    /// Collects the programs that have ended, and says so.
+    /// Safety: `waitpid` writes one integer.
+    fn reap(borrow mut this) -> bool {
+        for (i in 0..this.places.length) {
+            let p = this.places[i].asBorrowMut() ?? { continue; };
+            if (p.pid <= 0 || p.ended) {
+                continue;
+            }
+            var status = 0i32;
+            if (unsafe { waitpid(p.pid, borrow mut status as *mut i32, WNOHANG) } != p.pid) {
+                continue;
+            }
+            p.ended = true;
+            var m = Vector<u8>.create();
+            m.pushBE(truncate<u32>(i));
+            m.pushBE(truncate<u32>(status));
+            if (!this.link.send(TELL_ENDED, m.view(), [])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn place(borrow mut this, id: u32) -> borrow mut Place {
+        while (this.places.length <= id as usize) { this.places.push(null); }
+        if (this.places[id as usize].isNull()) { this.places[id as usize] = Some(Place.create()); }
+        return this.places[id as usize].asBorrowMut()!;
+    }
+
+    /// Answers one request; false when the network process is gone or breaks the rules.
+    fn answer(borrow mut this, m: Message) -> Result<bool, SshError> {
+        var r = Reader.of(m.body.view());
+        let id = r.u32()?;
+        if (id > 65535) {
+            return Ok(false);
+        }
+        match (m.kind) {
+            ASK_TERMINAL => {
+                let request = TerminalRequest {
+                    name: String.from(r.text()?),
+                    columns: r.u32()?,
+                    rows: r.u32()?,
+                    width: r.u32()?,
+                    height: r.u32()?,
+                    modes: copyBytes(r.string()?),
+                };
+                let good = this.config.flag("permittty") && this.grant.terminal;
+                let p = this.place(id);
+                if (!good || p.started || p.terminal.isSome()) {
+                    return Ok(this.link.send(REPLY, [], []));
+                }
+                p.terminalName = if (request.name.length > 0) request.name.clone() else String.from("dumb");
+                p.terminal = Terminal.open(request);
+                let fd = match (borrow p.terminal) {
+                    Some(t) => t.master.n,
+                    null => { return Ok(this.link.send(REPLY, [], [])); }
+                };
+                return Ok(this.link.send(REPLY, [], [fd][..]));
+            }
+            ASK_ENVIRONMENT => {
+                let name = r.text()?;
+                let value = r.text()?;
+                let good = this.config.acceptsVariable(name);
+                let p = this.place(id);
+                let taken = good && !p.started && p.names.length < 1024;
+                if (taken) {
+                    p.names.push(String.from(name));
+                    p.values.push(String.from(value));
+                }
+                return Ok(this.link.send(REPLY, [if (taken) 1u8 else 0][..], []));
+            }
+            ASK_START => {
+                let kind = r.byte()?;
+                let what = r.text()?;
+                return Ok(this.start(id, kind, what));
+            }
+            TELL_SIGNAL => {
+                let name = r.text()?;
+                this.place(id).signal(signalNumber(name));
+                return Ok(true);
+            }
+            TELL_CLOSED => {
+                if ((id as usize) < this.places.length) {
+                    match (this.places[id as usize].asBorrow()) {
+                        Some(p) => { p.signal(SIGHUP); }
+                        null => {}
+                    }
+                    this.places[id as usize] = null;
+                }
+                return Ok(true);
+            }
+            _ => { return Ok(false); }
+        }
+    }
+
+    /// Runs what the client asked for, or what the key or the configuration puts in its place.
+    fn start(borrow mut this, id: u32, kind: u8, what: StringView) -> bool {
+        let no = [0u8];
+        let asked = match (kind) {
+            0 => null,
+            1 => Some(String.from(what)),
+            _ => {
+                let c = subsystemCommand(this.config, what) ?? { return this.link.send(REPLY, no[..], []); };
+                Some(c)
+            }
+        };
+        if (this.place(id).started) {
+            return this.link.send(REPLY, no[..], []);
+        }
+        let program = programFor(this.config, this.grant, asked);
+        var environment = this.environment(id, program);
+        // Out of the list while the rest of this value is lent.
+        var p = this.places[id as usize].take()!;
+        p.started = true;
+        let made = startProgram(mut p, this.account, this.config, this.grant, program, mut environment, kind == 2);
+        this.places[id as usize] = Some(p);
+        let streams = made ?? { return this.link.send(REPLY, no[..], []); };
+        let yes = [1u8];
+        if (streams.length == 0) {
+            return this.link.send(REPLY, yes[..], []);
+        }
+        return this.link.send(REPLY, yes[..], [streams[0].n, streams[1].n, streams[2].n][..]);
+    }
+
+    /// The variables a program starts with. Later ones take the place of earlier ones.
+    fn environment(borrow mut this, id: u32, program: borrow Program) -> CTexts {
+        var out = CTexts.create();
+        out.set("USER", this.account.name.view());
+        out.set("LOGNAME", this.account.name.view());
+        out.set("HOME", this.account.home.view());
+        out.set("PATH", DEFAULT_PATH);
+        out.set("SHELL", this.account.shell.view());
+        let permitted = this.config.text("permituserenvironment") ?? "no";
+        if (permitted != "no") {
+            for (e in this.grant.environment.view()) { setPermitted(mut out, permitted, e.view()); }
+            match (readText(under(this.account.home.view(), ".ssh/environment").view())) {
+                Some(text) => {
+                    for (line in text.view().split("\n")) {
+                        if (!line.startsWith("#")) { setPermitted(mut out, permitted, line.trim()); }
+                    }
+                }
+                null => {}
+            }
+        }
+        let p = this.place(id);
+        for (i in 0..p.names.length) {
+            // A `=` in a name would make it another variable.
+            if (p.names[i].view().indexOf("=").isNull()) { out.set(p.names[i].view(), p.values[i].view()); }
+        }
+        match (borrow p.terminal) {
+            Some(t) => {
+                out.set("SSH_TTY", t.name.view());
+                out.set("TERM", p.terminalName.view());
+            }
+            null => {}
+        }
+        let c = borrow this.client;
+        let h = borrow this.here;
+        var text = String.create();
+        text.format($"{c.host} {c.port} {h.port}");
+        out.set("SSH_CLIENT", text.view());
+        text.clear();
+        text.format($"{c.host} {c.port} {h.host} {h.port}");
+        out.set("SSH_CONNECTION", text.view());
+        match (borrow program.replaced) {
+            Some(r) => { out.set("SSH_ORIGINAL_COMMAND", r.view()); }
+            null => {}
+        }
+        if (this.config.flag("exposeauthinfo")) {
+            if (this.proofFile.length == 0) { this.proofFile = writeProof(this.proof.view()); }
+            if (this.proofFile.length > 0) { out.set("SSH_USER_AUTH", this.proofFile.view()); }
+        }
+        for (e in this.config.words("setenv")) {
+            let halves = e.view().splitOnce("=")!;
+            out.set(halves.left, halves.right);
+        }
+        return out;
+    }
+}
+
+/// Sets `NAME=value` if `permitted`, `yes` or a list of patterns, takes the name.
+fn setPermitted(out: borrow mut CTexts, permitted: StringView, line: StringView) {
+    let halves = line.splitOnce("=") ?? { return; };
+    if (halves.left.length > 0 && (permitted == "yes" || matchList(permitted, halves.left) == Listed.Yes)) {
+        out.set(halves.left, halves.right);
+    }
+}
+
+/// How the user logged in, in a file that only they can read; its path, or nothing.
+fn writeProof(proof: StringView) -> String {
+    var random = [0u8; 12];
+    if (Random.fill(mut random[..]).isErr()) {
+        return String.create();
+    }
+    var path = String.from("/tmp/sshauth.");
+    for (b in random) { path.appendHex(b as u64, 2, false); }
+    let options = OpenOptions.of().write().create(0o600).exclusive();
+    let Ok(var file) = File.openWith(path.view(), options) else { return String.create(); };
+    var line = String.from(proof);
+    line.append("\n");
+    return if (file.write(line.view().bytes()).isOk()) path else String.create();
 }
 
 const DEFAULT_PATH: StringView = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// Starts the user's shell, for a command or to log in, or the SFTP server, with the session's terminal or with pipes.
+/// Starts the user's shell, for a command or to log in, or the SFTP server, with the place's terminal or with pipes:
+/// our ends of these, none with a terminal; null if it cannot be started.
 /// Safety: everything the child uses is made before `fork`; this process has one thread, so the child may use its
 /// copy of the memory. The arrays for `execve` live until it, or until the parent's return.
-fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
-    let account = start.account;
-    var environment = CTexts.create();
-    environment.set("USER", account.name.view());
-    environment.set("LOGNAME", account.name.view());
-    environment.set("HOME", account.home.view());
-    environment.set("PATH", DEFAULT_PATH);
-    environment.set("SHELL", account.shell.view());
-    for (i in 0..session.names.length) {
-        environment.set(session.names[i].view(), session.values[i].view());
-    }
-    var from = String.from(start.client.host.view());
-    from.append(" ");
-    from.append(start.client.port.view());
-    from.append(" ");
-    var client = from.clone();
-    client.append(start.server.port.view());
-    environment.set("SSH_CLIENT", client.view());
-    from.append(start.server.host.view());
-    from.append(" ");
-    from.append(start.server.port.view());
-    environment.set("SSH_CONNECTION", from.view());
-    match (borrow session.terminal) {
-        Some(t) => {
-            environment.set("SSH_TTY", t.name.view());
-            environment.set("TERM", session.terminalName.view());
-        }
-        null => {}
-    }
-
+fn startProgram(
+    place: borrow mut Place,
+    account: borrow Account,
+    config: borrow Config,
+    grant: borrow Grant,
+    program: borrow Program,
+    environment: borrow mut CTexts,
+    subsystem: bool,
+) -> Vector<Fd>? {
     let shell = account.shell.view();
     let slash = shell.lastIndexOf("/");
     let base = match (slash) {
@@ -114,23 +418,11 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
         null => shell,
     };
     var arguments = CTexts.create();
-    // The SFTP server is this program started again: the new process has nothing of the connection's, the host keys
-    // least of all.
-    var program = String.from(shell);
-    match (start.command) {
+    match (borrow program.command) {
         Some(c) => {
-            if (start.sftp) {
-                program = programPath();
-                arguments.add("ceesshd");
-                arguments.add("-S");
-                for (word in c.split(" ")) {
-                    if (word.length > 0) { arguments.add(word); }
-                }
-            } else {
-                arguments.add(base);
-                arguments.add("-c");
-                arguments.add(c);
-            }
+            arguments.add(base);
+            arguments.add("-c");
+            arguments.add(c.view());
         }
         null => {
             // A leading `-` makes it a login shell.
@@ -139,51 +431,76 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
             arguments.add(login.view());
         }
     }
-    let path = CText.of(program.view());
+    let path = CText.of(shell);
     let home = CText.of(account.home.view());
     let root = CText.of("/");
     let argv = arguments.ptr();
     let envp = environment.ptr();
+    // What comes before the program: nobody but root while there is a nologin file, the user's or the system's rc file,
+    // and the message of the day for a login on a terminal.
+    let closed = if (account.user != 0) readText("/etc/nologin") else null;
+    let own = under(account.home.view(), ".ssh/rc");
+    var rc: StringView = "";
+    if (!subsystem && !program.sftp) {
+        if (config.flag("permituserrc") && grant.userRc && File.status(own.view()).isOk()) {
+            rc = own.view();
+        } else if (File.status("/etc/ssh/sshrc").isOk()) {
+            rc = "/etc/ssh/sshrc";
+        }
+    }
+    let sh = CText.of("/bin/sh");
+    var rcArguments = CTexts.create();
+    rcArguments.add("sh");
+    rcArguments.add(rc);
+    let rcArgv = rcArguments.ptr();
+    let nothing = CText.of("/dev/null");
+    var message = String.create();
+    if (config.flag("printmotd") && program.command.isNull() && place.terminal.isSome() &&
+        File.status(under(account.home.view(), ".hushlogin").view()).isErr()) {
+        for (c in (readText("/etc/motd") ?? String.create()).view().chars()) {
+            // The terminal takes no line feed for a new line yet.
+            message.appendChar(c.value);
+        }
+    }
 
     // The child's three streams, and ours.
-    var childIn = Fd { n: -1 };
-    var childOut = Fd { n: -1 };
-    var childErr = Fd { n: -1 };
-    var tty = -1;
-    match (borrow mut session.terminal) {
+    var theirs = Vector<Fd>.create();
+    var ours = Vector<Fd>.create();
+    var tty = -1i32;
+    match (borrow place.terminal) {
         Some(t) => { tty = t.slave.n; }
         null => {
-            var a = makePipe() ?? { return false; };
-            var b = makePipe() ?? { return false; };
-            var c = makePipe() ?? { return false; };
-            childIn = replace(mut a.reader, Fd { n: -1 });
-            session.input = replace(mut a.writer, Fd { n: -1 });
-            childOut = replace(mut b.writer, Fd { n: -1 });
-            session.output = replace(mut b.reader, Fd { n: -1 });
-            childErr = replace(mut c.writer, Fd { n: -1 });
-            session.errors = replace(mut c.reader, Fd { n: -1 });
+            for (i in 0..3) {
+                var p = makePipe() ?? { return null; };
+                let reader = replace(mut p.reader, Fd { n: -1 });
+                let writer = replace(mut p.writer, Fd { n: -1 });
+                if (i == 0) {
+                    theirs.push(reader);
+                    ours.push(writer);
+                } else {
+                    theirs.push(writer);
+                    ours.push(reader);
+                }
+            }
         }
     }
     let pid = unsafe { fork() };
     if (pid < 0) {
-        return false;
+        return null;
     }
     if (pid == 0) {
         unsafe {
             setsid();
             if (tty >= 0) {
                 control(tty, TIOCSCTTY, 0 as *mut void);
-                dup2(tty, 0);
-                dup2(tty, 1);
-                dup2(tty, 2);
+                for (n in 0i32..3) { dup2(tty, n); }
             } else {
                 // A program expects its streams to wait: the flag is on the pipe's end, which only it has.
-                for (n in [childIn.n, childOut.n, childErr.n]) {
+                for (i in 0usize..3) {
+                    let n = theirs[i].n;
                     fcntl(n, F_SETFL, truncate<i32>(truncate<u32>(fcntl(n, F_GETFL)) & ~truncate<u32>(O_NONBLOCK)));
+                    dup2(n, truncate<i32>(i));
                 }
-                dup2(childIn.n, 0);
-                dup2(childOut.n, 1);
-                dup2(childErr.n, 2);
             }
             // Every other descriptor is closed by execve.
             signal(SIGPIPE, 0 as extern "C" fn(i32));
@@ -191,19 +508,44 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
             if (chdir(home.ptr()) != 0) {
                 chdir(root.ptr());
             }
+        }
+        match (borrow closed) {
+            Some(text) => {
+                writeAll(Fd { n: 1 }, text.view().bytes());
+                unsafe { leave(254); }
+            }
+            null => {}
+        }
+        if (program.sftp) {
+            // In this process: there may be no file of this program's in the cage. It keeps nothing of the connection.
+            closeOthers();
+            serveSftpWith(program.command.asBorrow()!.view());
+        }
+        unsafe {
+            if (rc.length > 0) {
+                let helper = fork();
+                if (helper == 0) {
+                    dup2(open(nothing.ptr(), O_RDWR), 0);
+                    execve(sh.ptr(), rcArgv, envp);
+                    leave(127);
+                }
+                if (helper > 0) { waitpid(helper, 0 as *mut i32, 0); }
+            }
+            if (message.length > 0) { writeAll(Fd { n: 1 }, message.view().bytes()); }
             execve(path.ptr(), argv, envp);
             leave(127);
         }
     }
-    session.started = true;
-    session.pid = pid;
-    match (session.terminal.take()) {
-        Some(t) => {
-            var mine = t;
-            session.input = replace(mut mine.master, Fd { n: -1 });
-            // The slave closes here: when the last program lets go of it, reading our end says so.
-        }
-        null => {}
+    place.pid = pid;
+    // Our copies of the terminal go: when the last program lets go of its end, reading the other says so.
+    place.terminal = null;
+    return ours;
+}
+
+/// Closes all but the three streams and the log.
+/// Safety: only this child's copies are closed, and nothing in it uses them after.
+fn closeOthers() {
+    for (n in 3i32..1024) {
+        if (n != unsafe { LOG_SOCKET }) { unsafe { close(n); } }
     }
-    return true;
 }

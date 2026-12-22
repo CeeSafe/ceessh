@@ -1,0 +1,187 @@
+// Certificates: public keys that an authority vouches for (OpenSSH's PROTOCOL.certkeys).
+
+const CERTIFICATE: StringView = "-cert-v01@openssh.com";
+
+public enum CertificateKind {
+    User,
+    Host,
+}
+
+public struct Certificate {
+    public kind: CertificateKind;
+    public serial: u64;
+    public id: String;
+    /// The users or hosts it is for.
+    public principals: Vector<String>;
+    /// Seconds since 1970: from the first on, and before the second.
+    public after: u64;
+    public before: u64;
+    /// The key it vouches for, as a plain key's blob.
+    public key: Vector<u8>;
+    /// The authority's key.
+    public authority: Vector<u8>;
+    /// The algorithm of the authority's signature.
+    public signature: String;
+    /// Names and values: what it demands, and what it allows.
+    critical: Vector<CertificateOption>;
+    extensions: Vector<CertificateOption>;
+}
+
+struct CertificateOption {
+    name: String;
+    value: Vector<u8>;
+}
+
+/// Whether a key type or a signature algorithm is a certificate's.
+public fn isCertificate(name: StringView) -> bool => name.endsWith(CERTIFICATE);
+
+/// The name without what makes it a certificate's: the algorithm that signs, or the type of the key inside.
+public fn plainName(name: StringView) -> StringView =>
+    if (isCertificate(name)) name[..name.length - CERTIFICATE.length] else name;
+
+impl Certificate {
+    /// The certificate of a key blob; an error unless it is one, whole, with its authority's good signature.
+    public fn parse(blob: Slice<u8>) -> Result<Certificate, SshError> {
+        var r = Reader.of(blob);
+        let kind = r.text()?;
+        if (!isCertificate(kind)) {
+            return Err(SshError.Malformed);
+        }
+        let _ = r.string()?; // the nonce
+        var key = Vector<u8>.create();
+        Wire.string(mut key, plainName(kind).bytes());
+        // The key's own fields, one or two strings.
+        let fields: usize = match (plainName(kind)) {
+            "ssh-ed25519" => 1,
+            "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => 2,
+            _ => { return Err(SshError.Malformed); }
+        };
+        for (i in 0..fields) { Wire.string(mut key, r.string()?); }
+        let serial = r.u64()?;
+        let role = match (r.u32()?) {
+            1 => CertificateKind.User,
+            2 => CertificateKind.Host,
+            _ => { return Err(SshError.Malformed); }
+        };
+        let id = String.from(r.text()?);
+        var principals = Vector<String>.create();
+        var list = Reader.of(r.string()?);
+        while (list.left() > 0) { principals.push(String.from(list.text()?)); }
+        let after = r.u64()?;
+        let before = r.u64()?;
+        let critical = options(r.string()?)?;
+        let extensions = options(r.string()?)?;
+        let _ = r.string()?; // reserved
+        var authority = Vector<u8>.create();
+        authority.extend(r.string()?);
+        let covered = blob[..blob.length - r.left()];
+        let signature = r.string()?;
+        r.end()?;
+        // The authority signs with a plain key: `PublicKey.parse` takes no certificate.
+        let algorithm = textAt(signature)?;
+        if (keyTypeOf(algorithm) != (blobType(authority.view()) ?? "") ||
+            !PublicKey.parse(authority.view())?.verify(algorithm, covered, signature)) {
+            return Err(SshError.Malformed);
+        }
+        return Ok(Certificate {
+            kind: role,
+            serial: serial,
+            id: id,
+            principals: principals,
+            after: after,
+            before: before,
+            key: key,
+            authority: authority,
+            signature: String.from(algorithm),
+            critical: critical,
+            extensions: extensions,
+        });
+    }
+
+    /// What it allows a user, from `peer` at the time `now`; null, with the reason in `why`, if it is not good for them.
+    /// Whose names its principals are is for the caller to say.
+    fn grant(borrow this, peer: borrow Peer, now: u64, why: borrow mut String) -> Grant? {
+        match (this.kind) {
+            CertificateKind.User => {}
+            CertificateKind.Host => {
+                why = String.from("a host's certificate");
+                return null;
+            }
+        }
+        if (now < this.after || now >= this.before) {
+            why = String.from(
+                if (now < this.after) "a certificate that is not valid yet" else "an expired certificate",
+            );
+            return null;
+        }
+        if (this.principals.length == 0) {
+            why = String.from("a certificate without principals");
+            return null;
+        }
+        var g = Grant.nothing();
+        for (o in this.critical.view()) {
+            var inner = Reader.of(o.value.view());
+            let Ok(value) = inner.text() else {
+                why = String.from("a certificate with a bad option");
+                return null;
+            };
+            match (o.name.view()) {
+                "force-command" => { g.command = String.from(value); }
+                "source-address" => {
+                    if (matchAddress(value, null, peer.address.view()) != Listed.Yes) {
+                        why = String.from("a certificate that is not for this address");
+                        return null;
+                    }
+                }
+                other => {
+                    why = String.from("a certificate with an option that is not supported: ");
+                    why.append(other);
+                    return null;
+                }
+            }
+        }
+        for (o in this.extensions.view()) {
+            match (o.name.view()) {
+                "permit-pty" => { g.terminal = true; }
+                "permit-port-forwarding" => { g.ports = true; }
+                "permit-agent-forwarding" => { g.agent = true; }
+                "permit-X11-forwarding" => { g.x11 = true; }
+                "permit-user-rc" => { g.userRc = true; }
+                _ => {} // an extension that is not known allows nothing, and forbids nothing
+            }
+        }
+        return g;
+    }
+
+    /// Whether one of its principals is in the list of patterns `names`.
+    fn isFor(borrow this, names: StringView) -> bool {
+        for (p in this.principals.view()) {
+            for (n in names.split(",")) {
+                if (matches(n, p.view())) { return true; }
+            }
+        }
+        return false;
+    }
+}
+
+/// The text a buffer begins with.
+fn textAt(data: Slice<u8>) -> Result<StringView, SshError> {
+    var r = Reader.of(data);
+    return r.text();
+}
+
+/// Pairs of a name and a string that holds the value; the names must be in order, each once.
+fn options(data: Slice<u8>) -> Result<Vector<CertificateOption>, SshError> {
+    var out = Vector<CertificateOption>.create();
+    var r = Reader.of(data);
+    while (r.left() > 0) {
+        let name = r.text()?;
+        if (out.length > 0 && out[out.length - 1].name.view().compare(name) >= 0) {
+            return Err(SshError.Malformed);
+        }
+        var value = Vector<u8>.create();
+        value.extend(r.string()?);
+        out.push(CertificateOption { name: String.from(name), value: value });
+    }
+    return Ok(out);
+}

@@ -34,6 +34,8 @@ public enum MacKind {
 public struct Algorithms {
     public kex: Vector<String>;
     public hostKeys: Vector<String>;
+    /// What a user's key may be shown and signed with.
+    public userKeys: Vector<String>;
     public ciphers: Vector<String>;
     public macs: Vector<String>;
 
@@ -61,6 +63,7 @@ public struct Algorithms {
         return Algorithms {
             kex: Algorithms.list(kex[..]),
             hostKeys: Vector<String>.create(),
+            userKeys: splitNames(keyAlgorithms()),
             ciphers: Algorithms.list(ciphers[..]),
             macs: Algorithms.list(macs[..]),
         };

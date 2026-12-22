@@ -18,7 +18,7 @@ fn io<T>(r: Result<T, IoError>) -> Result<T, SftpStatus> => match (r) {
 
 fn at(path: Slice<u8>) -> OsStringView => OsStringView.fromBytes(path);
 
-fn bytesOf(path: OsString) -> Vector<u8> {
+fn nameBytes(path: OsString) -> Vector<u8> {
     var out = Vector<u8>.create();
     out.extend(path.view().bytes());
     return out;
@@ -95,7 +95,7 @@ impl SftpFiles for UnixFiles {
     fn list(borrow this, path: Slice<u8>) -> Result<Vector<Vector<u8>>, SftpStatus> {
         var out = Vector<Vector<u8>>.create();
         for (name in io(Directory.listOs(at(path)))?.view()) {
-            out.push(bytesOf(name.clone()));
+            out.push(nameBytes(name.clone()));
         }
         return Ok(out);
     }
@@ -107,13 +107,13 @@ impl SftpFiles for UnixFiles {
 
     fn removeDirectory(borrow this, path: Slice<u8>) -> Result<void, SftpStatus> => io(Directory.remove(at(path)));
 
-    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> => Ok(bytesOf(io(realPath(at(path)))?));
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> => Ok(nameBytes(io(realPath(at(path)))?));
 
     fn rename(borrow this, from: Slice<u8>, to: Slice<u8>, replace: bool) -> Result<void, SftpStatus> =>
         if (replace) io(File.rename(at(from), at(to))) else renameWithoutReplacing(at(from), at(to));
 
     fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, SftpStatus> =>
-        Ok(bytesOf(io(File.readSymbolicLink(at(path)))?));
+        Ok(nameBytes(io(File.readSymbolicLink(at(path)))?));
 
     fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, SftpStatus> =>
         io(File.createSymbolicLink(at(target), at(path)));
@@ -149,7 +149,7 @@ impl SftpFiles for UnixFiles {
 
     fn home(borrow this, user: StringView) -> Vector<u8>? {
         let home = homeOf(user) ?? { return null; };
-        return Some(bytesOf(OsString.fromString(home)));
+        return Some(nameBytes(OsString.fromString(home)));
     }
 }
 

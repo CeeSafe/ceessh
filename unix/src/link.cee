@@ -1,0 +1,265 @@
+// Messages between the processes that serve one connection, over a socket pair, with descriptors passed along.
+//
+// A message is its length, its kind, how many descriptors come with it, and its body, in the protocol's own data types.
+
+import ceessh;
+
+/// From the network process to the monitor.
+const ASK_SIGN: u8 = 1;
+const ASK_PROOF: u8 = 2;
+const ASK_LOGIN: u8 = 3;
+/// From the network process to the user's process.
+const ASK_TERMINAL: u8 = 20;
+const ASK_ENVIRONMENT: u8 = 21;
+const ASK_START: u8 = 22;
+const TELL_SIGNAL: u8 = 23;
+const TELL_CLOSED: u8 = 24;
+/// The answer to any `ASK`.
+const REPLY: u8 = 100;
+/// To the network process, unasked.
+const TELL_SETUP: u8 = 101;
+const TELL_ENDED: u8 = 102;
+
+/// The longest message: a session's description, with room for its lists.
+const MAX_MESSAGE: usize = 1024 * 1024;
+
+struct Message {
+    kind: u8;
+    body: Vector<u8>;
+    fds: Vector<Fd>;
+}
+
+/// `struct msghdr` as Linux has it on 64-bit machines.
+@repr(C)
+struct MessageHeader {
+    name: *mut void;
+    nameLength: usize;
+    parts: *mut BufferPart;
+    partCount: usize;
+    control: *mut void;
+    controlLength: usize;
+    flags: i32;
+}
+
+/// `struct iovec`.
+@repr(C)
+struct BufferPart {
+    at: *mut void;
+    length: usize;
+}
+
+/// `struct cmsghdr` and room for `MAX_FDS` descriptors.
+@repr(C)
+struct ControlMessage {
+    length: usize;
+    level: i32;
+    kind: i32;
+    fds: [i32; 4];
+}
+
+const MAX_FDS: usize = 4;
+
+@header("sys/socket.h", "sys/uio.h")
+extern "C" {
+    struct msghdr;
+    const AF_UNIX: i32;
+    const SCM_RIGHTS: i32;
+    const MSG_NOSIGNAL: i32;
+    @cvalue("sizeof(struct msghdr)")
+    const MSGHDR_SIZE: usize = 56;
+    @cvalue("sizeof(struct iovec)")
+    const IOVEC_SIZE: usize = 16;
+    @cvalue("CMSG_LEN(16)")
+    const CONTROL_SIZE: usize = 32;
+    fn socketpair(family: i32, kind: i32, protocol: i32, into: *mut i32) -> i32;
+    fn sendmsg(fd: i32, message: *msghdr, flags: i32) -> isize;
+    fn recvmsg(fd: i32, message: *mut msghdr, flags: i32) -> isize;
+}
+
+struct LinkPair {
+    left: Fd;
+    right: Fd;
+}
+
+/// Two ends of a new connection, neither of which waits.
+/// Safety: `socketpair` writes two descriptors into the array.
+fn makeLink() -> LinkPair? {
+    var ends = [-1i32; 2];
+    if (unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, borrow mut ends[0] as *mut i32) } != 0) {
+        return null;
+    }
+    return LinkPair { left: Fd.own(ends[0]), right: Fd.own(ends[1]) };
+}
+
+struct Link {
+    fd: Fd;
+    input: Vector<u8>;
+    /// Descriptors that have come, and whose messages have not been taken yet.
+    arrived: Vector<Fd>;
+    /// The other end is gone, or broke the rules.
+    ended: bool;
+
+    fn of(fd: Fd) -> Link => Link { fd: fd, input: Vector<u8>.create(), arrived: Vector<Fd>.create(), ended: false };
+
+    /// Sends a message whole, waiting for room if it must; false when the other end is gone. The descriptors stay this
+    /// process's own, and the other gets copies.
+    /// Safety: the header's parts are live locals of the sizes it gives, and `SCM_RIGHTS` carries the integers it counts.
+    fn send(borrow this, kind: u8, body: Slice<u8>, fds: Slice<i32>) -> bool {
+        var bytes = Vector<u8>.create();
+        bytes.pushBE(truncate<u32>(body.length));
+        bytes.push(kind);
+        bytes.push(truncate<u8>(fds.length));
+        bytes.extend(body);
+        var control = ControlMessage {
+            length: 16 + 4 * fds.length,
+            level: SOL_SOCKET,
+            kind: SCM_RIGHTS,
+            fds: [0i32; MAX_FDS],
+        };
+        control.fds[..fds.length].copyFrom(fds);
+        var at: usize = 0;
+        while (at < bytes.length) {
+            let rest = bytes[at..];
+            var part = BufferPart { at: rest.ptr as *mut u8 as *mut void, length: rest.length };
+            let withFds = at == 0 && fds.length > 0;
+            let header = MessageHeader {
+                name: 0 as *mut void,
+                nameLength: 0,
+                parts: borrow mut part as *mut BufferPart,
+                partCount: 1,
+                control: if (withFds) borrow mut control as *mut ControlMessage as *mut void else 0 as *mut void,
+                controlLength: if (withFds) 16 + (4 * fds.length + 7) / 8 * 8 else 0,
+                flags: 0,
+            };
+            let n = unsafe { sendmsg(this.fd.n, borrow header as *MessageHeader as *msghdr, MSG_NOSIGNAL) };
+            match (Transfer.of(n)) {
+                Transfer.Moved(count) => { at += count; }
+                Transfer.Later => { waitOn(this.fd.n, POLLOUT); }
+                Transfer.Failed => { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// The next message, if it is all here.
+    fn take(borrow mut this) -> Message? {
+        if (this.input.length < 6) {
+            return null;
+        }
+        let length = this.input.readBE<u32>(0) as usize;
+        let count = this.input[5] as usize;
+        if (length > MAX_MESSAGE || count > MAX_FDS) {
+            this.ended = true;
+            return null;
+        }
+        if (this.input.length < 6 + length) {
+            return null;
+        }
+        if (this.arrived.length < count) {
+            this.ended = true;
+            return null;
+        }
+        var m = Message { kind: this.input[4], body: Vector<u8>.create(), fds: Vector<Fd>.create() };
+        m.body.extend(this.input[6..6 + length]);
+        for (i in 0..count) { m.fds.push(this.arrived.remove(0)); }
+        let rest = this.input.length - 6 - length;
+        this.input.copyWithin(6 + length, 0, rest);
+        this.input.truncate(rest);
+        return m;
+    }
+
+    /// Reads what has come, without waiting.
+    /// Safety: as `send`; each descriptor the kernel says it gave is new, and this process's own.
+    fn fill(borrow mut this) {
+        var chunk = [0u8; 16384];
+        loop {
+            var control = ControlMessage { length: 0, level: 0, kind: 0, fds: [-1i32; MAX_FDS] };
+            var part = BufferPart { at: borrow mut chunk[0] as *mut u8 as *mut void, length: 16384 };
+            var header = MessageHeader {
+                name: 0 as *mut void,
+                nameLength: 0,
+                parts: borrow mut part as *mut BufferPart,
+                partCount: 1,
+                control: borrow mut control as *mut ControlMessage as *mut void,
+                controlLength: 32,
+                flags: 0,
+            };
+            let n = unsafe { recvmsg(this.fd.n, borrow mut header as *mut MessageHeader as *mut msghdr, 0) };
+            match (Transfer.of(n)) {
+                Transfer.Moved(0) | Transfer.Failed => {
+                    this.ended = true;
+                    return;
+                }
+                Transfer.Moved(count) => {
+                    this.input.extend(chunk[..count]);
+                    if (header.controlLength >= 16 && control.level == SOL_SOCKET && control.kind == SCM_RIGHTS &&
+                        control.length > 16) {
+                        for (i in 0..(control.length - 16) / 4) {
+                            if (i < MAX_FDS && control.fds[i] >= 0) { this.arrived.push(Fd.own(control.fds[i])); }
+                        }
+                    }
+                }
+                Transfer.Later => { return; }
+            }
+        }
+    }
+
+    /// The next message, waited for `timeout` milliseconds at most (forever for -1); null when none comes or none can.
+    fn wait(borrow mut this, timeout: i32) -> Message? {
+        let end = monotonicMillis() + saturatingTruncate<u64>(timeout);
+        loop {
+            match (this.take()) {
+                Some(m) => { return Some(m); }
+                null => {}
+            }
+            if (this.ended) {
+                return null;
+            }
+            var left = -1i32;
+            if (timeout >= 0) {
+                let now = monotonicMillis();
+                if (now >= end) {
+                    return null;
+                }
+                left = saturatingTruncate<i32>(end - now);
+            }
+            var one = Vector<PollEntry>.create();
+            one.push(PollEntry { fd: this.fd.n, events: truncate<i16>(POLLIN), ready: 0 });
+            waitFor(mut one, left);
+            this.fill();
+        }
+    }
+
+    /// Asks, and waits for the answer. What else comes meanwhile is kept in `others`.
+    fn ask(borrow mut this, kind: u8, body: Slice<u8>, others: borrow mut Vector<Message>) -> Message? {
+        if (!this.send(kind, body, [])) {
+            this.ended = true;
+            return null;
+        }
+        loop {
+            let m = this.wait(-1) ?? { return null; };
+            if (m.kind == REPLY) {
+                return m;
+            }
+            others.push(m);
+        }
+    }
+}
+
+/// Lists of texts and of byte strings in a message.
+fn putTexts(out: borrow mut Vector<u8>, texts: Slice<String>) {
+    out.pushBE(truncate<u32>(texts.length));
+    for (t in texts) { Wire.string(out, t.view().bytes()); }
+}
+
+fn takeTexts(r: borrow mut Reader) -> Result<Vector<String>, SshError> {
+    var out = Vector<String>.create();
+    for (i in 0..r.u32()?) { out.push(String.from(r.text()?)); }
+    return Ok(out);
+}
+
+fn copyBytes(from: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.extend(from);
+    return out;
+}

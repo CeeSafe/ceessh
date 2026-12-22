@@ -2,30 +2,48 @@
 
 import ceessh;
 
-/// Safety: `umask` and `signal` take and give plain values, and the path lives through `chdir`.
+/// `ceesshd -S` and its options.
 fn serveSftp() -> never {
+    var options = String.create();
+    for (i in 2..Process.argumentCount()) {
+        if (i > 2) { options.append(" "); }
+        options.append(Process.argument(i) ?? { usage(); });
+    }
+    serveSftpWith(options.view());
+}
+
+/// Safety: `umask` and `signal` take and give plain values, and the path lives through `chdir`.
+fn serveSftpWith(options: StringView) -> never {
     var readOnly = false;
-    var i: usize = 2;
-    while (i < Process.argumentCount()) {
-        let option = Process.argument(i) ?? { usage(); };
+    var words = Vector<StringView>.create();
+    for (w in options.split(" ")) {
+        if (w.length > 0) { words.push(w); }
+    }
+    var i: usize = 0;
+    while (i < words.length) {
+        let option = words[i];
         i += 1;
         if (option == "-R") {
             readOnly = true;
             continue;
         }
-        let value = Process.argument(i) ?? { usage(); };
+        if (i == words.length) {
+            usage();
+        }
+        let value = words[i];
         i += 1;
         match (option) {
             "-d" => {
-                let home = homeOf("") ?? String.create();
-                let c = CText.of(if (value == "%d") home.view() else value);
+                let me = homeOf("") ?? String.create();
+                let folder = expandTokens(value, [Token { letter: 'd', value: me.view() }][..]) ?? { usage(); };
+                let c = CText.of(folder.view());
                 if (unsafe { chdir(c.ptr()) } != 0) { die("the start directory cannot be opened"); }
             }
             "-u" => {
                 let mask = value.parseIntRadix<u32>(8) ?? { die("-u needs an octal number"); };
                 unsafe { umask(mask & 0o777); }
             }
-            // OpenSSH's logging options. This server writes no log of transfers yet (docs/PLAN.md, stage 5).
+            // OpenSSH's logging options. This server writes no log of transfers yet (docs/PLAN.md, stage 9).
             "-f" | "-l" => {}
             _ => { usage(); }
         }
