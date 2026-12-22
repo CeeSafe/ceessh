@@ -55,3 +55,12 @@ is `C:\ProgramData\ssh\logs\ceesshd.log`. A user can also run `ceesshd -f config
 from it. `tools/musl.sh` makes a static Linux program.
 
 What CeeSafe lacked on the way is in [CEESAFE_GAPS.md](CEESAFE_GAPS.md).
+
+## License
+
+ceessh is licensed under either of the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license
+([LICENSE-MIT](LICENSE-MIT)), at your option. Unless you state otherwise, a contribution you submit for inclusion is
+licensed as above, without any additional terms.
+
+`tests/vectors/p521.txt` and `mlkem768.txt` are taken from Project Wycheproof, which is under the Apache License, Version
+2.0. The keys in `tests/vectors/files` were made for the tests and open nothing.
