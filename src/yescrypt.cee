@@ -1,0 +1,450 @@
+// The password hash yescrypt (`$y$`), which today's Linux systems use: Alexander Peslyak's extension of scrypt (RFC 7914).
+// This is his reference code's way, for hashes of the kind that password files hold: without a shared table (ROM).
+
+const YES_ROUNDS: usize = 6;
+/// 256 pairs of 64-bit numbers in each of three boxes, as 32-bit words.
+const YES_BOX: usize = 1024;
+
+/// What an offset into a box is masked with, in 32-bit words: 16-byte steps.
+const YES_MASK: u32 = 0xFF0;
+
+/// The table that the work itself keeps rewriting.
+struct Boxes {
+    words: Vector<u32>;
+    /// Where each box begins, and how far the writing into the third has come.
+    first: usize;
+    second: usize;
+    third: usize;
+    written: usize;
+}
+
+struct YesSetting {
+    flags: u32;
+    /// The rows of the table, a power of two; the size of each, in 128 bytes; and lanes.
+    rows: u64;
+    size: usize;
+    lanes: u32;
+    /// More time for the same memory.
+    more: u32;
+}
+
+const YES_WORM: u32 = 1;
+const YES_RW: u32 = 2;
+const YES_PREHASH: u32 = 0x10000000;
+
+struct LetterReader<region r> {
+    text: StringView<r>;
+    at: usize;
+}
+
+impl<region r> LetterReader<r> {
+    fn letter(borrow mut this) -> u32? {
+        if (this.at >= this.text.length) {
+            return null;
+        }
+        let v = CRYPT_LETTERS.indexOfByte(this.text.byteAt(this.at))?;
+        this.at += 1;
+        return Some(truncate<u32>(v));
+    }
+
+    /// A number of one or more letters, from `least` on.
+    fn number(borrow mut this, least: u32) -> u32? {
+        var start: u32 = 0;
+        var end: u32 = 47;
+        var letters: u32 = 1;
+        var bits: u32 = 0;
+        let c = this.letter()?;
+        var n = least;
+        while (c > end) {
+            n = n.checkedAdd((end + 1 - start) << bits)?;
+            start = end + 1;
+            end = start + (62 - end) / 2;
+            letters += 1;
+            bits += 6;
+        }
+        n = n.checkedAdd((c - start) << bits)?;
+        for (i in 1..letters) {
+            bits -= 6;
+            n = n.checkedAdd(this.letter()? << bits)?;
+        }
+        return Some(n);
+    }
+}
+
+/// `password`'s hash with the parameters and the salt of `setting`, in its form; null for a setting that is not right, or
+/// asks for more than a gigabyte.
+fn yescrypt(password: Slice<u8>, setting: StringView) -> String? {
+    var r = LetterReader { text: setting, at: 3 };
+    let flavor = r.number(0)?;
+    let flags = if (flavor < YES_RW) flavor else YES_RW + ((flavor - YES_RW) << 2);
+    // The kinds in use: scrypt itself, its form with more hashing, and the one flavor that rewrites its table.
+    if (flags != 0 && flags != YES_WORM && flags != 0xB6) {
+        return null;
+    }
+    let power = r.number(1)?;
+    let size = r.number(1)?;
+    var lanes: u32 = 1;
+    var more: u32 = 0;
+    if (r.at < setting.length && setting.byteAt(r.at) != '$') {
+        let have = r.number(1)?;
+        if ((have & 1) != 0) { lanes = r.number(2)?; }
+        if ((have & 2) != 0) { more = r.number(1)?; }
+        if ((have & ~3u32) != 0) {
+            return null;
+        }
+    }
+    if (r.at >= setting.length || setting.byteAt(r.at) != '$' || power > 24 || size > 1024 || lanes > 64 || more > 64 ||
+        ((size as u64) << (power + 7)) > 1 << 30) {
+        return null;
+    }
+    let begin = r.at + 1;
+    let end = match (setting[begin..].indexOf("$")) { Some(i) => begin + i, null => setting.length };
+    let salt = yesDecode(setting[begin..end])?;
+    let s = YesSetting { flags: flags, rows: 1u64 << power, size: size as usize, lanes: lanes, more: more };
+    if (s.rows / lanes as u64 < 4) {
+        return null;
+    }
+    var early: [u8; 32]? = null;
+    let part = s.rows / lanes as u64;
+    if (flags == 0xB6 && part >= 0x100 && part * size as u64 >= 0x20000) {
+        let light = YesSetting { flags: flags | YES_PREHASH, rows: s.rows >> 6, size: s.size, lanes: lanes, more: 0 };
+        early = Some(yesHash(password, salt.view(), light));
+    }
+    let hash = match (borrow early) {
+        Some(e) => yesHash(e[..], salt.view(), s),
+        null => yesHash(password, salt.view(), s),
+    };
+    var out = String.from(setting[..end]);
+    out.append("$");
+    var i: usize = 0;
+    while (i < 32) {
+        var value: u32 = 0;
+        let count = if (32 - i < 3) 32 - i else 3;
+        for (k in 0..count) { value |= (hash[i + k] as u32) << truncate<u32>(8 * k); }
+        letters(mut out, value, truncate<u32>(count + 1));
+        i += count;
+    }
+    return out;
+}
+
+fn yesDecode(text: StringView) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    var value: u32 = 0;
+    var bits: u32 = 0;
+    for (c in text.bytes()) {
+        value |= saturatingTruncate<u32>(CRYPT_LETTERS.indexOfByte(c)?) << bits;
+        bits += 6;
+        if (bits == 24) {
+            for (k in 0u32..3) { out.push(truncate<u8>(value >> (8 * k))); }
+            value = 0;
+            bits = 0;
+        }
+    }
+    while (bits >= 8) {
+        out.push(truncate<u8>(value));
+        value >>= 8;
+        bits -= 8;
+    }
+    return if (value == 0 && out.length <= 64) Some(out) else null;
+}
+
+/// PBKDF2 with HMAC-SHA-256 and one round (RFC 8018).
+fn stretchOnce(password: Slice<u8>, salt: Slice<u8>, length: usize) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    var salted = HmacSha256.create(password);
+    salted.update(salt);
+    var n: u32 = 1;
+    while (out.length < length) {
+        var h = salted.clone();
+        var number = [0u8; 4];
+        number[..].writeBE(0, n);
+        h.update(number[..]);
+        let block = h.finish();
+        let want = length - out.length;
+        out.extend(block[..if (want < 32) want else 32]);
+        n += 1;
+    }
+    return out;
+}
+
+fn yesHash(input: Slice<u8>, salt: Slice<u8>, s: YesSetting) -> [u8; 32] {
+    var password = Vector<u8>.create();
+    if (s.flags != 0) {
+        let name = "yescrypt-prehash".bytes();
+        password.extend(HmacSha256.of(name[..if ((s.flags & YES_PREHASH) != 0) 16 else 8], input)[..]);
+    } else {
+        password.extend(input);
+    }
+    let bytes = 128 * s.size * s.lanes as usize;
+    var block = stretchOnce(password.view(), salt, bytes);
+    var table = Vector<u32>.create();
+    if (s.flags != 0) {
+        password.clear();
+        password.extend(block.view()[..32]);
+    }
+    if ((s.flags & YES_RW) != 0) {
+        table.resize((s.rows as usize) * 32 * s.size, 0);
+        mixAll(mut block, s, s.lanes, mut table, mut password);
+    } else {
+        let each = 128 * s.size;
+        table.resize((s.rows as usize) * 32 * s.size, 0);
+        for (i in 0..s.lanes as usize) {
+            var one = Vector<u8>.create();
+            one.extend(block.view()[i * each..(i + 1) * each]);
+            mixAll(mut one, s, 1, mut table, mut password);
+            for (k in 0..each) { block[i * each + k] = one[k]; }
+        }
+    }
+    let whole = stretchOnce(password.view(), block.view(), 32);
+    var out = [0u8; 32];
+    for (i in 0usize..32) { out[i] = whole[i]; }
+    if (s.flags != 0 && (s.flags & YES_PREHASH) == 0) {
+        return Sha256.of(HmacSha256.of(out[..], "Client Key".bytes())[..]);
+    }
+    return out;
+}
+
+/// SMix: fills the table from the block, then mixes the block with rows of it.
+fn mixAll(
+    block: borrow mut Vector<u8>,
+    s: YesSetting,
+    lanes: u32,
+    table: borrow mut Vector<u32>,
+    password: borrow mut Vector<u8>,
+) {
+    let rewrite = (s.flags & YES_RW) != 0;
+    var chunk = s.rows / lanes as u64;
+    var all = chunk;
+    if (rewrite) {
+        if (s.more <= 1) {
+            if (s.more == 1) { all *= 2; }
+            all = (all + 2) / 3;
+        } else {
+            all *= (s.more - 1) as u64;
+        }
+    } else if (s.more > 0) {
+        if (s.more == 1) { all += (all + 1) / 2; }
+        all *= s.more as u64;
+    }
+    var writing: u64 = if (rewrite) all / lanes as u64 else 0;
+    chunk &= ~1u64;
+    all = (all + 1) & ~1u64;
+    writing = (writing + 1) & ~1u64;
+    var boxes = Vector<Boxes>.create();
+    let words = 32 * s.size;
+    // Without boxes, their list is empty.
+    let one: usize = if (rewrite) 1 else 0;
+    for (i in 0..lanes as u64) {
+        let own = (i as usize) * one;
+        let from = i * chunk;
+        let rows = if (i < lanes as u64 - 1) chunk else s.rows - from;
+        var x = Vector<u32>.create();
+        if (rewrite) {
+            var b = Boxes {
+                words: Vector<u32>.create(),
+                first: 2 * YES_BOX,
+                second: YES_BOX,
+                third: 0,
+                written: 0,
+            };
+            b.words.resize(3 * YES_BOX, 0);
+            var small = loadBlock(block.view()[(i as usize) * 128 * s.size..], 1);
+            var filled = Vector<u32>.create();
+            filled.resize(3 * YES_BOX, 0);
+            fillTable(mut small, 1, 96, 0, mut filled, 0, []);
+            storeBlock(small.view(), mut block, (i as usize) * 128 * s.size);
+            b.words = filled;
+            boxes.push(b);
+            if (i == 0) {
+                let made = HmacSha256.of(block.view()[128 * s.size - 64..128 * s.size], password.view());
+                password.clear();
+                password.extend(made[..]);
+            }
+        }
+        x = loadBlock(block.view()[(i as usize) * 128 * s.size..], s.size);
+        fillTable(mut x, s.size, rows, s.flags, mut table, (from as usize) * words, borrow mut boxes[own..]);
+        mixTable(
+            mut x,
+            s.size,
+            floorPower(rows),
+            writing,
+            true,
+            mut table,
+            (from as usize) * words,
+            borrow mut boxes[own..],
+        );
+        storeBlock(x.view(), mut block, (i as usize) * 128 * s.size);
+    }
+    for (i in 0..lanes as usize) {
+        if (all <= writing) {
+            break;
+        }
+        let own = i * one;
+        var x = loadBlock(block.view()[i * 128 * s.size..], s.size);
+        mixTable(mut x, s.size, s.rows, all - writing, false, mut table, 0, borrow mut boxes[own..own + one]);
+        storeBlock(x.view(), mut block, i * 128 * s.size);
+    }
+}
+
+fn floorPower(n: u64) -> u64 {
+    var p: u64 = 1;
+    while (p <= n / 2) { p *= 2; }
+    return p;
+}
+
+/// The words of a block, each 16 in the order that suits vector units.
+fn loadBlock(bytes: Slice<u8>, size: usize) -> Vector<u32> {
+    var out = Vector<u32>.create();
+    for (k in 0..2 * size) {
+        for (i in 0usize..16) { out.push(bytes.readLE<u32>(64 * k + 4 * (i * 5 % 16))); }
+    }
+    return out;
+}
+
+fn storeBlock(x: Slice<u32>, out: borrow mut Vector<u8>, at: usize) {
+    for (k in 0..x.length / 16) {
+        for (i in 0usize..16) { out.writeLE(at + 64 * k + 4 * (i * 5 % 16), x[16 * k + i]); }
+    }
+}
+
+/// The number that picks the next row.
+fn picks(x: Slice<u32>, size: usize) -> u64 {
+    let at = (2 * size - 1) * 16;
+    return (x[at + 13] as u64) << 32 | x[at] as u64;
+}
+
+fn xorRow(x: borrow mut Vector<u32>, table: Slice<u32>, at: usize) {
+    let row = table[at..at + x.length];
+    let words = x.viewMut();
+    for (i in 0..words.length) { words[i] ^= row[i]; }
+}
+
+fn mixBlock(x: borrow mut Vector<u32>, size: usize, boxes: SliceMut<Boxes>) {
+    if (boxes.length > 0) { boxes[0].mix(x.viewMut(), size); } else { salsaBlock(x, size); }
+}
+
+fn fillTable(
+    x: borrow mut Vector<u32>,
+    size: usize,
+    rows: u64,
+    flags: u32,
+    table: borrow mut Vector<u32>,
+    from: usize,
+    boxes: SliceMut<Boxes>,
+) {
+    let words = 32 * size;
+    for (i in 0..rows) {
+        let at = from + (i as usize) * words;
+        for (k in 0..words) { table[at + k] = x[k]; }
+        if ((flags & YES_RW) != 0 && i > 1) {
+            let n = floorPower(i);
+            let j = (picks(x.view(), size) & (n - 1)) + (i - n);
+            xorRow(x, table.view(), from + (j as usize) * words);
+        }
+        mixBlock(x, size, borrow mut boxes[..]);
+    }
+}
+
+fn mixTable(
+    x: borrow mut Vector<u32>,
+    size: usize,
+    rows: u64,
+    loops: u64,
+    writing: bool,
+    table: borrow mut Vector<u32>,
+    from: usize,
+    boxes: SliceMut<Boxes>,
+) {
+    let words = 32 * size;
+    for (i in 0..loops) {
+        let j = picks(x.view(), size) & (rows - 1);
+        let at = from + (j as usize) * words;
+        xorRow(x, table.view(), at);
+        if (writing) {
+            for (k in 0..words) { table[at + k] = x[k]; }
+        }
+        mixBlock(x, size, borrow mut boxes[..]);
+    }
+}
+
+impl Boxes {
+    /// The mixing by the boxes, on blocks of 64 bytes, with Salsa20/2 at the end.
+    fn mix(borrow mut this, x: SliceMut<u32>, size: usize) {
+        let blocks = 2 * size;
+        var b = [0u32; 16];
+        for (i in 0usize..16) { b[i] = x[(blocks - 1) * 16 + i]; }
+        for (k in 0..blocks) {
+            for (i in 0usize..16) { b[i] ^= x[16 * k + i]; }
+            this.turn(mut b);
+            for (i in 0usize..16) { x[16 * k + i] = b[i]; }
+        }
+        salsa(mut b, 2);
+        for (i in 0usize..16) { x[(blocks - 1) * 16 + i] = b[i]; }
+    }
+
+    fn turn(borrow mut this, b: borrow mut [u32; 16]) {
+        let words = this.words.viewMut();
+        var w = this.written;
+        for (i in 0..YES_ROUNDS) {
+            for (j in 0usize..4) {
+                let p = this.first + ((b[4 * j] & YES_MASK) / 4) as usize;
+                let q = this.second + ((b[4 * j + 1] & YES_MASK) / 4) as usize;
+                for (k in 0usize..2) {
+                    let at = 4 * j + 2 * k;
+                    var n = (b[at + 1] as u64).wrappingMul(b[at] as u64);
+                    n = n.wrappingAdd((words[p + 2 * k + 1] as u64) << 32 | words[p + 2 * k] as u64);
+                    n ^= (words[q + 2 * k + 1] as u64) << 32 | words[q + 2 * k] as u64;
+                    b[at] = truncate<u32>(n);
+                    b[at + 1] = truncate<u32>(n >> 32);
+                }
+                if (i != 0 && i != YES_ROUNDS - 1) {
+                    for (k in 0usize..4) { words[this.third + 4 * w + k] = b[4 * j + k]; }
+                    w += 1;
+                }
+            }
+        }
+        this.written = w & 255;
+        let first = this.first;
+        this.first = this.third;
+        this.third = this.second;
+        this.second = first;
+    }
+}
+
+/// scrypt's own mixing, Salsa20/8 on each half and the halves sorted.
+fn salsaBlock(x: borrow mut Vector<u32>, size: usize) {
+    let blocks = 2 * size;
+    var b = [0u32; 16];
+    for (i in 0usize..16) { b[i] = x[(blocks - 1) * 16 + i]; }
+    var out = Vector<u32>.create();
+    out.resize(x.length, 0);
+    for (k in 0..blocks) {
+        for (i in 0usize..16) { b[i] ^= x[16 * k + i]; }
+        salsa(mut b, 8);
+        let to = if (k % 2 == 0) k / 2 else size + k / 2;
+        for (i in 0usize..16) { out[16 * to + i] = b[i]; }
+    }
+    for (i in 0..out.length) { x[i] = out[i]; }
+}
+
+fn salsa(b: borrow mut [u32; 16], rounds: u32) {
+    var x = [0u32; 16];
+    for (i in 0usize..16) { x[i * 5 % 16] = b[i]; }
+    for (n in 0..rounds / 2) {
+        for (c in 0usize..4) {
+            quarter(mut x, 5 * c, (5 * c + 4) % 16, (5 * c + 8) % 16, (5 * c + 12) % 16);
+        }
+        for (r in 0usize..4) {
+            let at = 4 * r;
+            quarter(mut x, at + r, at + (r + 1) % 4, at + (r + 2) % 4, at + (r + 3) % 4);
+        }
+    }
+    for (i in 0usize..16) { b[i] = b[i].wrappingAdd(x[i * 5 % 16]); }
+}
+
+fn quarter(x: borrow mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    x[b] ^= x[a].wrappingAdd(x[d]).rotateLeft(7);
+    x[c] ^= x[b].wrappingAdd(x[a]).rotateLeft(9);
+    x[d] ^= x[c].wrappingAdd(x[b]).rotateLeft(13);
+    x[a] ^= x[d].wrappingAdd(x[c]).rotateLeft(18);
+}

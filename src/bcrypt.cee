@@ -1,0 +1,127 @@
+// The password hash bcrypt (`$2b$`), of the BSDs and some Linux systems: Provos and Mazières, "A Future-Adaptable Password
+// Scheme", 1999.
+
+const BCRYPT_LETTERS: StringView = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+struct Blowfish {
+    /// 18 subkeys, then four boxes of 256.
+    words: Vector<u32>;
+}
+
+impl Blowfish {
+    fn create() -> Blowfish {
+        var words = Vector<u32>.create();
+        for (d in PI_DIGITS) { words.push(d); }
+        return Blowfish { words: words };
+    }
+
+    fn encrypt(borrow this, left: borrow mut u32, right: borrow mut u32) {
+        let w = this.words.view();
+        var l: u32 = left ^ w[0];
+        var r: u32 = right;
+        for (i in 1usize..17) {
+            let f = (w[18 + (l >> 24) as usize].wrappingAdd(w[274 + ((l >> 16) & 255) as usize]) ^
+                w[530 + ((l >> 8) & 255) as usize]).wrappingAdd(w[786 + (l & 255) as usize]);
+            r ^= f ^ w[i];
+            let t = l;
+            l = r;
+            r = t;
+        }
+        left = r ^ w[17];
+        right = l;
+    }
+
+    /// Mixes the key, and `salt`, or nothing for an empty one, into the tables.
+    fn expand(borrow mut this, salt: Slice<u8>, key: Slice<u8>) {
+        var k: usize = 0;
+        for (i in 0usize..18) {
+            var word: u32 = 0;
+            for (b in 0..4) {
+                word = (word << 8) | key[k] as u32;
+                k = (k + 1) % key.length;
+            }
+            this.words[i] ^= word;
+        }
+        var l: u32 = 0;
+        var r: u32 = 0;
+        var at: usize = 0;
+        for (i in 0usize..521) {
+            if (salt.length > 0) {
+                l ^= salt.readBE<u32>(at);
+                r ^= salt.readBE<u32>(at + 4);
+                at = (at + 8) % salt.length;
+            }
+            this.encrypt(mut l, mut r);
+            this.words[2 * i] = l;
+            this.words[2 * i + 1] = r;
+        }
+    }
+}
+
+/// `password`'s hash with the salt and the cost of `setting`, in its form; null for a setting that is not bcrypt's.
+fn bcrypt(password: Slice<u8>, setting: StringView) -> String? {
+    if (setting.length < 29 ||
+        !(setting.startsWith("$2a$") || setting.startsWith("$2b$") || setting.startsWith("$2y$")) ||
+        setting.byteAt(6) != '$') {
+        return null;
+    }
+    let cost = setting[4..6].parseInt<u32>()?;
+    if (cost < 4 || cost > 20) {
+        return null;
+    }
+    let salt = bcryptDecode(setting[7..29])?;
+    // The key ends with a zero byte, and 72 bytes count.
+    var key = Vector<u8>.create();
+    key.extend(if (password.length > 72) password[..72] else password);
+    if (key.length < 72) { key.push(0); }
+    var state = Blowfish.create();
+    state.expand(salt.view(), key.view());
+    for (i in 0u32..1u32 << cost) {
+        state.expand([], key.view());
+        state.expand([], salt.view());
+    }
+    var out = Vector<u8>.create();
+    let text = "OrpheanBeholderScryDoubt".bytes();
+    for (i in 0usize..3) {
+        var l = text.readBE<u32>(8 * i);
+        var r = text.readBE<u32>(8 * i + 4);
+        for (n in 0..64) { state.encrypt(mut l, mut r); }
+        out.pushBE(l);
+        out.pushBE(r);
+    }
+    for (i in 0..key.length) { key[i] = 0; }
+    var hash = String.from(setting[..29]);
+    bcryptEncode(mut hash, out.view()[..23]);
+    return hash;
+}
+
+/// 22 letters: 16 bytes.
+fn bcryptDecode(text: StringView) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    var held: u32 = 0;
+    var bits: u32 = 0;
+    for (c in text.bytes()) {
+        let v = BCRYPT_LETTERS.indexOfByte(c)?;
+        held = (held << 6) | saturatingTruncate<u32>(v);
+        bits += 6;
+        if (bits >= 8 && out.length < 16) {
+            bits -= 8;
+            out.push(truncate<u8>(held >> bits));
+        }
+    }
+    return if (out.length == 16) Some(out) else null;
+}
+
+fn bcryptEncode(out: borrow mut String, bytes: Slice<u8>) {
+    var held: u32 = 0;
+    var bits: u32 = 0;
+    for (b in bytes) {
+        held = (held << 8) | b as u32;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.appendAscii(BCRYPT_LETTERS.byteAt(((held >> bits) & 63) as usize));
+        }
+    }
+    if (bits > 0) { out.appendAscii(BCRYPT_LETTERS.byteAt(((held << (6 - bits)) & 63) as usize)); }
+}

@@ -378,19 +378,27 @@ fn damagedStart() -> Result<void, TestFailure> {
     return Ok();
 }
 
+fn vectors(name: StringView) -> Vector<u8> {
+    var path = String.from("tests/vectors/");
+    path.append(name);
+    var bytes = Vector<u8>.create();
+    let Ok(var file) = File.open(path.view()) else { return bytes; };
+    var chunk = [0u8; 4096];
+    loop {
+        let Ok(n) = file.read(mut chunk[..]) else { return bytes; };
+        if (n == 0) {
+            return bytes;
+        }
+        bytes.extend(chunk[..n]);
+    }
+}
+
 /// ML-KEM-768 against Project Wycheproof's vectors.
 @test
 fn mlkem() -> Result<void, TestFailure> {
     let d = Keccak.sha3_256("abc".bytes());
     Check.equalBytes(hexBytes("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532").view(), d[..])?;
-    let Ok(var file) = File.open("tests/vectors/mlkem768.txt") else { return Check.isTrue(false, "the vectors"); };
-    var bytes = Vector<u8>.create();
-    var chunk = [0u8; 4096];
-    loop {
-        let Ok(n) = file.read(mut chunk[..]) else { return Check.isTrue(false, "the vectors"); };
-        if (n == 0) { break; }
-        bytes.extend(chunk[..n]);
-    }
+    let bytes = vectors("mlkem768.txt");
     let text = StringView.fromUtf8(bytes.view())!;
     var count = 0;
     for (line in text.split("\n")) {
@@ -411,6 +419,33 @@ fn mlkem() -> Result<void, TestFailure> {
             Check.equalBytes(hexBytes(parts[4]).view(), k[..])?;
         }
         count += 1;
+    }
+    return Check.isTrue(count > 50, "enough vectors");
+}
+
+/// Passwords' hashes against libxcrypt's.
+@test
+fn passwords() -> Result<void, TestFailure> {
+    let bytes = vectors("crypt.txt");
+    let text = StringView.fromUtf8(bytes.view())!;
+    var count = 0;
+    for (line in text.split("\n")) {
+        if (line.startsWith("#")) {
+            continue;
+        }
+        let p = line.splitOnce(" ") ?? { continue; };
+        let Ok(password) = String.fromUtf8(hexBytes(p.left)) else { continue; };
+        let got = hashPassword(password.view(), p.right) ?? String.from("nothing");
+        Check.equalText(got.view(), p.right)?;
+        var wrong = password.clone();
+        wrong.append("x");
+        // bcrypt looks at 72 bytes.
+        let long = p.right.startsWith("$2") && password.length >= 72;
+        Check.isTrue(passwordFits(wrong.view(), p.right) == Some(long), p.right)?;
+        count += 1;
+    }
+    for (bad in ["", "!", "*", "!$6$abcdefgh$x", "x", "$1$abc$def", "$6$rounds=9999999999$a$b", "$y$j9T$", "$y$jzzzzT$a$b", "$2b$99$x", "$y$"]) {
+        Check.isTrue(passwordFits("", bad) != Some(true), bad)?;
     }
     return Check.isTrue(count > 50, "enough vectors");
 }
