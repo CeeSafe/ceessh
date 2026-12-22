@@ -64,3 +64,6 @@ licensed as above, without any additional terms.
 
 `tests/vectors/p521.txt` and `mlkem768.txt` are taken from Project Wycheproof, which is under the Apache License, Version
 2.0. The keys in `tests/vectors/files` were made for the tests and open nothing.
+
+The archive that `tools/dist.sh` makes also holds the runtime and core library of CeeSafe, which are GPL-2.0-only with an
+exception for the programs they are compiled into (`dist/COPYING`, `dist/COPYING.RUNTIME`).
