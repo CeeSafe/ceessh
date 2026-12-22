@@ -414,7 +414,8 @@ fn safeFile(path: StringView, sid: StringView, strict: bool) -> bool {
     if (!exists(path)) {
         return false;
     }
-    let slash = path.lastIndexOf("\\") ?? path.lastIndexOf("/") ?? 0;
+    // Windows' own configuration has both: `__PROGRAMDATA__/ssh/administrators_authorized_keys`.
+    let slash = (path.lastIndexOf("\\") ?? 0).max(path.lastIndexOf("/") ?? 0);
     if (onlyTrusted(path, sid, false) && onlyTrusted(path[..slash], sid, false)) {
         return true;
     }
