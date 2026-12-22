@@ -129,7 +129,11 @@ impl UserSide {
         m.pushBE(id);
         m.push(how);
         let one = [fd];
-        return this.link.send(TELL_CONNECTED, m.view(), if (fd >= 0) one[..] else []);
+        if (this.link.send(TELL_CONNECTED, m.view(), if (fd >= 0) one[..] else [])) {
+            return true;
+        }
+        // Not every system passes every socket.
+        return fd >= 0 && this.tellConnected(id, UNREACHABLE, -1);
     }
 
     /// Passes on what the connecting processes have come to.
@@ -189,7 +193,7 @@ impl UserSide {
                 let door = openPath(path.view(), mask) ?? { return this.link.send(REPLY, [], []); };
                 this.paths.push(path);
                 body.pushBE(0u32);
-                return this.link.send(REPLY, body.view(), [door.n][..]);
+                return this.link.send(REPLY, body.view(), [door.n][..]) || this.link.send(REPLY, [], []);
             }
         }
     }
@@ -212,9 +216,12 @@ impl UserSide {
         this.paths.push(folder.clone());
         let path = under(folder.view(), "agent");
         let door = openPath(path.view(), 0o177) ?? { return this.link.send(REPLY, [], []); };
-        this.agent = path.clone();
-        this.paths.push(path);
-        return this.link.send(REPLY, yes[..], [door.n][..]);
+        this.paths.push(path.clone());
+        if (!this.link.send(REPLY, yes[..], [door.n][..])) {
+            return this.link.send(REPLY, [], []);
+        }
+        this.agent = path;
+        return true;
     }
 
     /// A display for a session: the first free number from `X11DisplayOffset` on.

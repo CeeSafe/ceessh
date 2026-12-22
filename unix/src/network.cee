@@ -107,6 +107,8 @@ struct Connection {
     monitor: Link;
     /// Once someone has logged in.
     user: Link?;
+    /// That link's descriptor until then.
+    later: Fd;
     hostKeys: Vector<Vector<u8>>;
     sessions: Vector<Session?>;
     /// By the same numbers: a channel is one or the other.
@@ -150,7 +152,8 @@ fn takeLimits(r: borrow mut Reader) -> Result<Keeping, SshError> {
     });
 }
 
-/// The network process's whole life: the client on descriptors 0 and 3, the monitor on 1.
+/// The network process's whole life: the client on descriptors 0 and 3, the monitor on 1, and on 4 what will be the
+/// user's process.
 /// Safety: the signals' handlers are the system's own.
 fn runNetwork() -> never {
     unsafe {
@@ -160,6 +163,7 @@ fn runNetwork() -> never {
     }
     let socket = Fd.own(0);
     let output = Fd.own(3);
+    let later = Fd.own(4);
     var monitor = Link.of(Fd.own(1));
     let client = Endpoint.of(0, true);
     var from = String.create();
@@ -170,7 +174,7 @@ fn runNetwork() -> never {
         Process.exit(END_CRASH);
     }
     let first = monitor.wait(30000) ?? { Process.exit(1); };
-    let made = match (connectionOf(socket, output, from, monitor, first)) {
+    let made = match (connectionOf(socket, output, from, monitor, later, first)) {
         Ok(c) => c,
         Err(_) => { Process.exit(1); }
     };
@@ -179,7 +183,14 @@ fn runNetwork() -> never {
     Process.exit(0);
 }
 
-fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Message) -> Result<Connection, SshError> {
+fn connectionOf(
+    socket: Fd,
+    output: Fd,
+    from: String,
+    monitor: Link,
+    later: Fd,
+    setup: Message,
+) -> Result<Connection, SshError> {
     var r = Reader.of(setup.body.view());
     let kex = takeTexts(mut r)?;
     let hostKeys = takeTexts(mut r)?;
@@ -215,6 +226,7 @@ fn connectionOf(socket: Fd, output: Fd, from: String, monitor: Link, setup: Mess
         from: from,
         monitor: monitor,
         user: null,
+        later: later,
         hostKeys: blobs,
         sessions: Vector<Session?>.create(),
         forwards: Vector<Forward?>.create(),
@@ -957,7 +969,7 @@ impl Connection {
                 Wire.string(mut ask, signature.view());
             }
         }
-        var answer = this.askMonitor(ASK_LOGIN, ask.view())?;
+        let answer = this.askMonitor(ASK_LOGIN, ask.view())?;
         for (i in 0..ask.length) { ask[i] = 0; } // it may hold a password
         var r = Reader.of(answer.body.view());
         let result = r.byte()?;
@@ -976,10 +988,7 @@ impl Connection {
             });
         }
         let k = takeLimits(mut r)?;
-        if (answer.fds.length != 1) {
-            return Err(SshError.Disconnected);
-        }
-        this.user = Some(Link.of(answer.fds.remove(0)));
+        this.user = Some(Link.of(replace(mut this.later, Fd { n: -1 })));
         this.pace.logIn(
             monotonicMillis(), k.alive, k.aliveCount, k.rekeySeconds, k.unusedSeconds, k.channels.view(),
         );

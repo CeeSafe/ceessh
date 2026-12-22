@@ -21,11 +21,17 @@ const EMPTY_FOLDERS: [StringView; 5] =
 /// Safety: the calls take numbers, and the names live through theirs.
 fn giveUpRights() -> bool {
     if (effectiveUser() == 0) {
-        let account = Account.named("sshd") ?? Account.named("nobody") ?? {
-            logAt(LOG_ERROR, "there is neither a user sshd nor a user nobody");
-            return false;
-        };
-        if (account.user == 0) {
+        // Without a user for this, the number that systems use for nobody.
+        var user: u32 = 65534;
+        var its: u32 = 65534;
+        match (Account.named("sshd") ?? Account.named("nobody")) {
+            Some(a) => {
+                user = a.user;
+                its = a.group;
+            }
+            null => { logAt(LOG_VERBOSE, "there is neither a user sshd nor a user nobody: 65534 it is"); }
+        }
+        if (user == 0) {
             return false;
         }
         let folder = emptyFolder() ?? {
@@ -34,10 +40,10 @@ fn giveUpRights() -> bool {
         };
         let c = CText.of(folder);
         let root = CText.of("/");
-        let group = [account.group];
+        let group = [its];
         unsafe {
             if (chroot(c.ptr()) != 0 || chdir(root.ptr()) != 0 || setgroups(1, borrow group[0] as *u32) != 0 ||
-                setgid(account.group) != 0 || setuid(account.user) != 0) {
+                setgid(its) != 0 || setuid(user) != 0) {
                 return false;
             }
             // It must not be possible to go back.

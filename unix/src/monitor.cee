@@ -5,10 +5,12 @@
 //                                 --starts--> user's process (as the user): terminals, programs, files
 //
 // After the login the network process talks to the user's process by itself, and gets from it the descriptors of
-// terminals and pipes, so what programs write passes through no third process.
+// terminals and pipes, so what programs write passes through no third process. Their link is made at the start, and its
+// other end stays here until then: some systems do not pass a socket like this one through another.
 
 import ceessh;
 
+/// How an attempt to log in went.
 const LOGIN_FAILED: u8 = 0;
 /// A key, without its signature, that would do.
 const LOGIN_WOULD: u8 = 1;
@@ -58,6 +60,8 @@ struct Monitor {
     loggedIn: bool;
     network: i32;
     user: i32;
+    /// The user's process's end of its link to the network process, until it starts.
+    userEnd: Fd;
     /// To the user's process, which says which terminals it has given out; and those, for the system's records.
     records: Link?;
     present: Vector<Presence>;
@@ -82,16 +86,19 @@ fn serveConnection(
     if (config.flag("tcpkeepalive")) { setOption(socket.n, SOL_SOCKET, SO_KEEPALIVE, 1); }
     setOption(socket.n, IPPROTO_TCP, TCP_NODELAY, 1);
     let pair = makeLink() ?? { return END_CRASH; };
+    let theirs = makeLink() ?? { return END_CRASH; };
     var ends = pair;
+    var later = theirs;
     let network = startSelf("-N", arguments.view(), [socket.n, ends.right.n, match (borrow output) {
         Some(f) => f.n,
         null => socket.n,
-    }][..]);
+    }, later.right.n][..]);
     if (network <= 0) {
         logAt(LOG_ERROR, "the network process cannot be started");
         return END_CRASH;
     }
     ends.right.shut();
+    later.right.shut();
     var mine = socket;
     mine.shut();
     var second = output;
@@ -116,6 +123,7 @@ fn serveConnection(
         loggedIn: false,
         network: network,
         user: 0,
+        userEnd: replace(mut later.left, Fd { n: -1 }),
         records: null,
         present: Vector<Presence>.create(),
         waiting: waiting,
@@ -527,13 +535,13 @@ impl Monitor {
         let who = this.login.asBorrow()!;
         putLimits(mut out, who.config);
         let proof = this.proof.clone();
-        let end = this.startUser(this.held.take()!, proof) ?? {
+        if (!this.startUser(this.held.take()!, proof)) {
             logAt(LOG_ERROR, "the user's process cannot be started");
             return Ok(false);
-        };
+        }
         this.loggedIn = true;
         this.waiting.shut();
-        return Ok(this.link.send(REPLY, out.view(), [end.n][..]));
+        return Ok(this.link.send(REPLY, out.view(), []));
     }
 
     /// A public key: whether it would do, or its login.
@@ -602,17 +610,16 @@ impl Monitor {
         return Ok(LOGIN_FAILED);
     }
 
-    /// Starts the user's process; the end of the link to it that is for the network process.
-    fn startUser(borrow mut this, grant: Grant, proof: String) -> Fd? {
-        let pair = makeLink() ?? { return null; };
-        let told = makeLink() ?? { return null; };
-        var ends = pair;
+    /// Starts the user's process; false if that fails.
+    fn startUser(borrow mut this, grant: Grant, proof: String) -> bool {
+        let told = makeLink() ?? { return false; };
         var tell = told;
-        this.user = startSelf("-U", this.arguments.view(), [ends.right.n, tell.right.n][..]);
+        this.user = startSelf("-U", this.arguments.view(), [this.userEnd.n, tell.right.n][..]);
         if (this.user <= 0) {
-            return null;
+            return false;
         }
         tell.right.shut();
+        this.userEnd.shut();
         let login = this.login.asBorrow()!;
         var m = Vector<u8>.create();
         let p = borrow login.peer;
@@ -626,10 +633,10 @@ impl Monitor {
         Wire.string(mut m, proof.view().bytes());
         let link = Link.of(replace(mut tell.left, Fd { n: -1 }));
         if (!link.send(TELL_SETUP, m.view(), [])) {
-            return null;
+            return false;
         }
         this.records = Some(link);
-        return replace(mut ends.left, Fd { n: -1 });
+        return true;
     }
 }
 
