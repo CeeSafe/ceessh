@@ -1,13 +1,16 @@
 # ceessh
 
-An SSH server written in CeeSafe: no C source of its own, and no C library but the operating system's. The plan, the
+An SSH server written in CeeSafe, with no C library but the operating system's, and no C source of its own but the calls
+whose types differ between Linux and macOS (`unix/c`). The plan, the
 checklist of features and what is left out are in [docs/PLAN.md](docs/PLAN.md).
 
 **It has had no outside review. Do not use it to protect anything yet.**
 
 - `src/` is the protocol, with no I/O: bytes in, bytes and events out (`Server`).
-- `unix/` is `ceesshd` for Linux and CosmoOS. It is meant for macOS too, where nobody has built it yet.
-- `windows/` is `ceesshd` for Windows 10 1809 and later. **It has only run under Wine so far, never on Windows.**
+- `unix/` is `ceesshd` for Linux, CosmoOS and macOS.
+- `windows/` is `ceesshd` for Windows 10 1809 and later.
+- `tray/` is an icon in Windows' notification area and macOS's menu bar that starts and stops the server.
+- `install/` makes the packages: [install/README.md](install/README.md).
 
 ```sh
 tools/build.sh                         # unix/out/ceesshd
@@ -50,6 +53,8 @@ A password is checked by Windows itself. It reads what Windows' own OpenSSH serv
 is `C:\ProgramData\ssh\logs\ceesshd.log`. A user can also run `ceesshd -f config` for themselves, without the service.
 
 ## Packages
+
+[`install/`](install/README.md) makes a `.deb` and a `.rpm` for Linux, an `.msi` for Windows and a `.pkg` for macOS.
 
 `tools/dist.sh` makes an archive of generated C and a Makefile, for systems without this ceesafec: CosmoOS's port builds
 from the one in [`dist/`](dist/README.md). `tools/musl.sh` makes a static Linux program.

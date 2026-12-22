@@ -1,0 +1,274 @@
+#!/bin/sh
+# Starts and stops ceessh's server, and puts it in the place of OpenSSH's or gives that its place back.
+set -eu
+# A user may run this as root without a password (macOS's menu bar app does), and sudo there keeps the user's PATH.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+config=/etc/ceessh/sshd_config
+if [ "$(uname)" = Darwin ]; then
+    mac=1 state=/var/db/ceessh server=/opt/ceessh/ceesshd share=/opt/ceessh log=/Library/Logs/ceesshd.log
+else
+    mac='' state=/var/lib/ceessh server=/usr/sbin/ceesshd share=/usr/share/ceessh log='journalctl -u ceesshd'
+fi
+
+usage() {
+    cat >&2 <<'END'
+usage: ceesshctl start|stop|restart|status
+       ceesshctl replace     serve port 22 in place of OpenSSH's server, with its configuration
+       ceesshctl restore     give OpenSSH's server its place back
+       ceesshctl uninstall   (macOS) remove ceessh
+END
+    exit 2
+}
+
+say() { echo "ceesshctl: $*"; }
+fail() { echo "ceesshctl: $*" >&2; exit 1; }
+needRoot() { [ "$(id -u)" = 0 ] || fail "run with sudo"; }
+
+# The system's part: what starts and stops services, and which of them are OpenSSH's.
+if [ -n "$mac" ]; then
+    label=com.ceesafe.ceesshd
+    plist=/Library/LaunchDaemons/$label.plist
+
+    ready() { return 0; }
+    loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
+    running() { launchctl print system/$label 2>/dev/null | grep -q 'state = running'; }
+    waitGone() {
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            loaded "$1" || return 0
+            sleep 0.5
+        done
+        return 1
+    }
+    startServer() {
+        launchctl enable system/$label
+        if loaded $label; then launchctl kickstart system/$label >/dev/null; else launchctl bootstrap system "$plist"; fi
+    }
+    # Until the next start of the machine; `keepOff` is for good.
+    stopServer() {
+        ! loaded $label || launchctl bootout system/$label 2>/dev/null || true
+        waitGone $label
+    }
+    keepOff() { launchctl disable system/$label; }
+    restartServer() { launchctl kickstart -k system/$label >/dev/null; }
+    portTaken() { netstat -anp tcp | awk '$NF == "LISTEN" && $4 ~ /[.]22$/ { n = 1 } END { exit !n }'; }
+    # Remote Login, in the system's settings: launchd listens, and starts OpenSSH's server for each connection.
+    opensshUnits() { ! loaded com.openssh.sshd || echo "com.openssh.sshd enabled active"; }
+    stopUnit() {
+        launchctl disable "system/$1"
+        launchctl bootout "system/$1" 2>/dev/null || true
+        waitGone "$1"
+    }
+    startUnit() {
+        launchctl enable "system/$1"
+        loaded "$1" || launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist
+    }
+else
+    ready() { [ -d /run/systemd/system ]; }
+    running() { systemctl is-active -q ceesshd.service; }
+    startServer() { systemctl enable --now ceesshd.service >/dev/null 2>&1; }
+    stopServer() { systemctl stop ceesshd.service; }
+    keepOff() { systemctl disable ceesshd.service >/dev/null 2>&1; }
+    restartServer() { systemctl restart ceesshd.service; }
+    # Whether something listens on TCP port 22 (0x16), by the kernel's tables.
+    portTaken() { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '$2 ~ /:0016$/ && $4 == "0A" { n = 1 } END { exit !n }'; }
+    # OpenSSH's units that are in use, one line for each: name, enabled or not, active or not. The socket comes first:
+    # while it is there it starts the service again.
+    opensshUnits() {
+        seen=
+        for unit in ssh.socket sshd.socket ssh.service sshd.service; do
+            name=$(systemctl show -p Id --value "$unit" 2>/dev/null) || continue
+            [ "$(systemctl show -p LoadState --value "$unit" 2>/dev/null)" = loaded ] || continue
+            case " $seen " in *" $name "*) continue ;; esac
+            seen="$seen $name"
+            enabled=$(systemctl is-enabled "$name" 2>/dev/null) || true
+            active=$(systemctl is-active "$name" 2>/dev/null) || true
+            [ "$enabled" = enabled ] || enabled=no
+            [ "$active" = active ] || active=no
+            [ "$enabled$active" = nono ] || echo "$name $enabled $active"
+        done
+    }
+    stopUnit() { systemctl disable --now "$1" >/dev/null 2>&1 || true; }
+    # $2 and $3: whether it was enabled, and active.
+    startUnit() {
+        [ "$2" != enabled ] || systemctl enable "$1" >/dev/null 2>&1 || true
+        [ "$3" != active ] || systemctl start "$1"
+    }
+fi
+
+makeHostKey() {
+    for key in rsa ecdsa ed25519; do
+        [ ! -s "/etc/ssh/ssh_host_${key}_key" ] || return 0
+    done
+    mkdir -p /etc/ssh
+    "$server" -K /etc/ssh/ssh_host_ed25519_key >/dev/null
+    say "made the host key /etc/ssh/ssh_host_ed25519_key"
+}
+
+# Copies OpenSSH's configuration file $1 to $2, and the files it includes. What ceessh does not have and OpenSSH's
+# packages turn on is left out, and said; anything else it does not have makes `ceesshd -t` fail later.
+copyConfig() {
+    mkdir -p "$(dirname "$2")"
+    : > "$2"
+    while IFS= read -r line || [ -n "$line" ]; do
+        set -f
+        # shellcheck disable=SC2086
+        set -- "$1" "$2" $(printf '%s\n' "$line" | sed 's/=/ /; s/"//g')
+        word=$(printf '%s' "${3:-}" | tr '[:upper:]' '[:lower:]')
+        value=$(printf '%s' "${4:-}" | tr '[:upper:]' '[:lower:]')
+        case "$word" in
+            include)
+                from=$1; to=$2
+                shift 3
+                for pattern in "$@"; do
+                    case "$pattern" in /*) ;; *) pattern=/etc/ssh/$pattern ;; esac
+                    set +f
+                    for file in $pattern; do
+                        [ -f "$file" ] || continue
+                        mapped=$new/files$file
+                        [ -e "$mapped" ] || (copyConfig "$file" "$mapped")
+                        echo "Include $config.d${mapped#"$new/files"}" >> "$to"
+                    done
+                    set -f
+                done
+                set -- "$from" "$to"
+                ;;
+            usepam|gssapiauthentication|kerberosauthentication)
+                if [ "$value" = no ]; then
+                    printf '%s\n' "$line" >> "$2"
+                else
+                    printf '# ceessh does not have this: %s\n' "$line" >> "$2"
+                    # On macOS ceessh asks PAM itself, whatever the configuration says.
+                    [ "$mac$word" = 1usepam ] || say "left out of $1: $line" >&2
+                fi
+                ;;
+            gssapikexalgorithms)
+                printf '# ceessh does not have this: %s\n' "$line" >> "$2" ;;
+            subsystem)
+                if [ "$value" = sftp ]; then echo "Subsystem sftp internal-sftp" >> "$2"; else printf '%s\n' "$line" >> "$2"; fi ;;
+            *) printf '%s\n' "$line" >> "$2" ;;
+        esac
+        set +f
+        set -- "$1" "$2"
+    done < "$1"
+}
+
+# With PAM, OpenSSH lets an account whose password is locked in by a key; ceessh, like OpenSSH without PAM, does not.
+lockedOut() {
+    [ -z "$mac" ] || return 0
+    while IFS=: read -r name _ _ _ _ home shell; do
+        case "$shell" in */nologin|*/false|"") continue ;; esac
+        [ -s "$home/.ssh/authorized_keys" ] || continue
+        case "$(awk -F: -v n="$name" '$1 == n { print $2 }' /etc/shadow)" in '!'*) echo "$name" ;; esac
+    done < /etc/passwd
+}
+
+giveBack() {
+    [ -s "$state/replaced" ] || return 0
+    stopServer || true
+    keepOff || true
+    while read -r unit enabled active; do
+        startUnit "$unit" "$enabled" "$active" </dev/null || say "$unit did not start" >&2
+    done < "$state/replaced"
+    rm -f "$state/replaced"
+}
+
+replace() {
+    ready || fail "this needs systemd"
+    [ ! -s "$state/replaced" ] || fail "OpenSSH's server is replaced already"
+    units=$(opensshUnits)
+    [ -n "$units" ] || fail "OpenSSH's server does not run here: use 'ceesshctl start'"
+    names=$(lockedOut)
+    [ -z "$names" ] || fail "these accounts log in with a key and have a locked password, which ceessh refuses:" $names \
+        "- for each, 'sudo usermod -p \"*\" NAME' keeps it without a password but not locked"
+    new=$(mktemp -d)
+    trap 'rm -rf "$new"' EXIT
+    if [ -f /etc/ssh/sshd_config ]; then
+        copyConfig /etc/ssh/sshd_config "$new/sshd_config"
+    else
+        cp "$share/sshd_config" "$new/sshd_config"
+    fi
+    mkdir -p "$new/files"
+    # Checked where it is before anything is changed.
+    mkdir "$new/try"
+    (cd "$new" && find sshd_config files -type f) | while IFS= read -r f; do
+        mkdir -p "$new/try/$(dirname "$f")"
+        sed "s|^Include $config\.d|Include $new/try/files|" "$new/$f" > "$new/try/$f"
+    done
+    "$server" -t -f "$new/try/sshd_config" || fail "ceessh cannot serve this configuration: nothing was changed"
+    if [ -f "$config" ] && ! cmp -s "$config" "$share/sshd_config"; then
+        cp -p "$config" "$config.before-replace"
+        say "the configuration so far is kept as $config.before-replace"
+    fi
+    rm -rf "$config.d"
+    cp -R "$new/files" "$config.d"
+    cp "$new/sshd_config" "$config"
+    chmod -R go-w /etc/ceessh
+    mkdir -p "$state"
+    printf '%s\n' "$units" > "$state/replaced"
+    printf '%s\n' "$units" | while read -r unit _ _; do stopUnit "$unit" </dev/null; done
+    if startServer && sleep 2 && running && portTaken; then
+        say "ceessh serves in place of OpenSSH's server. Try a new login before you close this one;"
+        say "'sudo ceesshctl restore' goes back."
+        return 0
+    fi
+    giveBack
+    fail "ceessh did not start, and OpenSSH's server has its place back: see $log"
+}
+
+# 3 when another server has the port: the tray says so.
+start() {
+    if ! running && portTaken; then
+        echo "ceesshctl: port 22 has another SSH server; 'sudo ceesshctl replace' puts ceessh in its place" >&2
+        exit 3
+    fi
+    startServer
+}
+
+case "${1:-}" in
+    start) needRoot; start ;;
+    stop) needRoot; stopServer ;;
+    restart) needRoot; "$server" -t -f "$config"; restartServer ;;
+    status) if running; then say "ceessh runs"; else say "ceessh does not run"; exit 1; fi ;;
+    replace) needRoot; replace ;;
+    restore) needRoot; [ -s "$state/replaced" ] || fail "OpenSSH's server is not replaced"; giveBack; say "OpenSSH's server is back" ;;
+    # For the packages: after an installation or upgrade, and before a removal.
+    installed)
+        needRoot
+        if [ ! -f "$config" ]; then
+            mkdir -p "$(dirname "$config")"
+            cp "$share/sshd_config" "$config"
+            chmod 644 "$config"
+        fi
+        makeHostKey
+        ready || exit 0
+        [ -n "$mac" ] || systemctl daemon-reload
+        if [ "${2:-}" = upgrade ]; then
+            if [ -z "$mac" ]; then systemctl try-restart ceesshd.service; elif loaded $label; then restartServer; fi
+        elif [ -n "$(opensshUnits)" ] || portTaken; then
+            say "port 22 has an SSH server already, and it stays. To put ceessh in its place: sudo ceesshctl replace"
+        else
+            startServer || say "ceessh did not start: see $log"
+        fi
+        ;;
+    removing)
+        needRoot
+        ready || exit 0
+        giveBack
+        stopServer || true
+        keepOff || true
+        ;;
+    # macOS has no way to remove a package.
+    uninstall)
+        needRoot
+        [ -n "$mac" ] || usage
+        "$0" removing
+        user=$(stat -f %Su /dev/console)
+        launchctl bootout "gui/$(id -u "$user")/com.ceesafe.ceessh.tray" 2>/dev/null || true
+        rm -rf /opt/ceessh /Applications/ceessh.app "$state"
+        rm -f "$plist" /Library/LaunchAgents/com.ceesafe.ceessh.tray.plist /etc/sudoers.d/ceessh /etc/paths.d/ceessh
+        pkgutil --forget com.ceesafe.ceessh >/dev/null 2>&1 || true
+        say "ceessh is removed; /etc/ceessh and the host keys in /etc/ssh stay"
+        ;;
+    *) usage ;;
+esac

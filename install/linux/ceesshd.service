@@ -1,0 +1,20 @@
+[Unit]
+Description=ceessh, an SSH server
+Documentation=https://github.com/CeeSafe/ceessh
+After=network.target nss-user-lookup.target
+
+[Service]
+ExecStartPre=/usr/sbin/ceesshd -t -f /etc/ceessh/sshd_config
+ExecStart=/usr/sbin/ceesshd -D -e -f /etc/ceessh/sshd_config
+ExecReload=/usr/sbin/ceesshd -t -f /etc/ceessh/sshd_config
+ExecReload=/bin/kill -HUP $MAINPID
+# Sessions outlive a restart of the server.
+KillMode=process
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=ceesshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

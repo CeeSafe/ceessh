@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ceessh's .msi, for wixl (msitools): ceesshd.exe as a service, and its tray app at login. setup.ps1 does the rest.
+       msiexec /i ceessh.msi                      an SSH server that has port 22 keeps it
+       msiexec /i ceessh.msi REPLACE_OPENSSH=1    in place of Windows' own OpenSSH server, until ceessh is removed -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="ceessh" Version="$(var.Version)" Manufacturer="CeeSafe" Language="1033"
+           UpgradeCode="5B0E1C64-7C0D-4B7E-9B63-0C1D9A6C2E51">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Description="ceessh, an SSH server" />
+    <Media Id="1" Cabinet="ceessh.cab" EmbedCab="yes" />
+    <MajorUpgrade DowngradeErrorMessage="A newer ceessh is installed already." />
+    <Property Id="REPLACE_OPENSSH" Value="0" Secure="yes" />
+    <!-- A session that this server serves holds its program: the machine is not restarted for that. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Nor are the sessions ended, which the Restart Manager would do. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <!-- These programs carry no version: a file that is there is replaced whatever its date. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/CeeSafe/ceessh" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="ceessh">
+          <Component Id="Server" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A01" Win64="yes">
+            <File Id="ceesshd.exe" Source="$(var.Files)/ceesshd.exe" KeyPath="yes" />
+            <ServiceControl Id="StopServer" Name="ceesshd" Stop="install" Wait="yes" />
+          </Component>
+          <Component Id="Tray" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A02" Win64="yes">
+            <File Id="ceessh_tray.exe" Name="ceessh-tray.exe" Source="$(var.Files)/ceessh-tray.exe" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="ceessh"
+                           Type="string" Value="&quot;[INSTALLDIR]ceessh-tray.exe&quot;" />
+          </Component>
+          <Component Id="Setup" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A03" Win64="yes">
+            <File Id="setup.ps1" Source="$(var.Files)/setup.ps1" KeyPath="yes" />
+            <File Id="sshd_config" Source="$(var.Files)/sshd_config" />
+          </Component>
+          <Component Id="Licenses" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A04" Win64="yes">
+            <File Id="LICENSE_MIT" Name="LICENSE-MIT.txt" Source="$(var.Files)/LICENSE-MIT" KeyPath="yes" />
+            <File Id="LICENSE_APACHE" Name="LICENSE-APACHE.txt" Source="$(var.Files)/LICENSE-APACHE" />
+            <File Id="COPYING" Name="COPYING.txt" Source="$(var.Files)/COPYING" />
+            <File Id="COPYING.RUNTIME" Name="COPYING.RUNTIME.txt" Source="$(var.Files)/COPYING.RUNTIME" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A05" Win64="yes">
+          <Shortcut Id="TrayShortcut" Name="ceessh" Description="Starts and stops the SSH server" Target="[INSTALLDIR]ceessh-tray.exe" WorkingDirectory="INSTALLDIR" />
+          <RegistryValue Root="HKLM" Key="Software\ceessh" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="Server" />
+      <ComponentRef Id="Tray" />
+      <ComponentRef Id="Setup" />
+      <ComponentRef Id="Licenses" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+    <!-- msi.sh adds the two runs of setup.ps1: wixl has no custom action that names a program by its path. -->
+  </Product>
+</Wix>

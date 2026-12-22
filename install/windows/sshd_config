@@ -1,0 +1,7 @@
+# The configuration of ceessh's server, in the form of OpenSSH's sshd_config(5). After a change, restart the service.
+#Port 22
+#PasswordAuthentication yes
+Subsystem sftp internal-sftp
+
+Match Group administrators
+    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
