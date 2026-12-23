@@ -171,12 +171,12 @@ def after_keys(port, key, log):
     request = lambda user, service="ssh-connection", method="none", rest=b"": b"\x32" + s(user) + s(service) + s(method) + rest
     pub = key.asbytes()
 
-    def said(name, t, log, before):
+    def said(name, t, log, before, seconds=4, says=(b"connection ended: ",)):
         # paramiko closes by itself on some answers, so the server's own word for the end is what counts.
-        if not ends(t) or b"connection ended: " not in log.read_bytes()[before:]:
+        if not ends(t, seconds) or not any(x in log.read_bytes()[before:] for x in says):
             bad.append(f"{name}: the server did not end the connection")
 
-    def fatal(name, *messages):
+    def fatal(name, *messages, **how):
         before = log.stat().st_size
         t = connected(port)
         for x in messages:
@@ -185,7 +185,7 @@ def after_keys(port, key, log):
             except Exception:
                 break
             time.sleep(0.02)
-        said(name, t, log, before)
+        said(name, t, log, before, **how)
         if t.is_authenticated():
             bad.append(f"{name}: LOGGED IN")
         t.close()
@@ -204,7 +204,9 @@ def after_keys(port, key, log):
     fatal("a user with a zero byte", service, request(b"ro\0ot"))
     fatal("a user that is not UTF-8", service, request(b"\xff\xfe"))
     fatal("a login with more after it", service, request("root") + b"x")
-    fatal("too many tries", service, *[request("root", method="password", rest=b"\0" + s("x"))] * 10)
+    # macOS waits after each wrong password, so LoginGraceTime may come before the last try.
+    slow = {"seconds": 12, "says": (b"connection ended: ", b"timeout before authentication")} if sys.platform == "darwin" else {}
+    fatal("too many tries", service, *[request("root", method="password", rest=b"\0" + s("x"))] * 10, **slow)
     fatal("too many questions", service, *[request("root")] * 40)
     keyed = lambda signature, algorithm="ssh-ed25519", blob=pub: request(
         "root", method="publickey", rest=b"\x01" + s(algorithm) + s(blob) + s(signature))

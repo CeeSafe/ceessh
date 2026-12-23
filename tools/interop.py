@@ -81,7 +81,10 @@ Subsystem external {sftp_server()}
 AcceptEnv LANG TEST_*
 {extra}""")
         self.log = open(self.dir / "log", "wb")
-        self.process = subprocess.Popen([server, "-De", "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL)
+        # A file that whoever starts the server has open: `clean_descriptors` sees that no user gets it.
+        with open(self.config) as extra:
+            self.process = subprocess.Popen([server, "-De", "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL,
+                                            pass_fds=(extra.fileno(),))
         deadline = time.time() + 10
         while True:
             try:
@@ -267,7 +270,7 @@ def rekeying(bed):
 @check
 def terminal(bed):
     out = on_terminal(["ssh", *bed.options(), "-tt", "-p", str(bed.port), f"{me()}@127.0.0.1"],
-                      [b"stty size; tty; echo T=$TERM; stty -a | grep -o 'intr = [^;]*'\n", b"sleep 100\n", b"\x03", b"echo after\n",
+                      [b"stty size; tty; echo T=$TERM; stty -a | grep -o 'intr = [^;]*'\n", (b"intr = ^C", b"sleep 100\n"), b"\x03", b"echo after\n",
                        b"exit 5\n"])
     text = out[0].decode(errors="replace")
     for part in ("33 101", "/dev/ttys" if sys.platform == "darwin" else "/dev/pts/", "T=vt220", "intr = ^C", "after"):
@@ -276,6 +279,7 @@ def terminal(bed):
 
 
 def on_terminal(command, lines, rows=33, columns=101):
+    """Types `lines`; one with a text before it waits for that text, for ^C drops what a slow shell has not read yet."""
     import fcntl
     import struct
     import termios
@@ -290,7 +294,10 @@ def on_terminal(command, lines, rows=33, columns=101):
     next_at = time.time() + 1.0
     while time.time() < deadline:
         if pending and time.time() >= next_at:
-            os.write(fd, pending.pop(0))
+            wanted, line = pending[0] if isinstance(pending[0], tuple) else (b"", pending[0])
+            if wanted in out:
+                os.write(fd, line)
+                pending.pop(0)
             next_at = time.time() + 0.5
         if select.select([fd], [], [], 0.1)[0]:
             try:
