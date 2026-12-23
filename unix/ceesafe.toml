@@ -1,6 +1,6 @@
 [package]
 name = "ceesshd"
-version = "0.1.0"
+version = "0.1.1"
 kind = "executable"
 ceesafec = ">=0.95.120"
 out-of-memory = "panic"
