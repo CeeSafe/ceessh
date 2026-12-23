@@ -396,6 +396,44 @@ def forwarding_to_a_name(bed):
 
 
 @check
+def short_forwarded_connections(bed):
+    # What a place sends before it closes at once must arrive: macOS drops it if the socket is passed on carelessly.
+    with socket.create_server(("127.0.0.1", 0), backlog=128) as there, tempfile.TemporaryDirectory() as d:
+
+        def greet():
+            while True:
+                try:
+                    c, _ = there.accept()
+                except OSError:
+                    return
+                c.sendall(b"hello")
+                c.close()
+
+        threading.Thread(target=greet, daemon=True).start()
+        door = f"{d}/door"
+        p = subprocess.Popen(["ssh", *bed.options(), "-p", str(bed.port), "-N", "-L", f"{door}:127.0.0.1:{there.getsockname()[1]}",
+                              f"{me()}@127.0.0.1"], stdin=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 10
+            while not os.path.exists(door):
+                assert time.time() < deadline and p.poll() is None
+                time.sleep(0.02)
+            lost = 0
+            for _ in range(300):
+                with socket.socket(socket.AF_UNIX) as c:
+                    c.settimeout(10)
+                    c.connect(door)
+                    came = b""
+                    while b := c.recv(100):
+                        came += b
+                    lost += came != b"hello"
+            assert lost == 0, f"{lost} of 300 lost what was sent"
+        finally:
+            p.terminate()
+            p.wait()
+
+
+@check
 def dropbear_client(bed):
     if not shutil.which("dbclient"):
         raise Skip("no dbclient")

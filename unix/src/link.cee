@@ -29,6 +29,8 @@ const REPLY: u8 = 100;
 const TELL_SETUP: u8 = 101;
 const TELL_ENDED: u8 = 102;
 const TELL_CONNECTED: u8 = 103;
+/// Either way, on macOS: how many descriptors have come. `Link` alone sends and takes it.
+const TELL_RECEIVED: u8 = 104;
 
 /// In place of a traffic class: the system's own.
 const NO_CLASS: u32 = 256;
@@ -142,10 +144,42 @@ struct Link {
     input: Vector<u8>;
     /// Descriptors that have come, and whose messages have not been taken yet.
     arrived: Vector<Fd>;
+    /// Copies of the descriptors that were passed on, until the other end says it has them.
+    lent: Vector<Fd>;
     /// The other end is gone, or broke the rules.
     ended: bool;
 
-    fn of(fd: Fd) -> Link => Link { fd: fd, input: Vector<u8>.create(), arrived: Vector<Fd>.create(), ended: false };
+    fn of(fd: Fd) -> Link => Link {
+        fd: fd,
+        input: Vector<u8>.create(),
+        arrived: Vector<Fd>.create(),
+        lent: Vector<Fd>.create(),
+        ended: false,
+    };
+
+    /// Sends a message with descriptors, as `send`. While a socket is on its way and nobody else has it open, macOS may
+    /// take it for one that is lost, and drops what has come in on it. So a copy stays here until the other end has it.
+    /// Safety: each copy is a new descriptor, and this value's alone.
+    fn pass(borrow mut this, kind: u8, body: Slice<u8>, fds: Slice<i32>) -> bool {
+        let before = this.lent.length;
+        if (!onLinux()) {
+            for (n in fds) { this.lent.push(Fd { n: unsafe { fcntl(n, F_DUPFD_CLOEXEC, 3i32) } }); }
+        }
+        if (this.send(kind, body, fds)) {
+            return true;
+        }
+        this.lent.truncate(before);
+        return false;
+    }
+
+    /// Waits until the other end has every descriptor that was passed to it, or is gone: a process must not end before.
+    fn settle(borrow mut this) {
+        while (this.lent.length > 0 && !this.ended) {
+            waitOn(this.fd.n, POLLIN);
+            this.fill();
+            let _ = this.take();
+        }
+    }
 
     /// Sends a message whole, waiting for room if it must; false when the other end is gone. The descriptors stay this
     /// process's own, and the other gets copies.
@@ -184,6 +218,18 @@ struct Link {
 
     /// The next message, if it is all here.
     fn take(borrow mut this) -> Message? {
+        loop {
+            let m = this.takeAny() ?? { return null; };
+            if (m.kind != TELL_RECEIVED) {
+                return Some(m);
+            }
+            for (i in 0..m.body.length) {
+                if (this.lent.length > 0) { this.lent.remove(0); }
+            }
+        }
+    }
+
+    fn takeAny(borrow mut this) -> Message? {
         if (this.input.length < 6) {
             return null;
         }
@@ -233,9 +279,12 @@ struct Link {
                 }
                 Transfer.Moved(count) => {
                     this.input.extend(chunk[..count]);
+                    var came = Vector<u8>.create();
                     for (d in control.descriptors(header.controlLength & 0xFFFFFFFF)) {
+                        came.push(0);
                         if (d >= 0) { this.arrived.push(Fd.own(d)); }
                     }
+                    if (came.length > 0 && !onLinux()) { this.send(TELL_RECEIVED, came.view(), []); }
                 }
                 Transfer.Later => { return; }
             }

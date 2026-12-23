@@ -283,7 +283,7 @@ impl UserSide {
                     Some(t) => t.master.n,
                     null => { return Ok(this.link.send(REPLY, [], [])); }
                 };
-                return Ok(this.link.send(REPLY, [], [fd][..]));
+                return Ok(this.link.pass(REPLY, [], [fd][..]));
             }
             ASK_ENVIRONMENT => {
                 let name = r.text()?;
@@ -389,7 +389,7 @@ impl UserSide {
         if (streams.length == 0) {
             return this.link.send(REPLY, yes[..], []);
         }
-        return this.link.send(REPLY, yes[..], [streams[0].n, streams[1].n, streams[2].n][..]);
+        return this.link.pass(REPLY, yes[..], [streams[0].n, streams[1].n, streams[2].n][..]);
     }
 
     /// Tells the monitor of a terminal, for the system's records; when the user was last here, if it knows.
