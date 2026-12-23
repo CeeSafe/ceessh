@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -363,6 +364,35 @@ def external_sftp_server(bed):
 def forwarding(bed):
     r = bed.ssh(more=["-W", f"127.0.0.1:{bed.port}"], ok=None, stdin=subprocess.DEVNULL)
     assert r.stdout.startswith(b"SSH-2.0"), r
+
+
+@check
+def forwarding_to_a_name(bed):
+    # Not `localhost`, which macOS knows without the libraries that look names up.
+    name = socket.gethostname()
+    if sys.platform == "darwin":
+        name = run(["scutil", "--get", "LocalHostName"]).stdout.decode().strip() + ".local"
+    with socket.create_server(("", 0)) as there:
+        there.settimeout(10)
+        port = there.getsockname()[1]
+        try:
+            socket.create_connection((name, port), 5).close()
+        except OSError:
+            raise Skip("this machine's name has no address")
+        there.accept()[0].close()
+        came = []
+
+        def greet():
+            c, _ = there.accept()
+            came.append(True)
+            c.close()
+
+        t = threading.Thread(target=greet, daemon=True)
+        t.start()
+        r = bed.ssh(more=["-W", f"{name}:{port}"], ok=None, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r
+        t.join(10)
+        assert came
 
 
 @check

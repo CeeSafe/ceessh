@@ -26,6 +26,9 @@ struct Display {
     cookie: String;
 }
 
+/// The longest name that `getaddrinfo` takes (NI_MAXHOST, without the zero).
+const MAX_NAME: usize = 1024;
+
 /// What came of a connection that was asked for, as `TELL_CONNECTED` says it.
 const CONNECTED: u8 = 0;
 const FORBIDDEN: u8 = 1;
@@ -61,6 +64,21 @@ fn takePlace(r: borrow mut Reader) -> Result<Place, SshError> {
         1 => Place.Unix(name),
         _ => Place.Tunnel(kind == 3, if (number == NO_UNIT) null else Some(number)),
     });
+}
+
+/// The life of a process that `connectTo` started: the place comes on descriptor 0, and the connection goes back there.
+fn runReach() -> never {
+    var link = Link.of(Fd.own(0));
+    let m = link.wait(30000) ?? { Process.exit(1); };
+    var r = Reader.of(m.body.view());
+    let Ok(place) = takePlace(mut r) else { Process.exit(1); };
+    let Ok(family) = r.u32() else { Process.exit(1); };
+    let n = match (place) {
+        Place.Tcp(host, port) => reachHost(host.view(), port, truncate<i32>(family)),
+        _ => -1,
+    };
+    if (n >= 0) { link.send(REPLY, [], [n][..]); }
+    Process.exit(0);
 }
 
 impl UserSide {
@@ -102,6 +120,30 @@ impl UserSide {
         }
         var pair = makeLink() ?? { return this.tellConnected(id, UNREACHABLE, -1); };
         let family = familyOf(this.config);
+        // macOS looks names up with libraries that end a process made by `fork` alone, so there the child is this
+        // program started again. In a cage there is no file of it to start, and no looking up of names either.
+        if (!onLinux() && this.config.text("chrootdirectory").isNull()) {
+            match (borrow place) {
+                Place.Tcp(host, _) => {
+                    if (host.length > MAX_NAME) {
+                        return this.tellConnected(id, UNREACHABLE, -1);
+                    }
+                    let started = startSelf("-R", [], [pair.right.n][..]);
+                    if (started <= 0) {
+                        return this.tellConnected(id, UNREACHABLE, -1);
+                    }
+                    pair.right.shut();
+                    let link = Link.of(replace(mut pair.left, Fd { n: -1 }));
+                    var m = Vector<u8>.create();
+                    putPlace(mut m, place);
+                    m.pushBE(truncate<u32>(family));
+                    link.send(TELL_SETUP, m.view(), []); // if it is gone, its link says so
+                    this.connecting.push(Connecting { id: id, pid: started, link: link });
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let pid = unsafe { fork() };
         if (pid == 0) {
             unsafe {

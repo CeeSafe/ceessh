@@ -61,6 +61,9 @@ fn main() {
     if (inside && mode == "-N") {
         runNetwork();
     }
+    if (inside && mode == "-R") {
+        runReach();
+    }
     let part = inside && (mode == "-M" || mode == "-U");
     var o = readArguments(if (part) 2 else 1);
     readFiles(mut o);
