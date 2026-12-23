@@ -3,7 +3,7 @@ name = "ceessh_tray"
 version = "0.1.1"
 kind = "executable"
 sources = ["src"]
-ceesafec = ">=0.95.120"
+ceesafec = ">=0.95.121"
 out-of-memory = "panic"
 # Windows: linked for the GUI subsystem, so it opens no console window (CeeSafe ADR 0151).
 windowed = true

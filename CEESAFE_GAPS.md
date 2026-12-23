@@ -16,8 +16,9 @@ Found while writing ceessh, with ceesafec 0.95.118.
    kernel's headers are not installed beside musl's. In use here: a small header of our own (`dist/include`).
 6. **Files on Windows.** `File.status`, `Directory.entries`, the times, links and permissions of `lib/std` are
    "unsupported" there. In use here: Win32's functions (`windows/src/files.cee`).
-7. **The C for Windows cannot be made on Linux.** `CLong` and `CULong` have the width they have where ceesafec runs, so the
-   C emitted on Linux asserts 64 bits, and Windows has 32. In use here: `ceesafec.exe` under Wine (`tools/windows.sh`).
+7. **Fixed in 0.95.121** (CeeSafe's ADR 0438): the C for Windows could not be made on Linux or macOS, because `CLong` and
+   `CULong` had the width they have where ceesafec runs, 64 bits. With `--target windows` they have Windows' 32
+   (`tools/windows.sh`), and the C is the same, byte for byte, as `ceesafec.exe` writes on Windows.
 8. **No C enum and no struct by value in `extern "C"`.** Windows has functions with either (`GetTokenInformation`,
    `CreatePseudoConsole`). In use here: `GetProcAddress` and a function type with plain integers (`windows/src/calls.cee`).
 9. **`File.write` first tries `send`** and goes on to `write` only when that says ENOTSOCK. A system whose `send` says
