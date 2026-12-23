@@ -1,0 +1,260 @@
+// ceessh's tray (Windows' notification area) and menu bar (macOS) app: an icon that shows whether the SSH server runs,
+// and a menu to start, stop and restart it, and to open its log and its configuration. The server is the system's
+// service, not this app's: Quit leaves it as it is. After ceevpn's tray app.
+//
+// No prompt for an administrator: on Windows the installer gives the user who installs the rights to start and stop this
+// one service; on macOS this runs `sudo -n /opt/ceessh/ceesshctl start|stop`, a script of root's that a sudoers rule
+// lets that user run, and nothing else.
+
+extern "C" {
+    @effects()
+    fn tray_service_state(name: *u8, nameLength: usize) -> i32;
+    @effects()
+    fn tray_service_control(name: *u8, nameLength: usize, start: i32) -> i32;
+    @effects()
+    fn tray_open(target: *u8, targetLength: usize) -> i32;
+}
+
+static ICON_RUNNING: Slice<u8> = embed("../assets/running.png");
+static ICON_BUSY: Slice<u8> = embed("../assets/busy.png");
+static ICON_OFF: Slice<u8> = embed("../assets/off.png");
+
+const ITEM_STATE: u32 = 1;
+const ITEM_DETAIL: u32 = 2;
+const ITEM_START: u32 = 10;
+const ITEM_STOP: u32 = 11;
+const ITEM_RESTART: u32 = 12;
+const ITEM_LOG: u32 = 20;
+const ITEM_CONFIG: u32 = 21;
+const ITEM_QUIT: u32 = 99;
+
+/// How often the app looks at the service.
+const POLL_MS: u32 = 2000;
+/// How many looks a restart waits for the service to stop before it is given up.
+const RESTART_LOOKS: u32 = 15;
+
+/// Where the server is installed.
+struct Install {
+    /// Windows: the service's name. macOS: the LaunchDaemon's label.
+    service: String;
+    log: String;
+    config: String;
+    /// macOS: what starts and stops it.
+    helper: String;
+}
+
+/// The service, as the system reports it.
+@derive(Equal)
+enum Service {
+    Missing,
+    Stopped,
+    Starting,
+    Stopping,
+    Running,
+}
+
+fn main() {
+    let install = findInstall();
+    var item = match (StatusItem.create()) {
+        Ok(i) => i,
+        Err(_) => {
+            Console.writeErrorLine("ceessh-tray: no tray or menu bar here");
+            Process.exit(1);
+        }
+    };
+    var shown: Service? = null;
+    var detail = String.create();
+    var shownDetail = String.create();
+    // Looks left for a restart, whose service is to start once it has stopped.
+    var restarting: u32 = 0;
+    loop {
+        let state = serviceState(install);
+        if (restarting > 0) {
+            restarting -= 1;
+            if (state == Service.Stopped) {
+                restarting = 0;
+                detail = control(install, true);
+            } else if (restarting == 0) {
+                detail = String.from("It did not stop, so it was not restarted");
+            }
+        }
+        if (shown != Some(state) || shownDetail.view() != detail.view()) {
+            show(mut item, state, detail.view());
+            shown = Some(state);
+            shownDetail = detail.clone();
+        }
+        Window.waitAny(POLL_MS);
+        loop {
+            match (item.nextChoice() ?? { break; }) {
+                ITEM_START => { detail = control(install, true); }
+                ITEM_STOP => {
+                    restarting = 0;
+                    detail = control(install, false);
+                }
+                ITEM_RESTART => {
+                    detail = control(install, false);
+                    if (detail.length == 0) { restarting = RESTART_LOOKS; }
+                }
+                ITEM_LOG => { openTarget(install.log.view()); }
+                ITEM_CONFIG => { openTarget(install.config.view()); }
+                ITEM_QUIT => { return; }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Sets the icon, the tooltip (Windows) and the menu.
+fn show(item: borrow mut StatusItem, state: Service, detail: StringView) {
+    let line = match (state) {
+        Service.Missing => "SSH server: not installed",
+        Service.Stopped => "SSH server: stopped",
+        Service.Starting => "SSH server: starting...",
+        Service.Stopping => "SSH server: stopping...",
+        Service.Running => "SSH server: running",
+    };
+    if (isWindows()) {
+        let _ = item.setImage(match (state) {
+            Service.Running => ICON_RUNNING,
+            Service.Starting | Service.Stopping => ICON_BUSY,
+            _ => ICON_OFF,
+        }, false);
+        item.setTitle(line);
+    } else {
+        let _ = item.setSymbol(match (state) {
+            Service.Running => "terminal.fill",
+            Service.Starting | Service.Stopping => "ellipsis.rectangle",
+            Service.Missing => "xmark.rectangle",
+            Service.Stopped => "terminal",
+        });
+    }
+    let installed = state != Service.Missing;
+    let up = state == Service.Running || state == Service.Starting;
+    var menu = Menu.create();
+    let _ = menu.addMenu("ceessh");
+    let _ = menu.addItem(ITEM_STATE, line, null);
+    menu.setEnabled(ITEM_STATE, false);
+    if (detail.length > 0) {
+        let _ = menu.addItem(ITEM_DETAIL, detail, null);
+        menu.setEnabled(ITEM_DETAIL, false);
+    }
+    let _ = menu.addSeparator();
+    let _ = menu.addItem(ITEM_START, "Start", null);
+    menu.setEnabled(ITEM_START, state == Service.Stopped);
+    let _ = menu.addItem(ITEM_STOP, "Stop", null);
+    menu.setEnabled(ITEM_STOP, up);
+    let _ = menu.addItem(ITEM_RESTART, "Restart", null);
+    menu.setEnabled(ITEM_RESTART, state == Service.Running);
+    let _ = menu.addSeparator();
+    let _ = menu.addItem(ITEM_LOG, "Open log", null);
+    menu.setEnabled(ITEM_LOG, installed);
+    let _ = menu.addItem(ITEM_CONFIG, "Open configuration", null);
+    menu.setEnabled(ITEM_CONFIG, installed);
+    let _ = menu.addSeparator();
+    let _ = menu.addItem(ITEM_QUIT, "Quit", null);
+    let _ = item.setMenu(borrow menu);
+}
+
+/// Safety: tray_service_state reads the name's bytes during the call only.
+fn serviceState(i: borrow Install) -> Service {
+    if (isWindows()) {
+        let name = i.service.view();
+        return match (unsafe { tray_service_state(name.ptr, name.length) }) {
+            0 => Service.Missing,
+            2 | 5 => Service.Starting,
+            3 | 6 => Service.Stopping,
+            4 | 7 => Service.Running,
+            _ => Service.Stopped,
+        };
+    }
+    if (File.open(i.helper.view()).isErr()) {
+        return Service.Missing;
+    }
+    // `launchctl print system/<label>` fails when the daemon is not loaded: Stop boots it out.
+    var target = String.from("system/");
+    target.append(i.service.view());
+    var args = Vector<StringView>.create();
+    args.push("print");
+    args.push(target.view());
+    let Ok(out) = Process.capture("/bin/launchctl", borrow args, "".bytes()) else { return Service.Stopped; };
+    if (out.status != 0) {
+        return Service.Stopped;
+    }
+    for (line in (StringView.fromUtf8(out.stdout.view()) ?? "").split("\n")) {
+        if (line.trim() == "state = running") {
+            return Service.Running;
+        }
+    }
+    return Service.Starting;
+}
+
+/// Asks the system to start or stop the service; why it could not, or nothing.
+/// Safety: tray_service_control reads the name's bytes during the call only.
+fn control(i: borrow Install, start: bool) -> String {
+    if (isWindows()) {
+        let name = i.service.view();
+        return match (unsafe { tray_service_control(name.ptr, name.length, if (start) 1 else 0) }) {
+            // It runs already, or has stopped already.
+            0 | -1056 | -1062 => String.create(),
+            -5 => String.from("You may not start or stop it: ask an administrator"),
+            _ => String.from("Windows could not do that: see the log"),
+        };
+    }
+    var args = Vector<StringView>.create();
+    args.push("-n");
+    args.push(i.helper.view());
+    args.push(if (start) "start" else "stop");
+    let status = match (Process.capture("/usr/bin/sudo", borrow args, "".bytes())) {
+        Ok(out) => out.status,
+        Err(_) => 1,
+    };
+    return match (status) {
+        0 => String.create(),
+        3 => String.from("Port 22 has another SSH server: turn off Remote Login first"),
+        _ => String.from("You may not start or stop it: ask an administrator"),
+    };
+}
+
+/// Opens a file with its default program.
+/// Safety: tray_open reads the target's bytes during the call only.
+fn openTarget(target: StringView) {
+    if (isWindows()) {
+        let _ = unsafe { tray_open(target.ptr, target.length) };
+        return;
+    }
+    // As text: neither file's name says what it is.
+    var args = Vector<StringView>.create();
+    args.push("-t");
+    args.push(target);
+    let _ = Process.spawn("/usr/bin/open", borrow args, borrow ChildOptions.quiet());
+}
+
+/// `CEESSH_TRAY_SERVICE` and `CEESSH_TRAY_HELPER` name others, for tests.
+fn findInstall() -> Install {
+    if (isWindows()) {
+        var data = Environment.variable("ProgramData") ?? "C:\\ProgramData";
+        var log = String.from(data);
+        log.append("\\ssh\\logs\\ceesshd.log");
+        var config = String.from(data);
+        config.append("\\ssh\\sshd_config");
+        return Install {
+            service: String.from(Environment.variable("CEESSH_TRAY_SERVICE") ?? "ceesshd"),
+            log: log,
+            config: config,
+            helper: String.create(),
+        };
+    }
+    return Install {
+        service: String.from(Environment.variable("CEESSH_TRAY_SERVICE") ?? "com.ceesafe.ceesshd"),
+        log: String.from("/Library/Logs/ceesshd.log"),
+        config: String.from("/etc/ceessh/sshd_config"),
+        helper: String.from(Environment.variable("CEESSH_TRAY_HELPER") ?? "/opt/ceessh/ceesshctl"),
+    };
+}
+
+fn isWindows() -> bool {
+    if (cfg("target.windows")) {
+        return true;
+    }
+    return false;
+}

@@ -7,7 +7,6 @@ extern "C" {
     const SYS_read: isize;
     struct rlimit;
     fn chroot(path: *CChar) -> i32;
-    fn setgroups(count: usize, ids: *u32) -> i32;
     @cfg("target.linux")
     fn prctl(option: i32, ...) -> i32;
 }
@@ -20,11 +19,12 @@ const EMPTY_FOLDERS: [StringView; 5] =
 /// protocol has no use for. Without root's rights to give up there is only the last. False if any of it fails.
 /// Safety: the calls take numbers, and the names live through theirs.
 fn giveUpRights() -> bool {
+    unsafe { ceessh_confine_ready(); }
     if (effectiveUser() == 0) {
         // Without a user for this, the number that systems use for nobody.
         var user: u32 = 65534;
         var its: u32 = 65534;
-        match (Account.named("sshd") ?? Account.named("nobody")) {
+        match (Account.named("sshd") ?? Account.named("_sshd") ?? Account.named("nobody")) {
             Some(a) => {
                 user = a.user;
                 its = a.group;
@@ -40,9 +40,8 @@ fn giveUpRights() -> bool {
         };
         let c = CText.of(folder);
         let root = CText.of("/");
-        let group = [its];
         unsafe {
-            if (chroot(c.ptr()) != 0 || chdir(root.ptr()) != 0 || setgroups(1, borrow group[0] as *u32) != 0 ||
+            if (chroot(c.ptr()) != 0 || chdir(root.ptr()) != 0 || ceessh_setgroup(its) != 0 ||
                 setgid(its) != 0 || setuid(user) != 0) {
                 return false;
             }
@@ -55,7 +54,8 @@ fn giveUpRights() -> bool {
     if (cfg("target.linux")) {
         return filterCalls();
     }
-    return true;
+    // macOS's sandbox: no files, no connections, no programs.
+    return unsafe { ceessh_confine() } == 0;
 }
 
 /// The first of the folders that is there, and root's alone to change; or a new one.

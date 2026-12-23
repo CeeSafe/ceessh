@@ -2,7 +2,7 @@
 name = "ceesshd"
 version = "0.1.0"
 kind = "executable"
-ceesafec = ">=0.95.118"
+ceesafec = ">=0.95.120"
 out-of-memory = "panic"
 
 [dependencies]

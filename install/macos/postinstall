@@ -1,0 +1,29 @@
+#!/bin/sh
+# Run by macOS's installer as root, after the files are there.
+set -eu
+label=com.ceesafe.ceessh.tray
+chown -R root:wheel /opt/ceessh /Library/LaunchDaemons/com.ceesafe.ceesshd.plist "/Library/LaunchAgents/$label.plist"
+if [ -e /var/db/ceessh/installed ]; then
+    /opt/ceessh/ceesshctl installed upgrade
+else
+    /opt/ceessh/ceesshctl installed
+    mkdir -p /var/db/ceessh
+    touch /var/db/ceessh/installed
+fi
+
+# Whoever is at the screen may start and stop the server from the menu bar without a password, and nothing else.
+user=$(stat -f %Su /dev/console)
+case "$user" in root|loginwindow|_*|"") exit 0 ;; esac
+rule=$(mktemp)
+printf '%s ALL=(root) NOPASSWD: /opt/ceessh/ceesshctl start, /opt/ceessh/ceesshctl stop\n' "$user" > "$rule"
+if visudo -cf "$rule" >/dev/null; then install -o root -g wheel -m 440 "$rule" /etc/sudoers.d/ceessh; fi
+rm -f "$rule"
+
+target=gui/$(id -u "$user")
+launchctl bootout "$target/$label" 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "$target/$label" >/dev/null 2>&1 || break
+    sleep 0.5
+done
+launchctl bootstrap "$target" "/Library/LaunchAgents/$label.plist" || true
+exit 0

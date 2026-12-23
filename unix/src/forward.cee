@@ -26,6 +26,9 @@ struct Display {
     cookie: String;
 }
 
+/// The longest name that `getaddrinfo` takes (NI_MAXHOST, without the zero).
+const MAX_NAME: usize = 1024;
+
 /// What came of a connection that was asked for, as `TELL_CONNECTED` says it.
 const CONNECTED: u8 = 0;
 const FORBIDDEN: u8 = 1;
@@ -61,6 +64,24 @@ fn takePlace(r: borrow mut Reader) -> Result<Place, SshError> {
         1 => Place.Unix(name),
         _ => Place.Tunnel(kind == 3, if (number == NO_UNIT) null else Some(number)),
     });
+}
+
+/// The life of a process that `connectTo` started: the place comes on descriptor 0, and the connection goes back there.
+fn runReach() -> never {
+    var link = Link.of(Fd.own(0));
+    let m = link.wait(30000) ?? { Process.exit(1); };
+    var r = Reader.of(m.body.view());
+    let Ok(place) = takePlace(mut r) else { Process.exit(1); };
+    let Ok(family) = r.u32() else { Process.exit(1); };
+    let n = match (place) {
+        Place.Tcp(host, port) => reachHost(host.view(), port, truncate<i32>(family)),
+        _ => -1,
+    };
+    if (n >= 0) {
+        link.pass(REPLY, [], [n][..]);
+        link.settle();
+    }
+    Process.exit(0);
 }
 
 impl UserSide {
@@ -102,19 +123,46 @@ impl UserSide {
         }
         var pair = makeLink() ?? { return this.tellConnected(id, UNREACHABLE, -1); };
         let family = familyOf(this.config);
+        // macOS looks names up with libraries that end a process made by `fork` alone, so there the child is this
+        // program started again. In a cage there is no file of it to start, and no looking up of names either.
+        if (!onLinux() && this.config.text("chrootdirectory").isNull()) {
+            match (borrow place) {
+                Place.Tcp(host, _) => {
+                    if (host.length > MAX_NAME) {
+                        return this.tellConnected(id, UNREACHABLE, -1);
+                    }
+                    let started = startSelf("-R", [], [pair.right.n][..]);
+                    if (started <= 0) {
+                        return this.tellConnected(id, UNREACHABLE, -1);
+                    }
+                    pair.right.shut();
+                    let link = Link.of(replace(mut pair.left, Fd { n: -1 }));
+                    var m = Vector<u8>.create();
+                    putPlace(mut m, place);
+                    m.pushBE(truncate<u32>(family));
+                    link.send(TELL_SETUP, m.view(), []); // if it is gone, its link says so
+                    this.connecting.push(Connecting { id: id, pid: started, link: link });
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let pid = unsafe { fork() };
         if (pid == 0) {
             unsafe {
                 signal(SIGCHLD, 0 as extern "C" fn(i32));
                 signal(SIGTERM, 0 as extern "C" fn(i32));
             }
-            let mine = Link.of(replace(mut pair.right, Fd { n: -1 }));
+            var mine = Link.of(replace(mut pair.right, Fd { n: -1 }));
             let n = match (place) {
                 Place.Tcp(host, port) => reachHost(host.view(), port, family),
                 Place.Unix(path) => reachPath(path.view()),
                 Place.Tunnel(_, _) => -1,
             };
-            if (n >= 0) { mine.send(REPLY, [], [n][..]); }
+            if (n >= 0) {
+                mine.pass(REPLY, [], [n][..]);
+                mine.settle();
+            }
             unsafe { leave(0); }
         }
         if (pid < 0) {
@@ -124,12 +172,12 @@ impl UserSide {
         return true;
     }
 
-    fn tellConnected(borrow this, id: u32, how: u8, fd: i32) -> bool {
+    fn tellConnected(borrow mut this, id: u32, how: u8, fd: i32) -> bool {
         var m = Vector<u8>.create();
         m.pushBE(id);
         m.push(how);
         let one = [fd];
-        if (this.link.send(TELL_CONNECTED, m.view(), if (fd >= 0) one[..] else [])) {
+        if (this.link.pass(TELL_CONNECTED, m.view(), if (fd >= 0) one[..] else [])) {
             return true;
         }
         // Not every system passes every socket.
@@ -181,7 +229,7 @@ impl UserSide {
                 body.pushBE((Endpoint.of(doors[0].n, false).port.view().parseInt<u16>() ?? 0) as u32);
                 var fds = [-1i32; MAX_FDS];
                 for (i in 0..doors.length) { fds[i] = doors[i].n; }
-                return this.link.send(REPLY, body.view(), fds[..doors.length]);
+                return this.link.pass(REPLY, body.view(), fds[..doors.length]);
             }
             Place.Tunnel(_, _) => { return this.link.send(REPLY, [], []); }
             Place.Unix(path) => {
@@ -193,7 +241,7 @@ impl UserSide {
                 let door = openPath(path.view(), mask) ?? { return this.link.send(REPLY, [], []); };
                 this.paths.push(path);
                 body.pushBE(0u32);
-                return this.link.send(REPLY, body.view(), [door.n][..]) || this.link.send(REPLY, [], []);
+                return this.link.pass(REPLY, body.view(), [door.n][..]) || this.link.send(REPLY, [], []);
             }
         }
     }
@@ -217,7 +265,7 @@ impl UserSide {
         let path = under(folder.view(), "agent");
         let door = openPath(path.view(), 0o177) ?? { return this.link.send(REPLY, [], []); };
         this.paths.push(path.clone());
-        if (!this.link.send(REPLY, yes[..], [door.n][..])) {
+        if (!this.link.pass(REPLY, yes[..], [door.n][..])) {
             return this.link.send(REPLY, [], []);
         }
         this.agent = path;
@@ -276,7 +324,7 @@ impl UserSide {
             var fds = [-1i32; MAX_FDS];
             for (i in 0..doors.length) { fds[i] = doors[i].n; }
             let yes = [1u8];
-            return this.link.send(REPLY, yes[..], fds[..doors.length]);
+            return this.link.pass(REPLY, yes[..], fds[..doors.length]);
         }
         return this.link.send(REPLY, [], []);
     }
@@ -447,8 +495,8 @@ fn openPath(path: StringView, mask: u32) -> Fd? {
         return null;
     }
     let fd = Fd.own(n);
-    let before = unsafe { umask(mask) };
+    let before = unsafe { ceessh_umask(mask) };
     let good = unsafe { bind(n, a.ptr(), a.length()) } == 0 && unsafe { listen(n, 128) } == 0;
-    unsafe { umask(before); }
+    unsafe { ceessh_umask(before); }
     return if (good) Some(fd) else null;
 }

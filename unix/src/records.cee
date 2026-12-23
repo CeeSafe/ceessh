@@ -32,7 +32,6 @@ extern "C" {
     fn endutxent();
     fn pread(fd: i32, buffer: *mut void, count: usize, at: i64) -> isize;
     fn pwrite(fd: i32, buffer: *void, count: usize, at: i64) -> isize;
-    fn ctime_r(time: *i64, into: *mut CChar) -> *mut CChar;
 }
 
 @cfg("target.linux")
@@ -163,7 +162,7 @@ fn putRecord(record: Slice<u8>, here: bool, file: StringView) {
     }
 }
 
-/// Safety: the buffers are as long as the calls are told, and `ctime_r` writes 26 bytes at most.
+/// Safety: the buffers are as long as the calls are told, and `ceessh_time_text` writes 26 bytes at most.
 fn lastSeen(id: u32, p: borrow Presence) -> String {
     let size = SECONDS_SIZE + 32 + 256;
     var out = String.create();
@@ -182,7 +181,7 @@ fn lastSeen(id: u32, p: borrow Presence) -> String {
             else record.view().readLE<u32>(0) as i64;
         if (seconds[0] != 0) {
             var text = [0u8; 32];
-            unsafe { ctime_r(borrow seconds[0] as *i64, borrow mut text[0] as *mut u8 as *mut CChar); }
+            unsafe { ceessh_time_text(seconds[0], borrow mut text[0] as *mut u8 as *mut CChar); }
             for (b in text[..]) {
                 if (b >= 32) { out.appendChar(b as u32); }
             }

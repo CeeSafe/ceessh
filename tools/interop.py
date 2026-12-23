@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -80,7 +81,10 @@ Subsystem external {sftp_server()}
 AcceptEnv LANG TEST_*
 {extra}""")
         self.log = open(self.dir / "log", "wb")
-        self.process = subprocess.Popen([server, "-De", "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL)
+        # A file that whoever starts the server has open: `clean_descriptors` sees that no user gets it.
+        with open(self.config) as extra:
+            self.process = subprocess.Popen([server, "-De", "-f", str(self.config)], stderr=self.log, stdin=subprocess.DEVNULL,
+                                            pass_fds=(extra.fileno(),))
         deadline = time.time() + 10
         while True:
             try:
@@ -216,6 +220,10 @@ def environment(bed):
 @check
 def clean_descriptors(bed):
     # The program gets its three streams and nothing else of the server's.
+    if sys.platform == "darwin":
+        here = subprocess.run(["/bin/sh", "-c", "ls /dev/fd"], stdin=subprocess.DEVNULL, capture_output=True).stdout
+        same(bed.ssh("/bin/sh -c 'ls /dev/fd'").stdout, here)
+        return
     r = bed.ssh("ls -l /proc/self/fd | wc -l")
     same(r.stdout.strip(), b"5")  # a total line, 0, 1, 2 and ls's own
 
@@ -262,15 +270,16 @@ def rekeying(bed):
 @check
 def terminal(bed):
     out = on_terminal(["ssh", *bed.options(), "-tt", "-p", str(bed.port), f"{me()}@127.0.0.1"],
-                      [b"stty size; tty; echo T=$TERM; stty -a | grep -o 'intr = [^;]*'\n", b"sleep 100\n", b"\x03", b"echo after\n",
+                      [b"stty size; tty; echo T=$TERM; stty -a | grep -o 'intr = [^;]*'\n", (b"intr = ^C", b"sleep 100\n"), b"\x03", b"echo after\n",
                        b"exit 5\n"])
     text = out[0].decode(errors="replace")
-    for part in ("33 101", "/dev/pts/", "T=vt220", "intr = ^C", "after"):
+    for part in ("33 101", "/dev/ttys" if sys.platform == "darwin" else "/dev/pts/", "T=vt220", "intr = ^C", "after"):
         assert part in text, (part, text)
     assert out[1] == 5, out
 
 
 def on_terminal(command, lines, rows=33, columns=101):
+    """Types `lines`; one with a text before it waits for that text, for ^C drops what a slow shell has not read yet."""
     import fcntl
     import struct
     import termios
@@ -285,7 +294,10 @@ def on_terminal(command, lines, rows=33, columns=101):
     next_at = time.time() + 1.0
     while time.time() < deadline:
         if pending and time.time() >= next_at:
-            os.write(fd, pending.pop(0))
+            wanted, line = pending[0] if isinstance(pending[0], tuple) else (b"", pending[0])
+            if wanted in out:
+                os.write(fd, line)
+                pending.pop(0)
             next_at = time.time() + 0.5
         if select.select([fd], [], [], 0.1)[0]:
             try:
@@ -359,6 +371,73 @@ def external_sftp_server(bed):
 def forwarding(bed):
     r = bed.ssh(more=["-W", f"127.0.0.1:{bed.port}"], ok=None, stdin=subprocess.DEVNULL)
     assert r.stdout.startswith(b"SSH-2.0"), r
+
+
+@check
+def forwarding_to_a_name(bed):
+    # Not `localhost`, which macOS knows without the libraries that look names up.
+    name = socket.gethostname()
+    if sys.platform == "darwin":
+        name = run(["scutil", "--get", "LocalHostName"]).stdout.decode().strip() + ".local"
+    with socket.create_server(("", 0)) as there:
+        there.settimeout(10)
+        port = there.getsockname()[1]
+        try:
+            socket.create_connection((name, port), 5).close()
+        except OSError:
+            raise Skip("this machine's name has no address")
+        there.accept()[0].close()
+        came = []
+
+        def greet():
+            c, _ = there.accept()
+            came.append(True)
+            c.close()
+
+        t = threading.Thread(target=greet, daemon=True)
+        t.start()
+        r = bed.ssh(more=["-W", f"{name}:{port}"], ok=None, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r
+        t.join(10)
+        assert came
+
+
+@check
+def short_forwarded_connections(bed):
+    # What a place sends before it closes at once must arrive: macOS drops it if the socket is passed on carelessly.
+    with socket.create_server(("127.0.0.1", 0), backlog=128) as there, tempfile.TemporaryDirectory() as d:
+
+        def greet():
+            while True:
+                try:
+                    c, _ = there.accept()
+                except OSError:
+                    return
+                c.sendall(b"hello")
+                c.close()
+
+        threading.Thread(target=greet, daemon=True).start()
+        door = f"{d}/door"
+        p = subprocess.Popen(["ssh", *bed.options(), "-p", str(bed.port), "-N", "-L", f"{door}:127.0.0.1:{there.getsockname()[1]}",
+                              f"{me()}@127.0.0.1"], stdin=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 10
+            while not os.path.exists(door):
+                assert time.time() < deadline and p.poll() is None
+                time.sleep(0.02)
+            lost = 0
+            for _ in range(300):
+                with socket.socket(socket.AF_UNIX) as c:
+                    c.settimeout(10)
+                    c.connect(door)
+                    came = b""
+                    while b := c.recv(100):
+                        came += b
+                    lost += came != b"hello"
+            assert lost == 0, f"{lost} of 300 lost what was sent"
+        finally:
+            p.terminate()
+            p.wait()
 
 
 @check

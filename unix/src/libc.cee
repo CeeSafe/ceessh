@@ -22,7 +22,6 @@
     "unistd.h",
 )
 extern "C" {
-    struct pollfd;
     struct passwd {
         pw_name: *mut CChar;
         pw_uid: u32;
@@ -43,7 +42,6 @@ extern "C" {
         ai_next: *mut addrinfo;
     }
     struct sockaddr;
-    struct timespec;
 
     static errno: i32;
     const EINTR: i32;
@@ -103,12 +101,9 @@ extern "C" {
     const TIOCSWINSZ: usize;
     const TIOCSCTTY: usize;
     const TIOCGWINSZ: usize;
-    const CLOCK_MONOTONIC: i32;
     // The C compiler checks that the structs below are these sizes.
     @cvalue("sizeof(struct pollfd)")
     const POLLFD_SIZE: usize = 8;
-    @cvalue("sizeof(struct timespec)")
-    const TIMESPEC_SIZE: usize = 16;
     @cvalue("sizeof(struct winsize)")
     const WINSIZE_SIZE: usize = 8;
     @cvalue("sizeof(struct addrinfo)")
@@ -116,7 +111,6 @@ extern "C" {
     @cvalue("sizeof(struct sockaddr_storage)")
     const STORAGE_SIZE: usize = 128;
 
-    fn poll(fds: *mut pollfd, count: usize, timeout: i32) -> i32;
     fn read(fd: i32, buffer: *mut void, count: usize) -> isize;
     fn write(fd: i32, buffer: *void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
@@ -126,7 +120,6 @@ extern "C" {
     fn open(path: *CChar, flags: i32, ...) -> i32;
     fn realpath(path: *CChar, into: *mut CChar) -> *mut CChar;
     fn free(pointer: *mut void);
-    fn clock_gettime(clock: i32, into: *mut timespec) -> i32;
     @cname("_exit")
     fn leave(status: i32);
     fn socket(family: i32, kind: i32, protocol: i32) -> i32;
@@ -156,7 +149,6 @@ extern "C" {
     fn getpwnam(name: *CChar) -> *mut passwd;
     fn getpwuid(id: u32) -> *mut passwd;
     fn getgrgid(id: u32) -> *mut group;
-    fn umask(mask: u32) -> u32;
     fn geteuid() -> u32;
     fn setgid(id: u32) -> i32;
     fn setuid(id: u32) -> i32;
@@ -176,10 +168,30 @@ extern "C" {
     fn ioctl(fd: i32, request: usize, ...) -> i32;
 }
 
-@cfg("target.linux")
+// `c/system.c`: calls whose C types differ between the systems, and what only macOS has.
 extern "C" {
-    fn initgroups(user: *CChar, group: u32) -> i32;
-    fn getgrouplist(user: *CChar, group: u32, into: *mut u32, count: *mut i32) -> i32;
+    fn ceessh_poll(entries: *mut void, count: usize, timeout: i32) -> i32;
+    fn ceessh_monotonic(seconds: *mut i64, nanoseconds: *mut i64) -> i32;
+    fn ceessh_umask(mask: u32) -> u32;
+    fn ceessh_initgroups(user: *CChar, group: u32) -> i32;
+    fn ceessh_getgrouplist(user: *CChar, group: u32, into: *mut u32, count: *mut i32) -> i32;
+    fn ceessh_setgroup(group: u32) -> i32;
+    fn ceessh_name_session(user: *CChar) -> i32;
+    fn ceessh_check_password(user: *CChar, password: *CChar, host: *CChar) -> i32;
+    fn ceessh_check_account(user: *CChar, host: *CChar) -> i32;
+    fn ceessh_confine_ready();
+    fn ceessh_confine() -> i32;
+    /// Writes 26 bytes at most.
+    fn ceessh_time_text(seconds: i64, into: *mut CChar);
+}
+
+/// Linux, or macOS: the two lay some structs out otherwise, and on macOS it is PAM that judges passwords and accounts,
+/// for there is no password file.
+fn onLinux() -> bool {
+    if (cfg("target.linux")) {
+        return true;
+    }
+    return false;
 }
 
 /// `struct pollfd`, which CeeSafe cannot make from the header's.
@@ -199,18 +211,11 @@ struct WindowSize {
     height: u16;
 }
 
-/// `struct timespec`.
-@repr(C)
-struct ClockTime {
-    seconds: i64;
-    nanoseconds: i64;
-}
-
 /// Waits until one of `entries` is ready, or `timeout` milliseconds; forever when it is -1.
 /// Safety: `PollEntry` has `struct pollfd`'s layout, and the pointer and count are the vector's.
 fn waitFor(entries: borrow mut Vector<PollEntry>, timeout: i32) {
     let n = entries.length;
-    unsafe { poll(entries.viewMut().ptr as *mut pollfd, n, timeout); }
+    unsafe { ceessh_poll(entries.viewMut().ptr as *mut void, n, timeout); }
 }
 
 /// A descriptor this program owns, closed when it goes.
@@ -367,11 +372,12 @@ unsafe fn control(fd: i32, request: usize, argument: *mut void) -> i32 {
 }
 
 /// Milliseconds of a clock that only goes forward.
-/// Safety: the kernel fills the struct.
+/// Safety: the call fills the two numbers.
 fn monotonicMillis() -> u64 {
-    var t = ClockTime { seconds: 0, nanoseconds: 0 };
-    unsafe { clock_gettime(CLOCK_MONOTONIC, borrow mut t as *mut ClockTime as *mut timespec); }
-    return truncate<u64>(t.seconds) * 1000 + truncate<u64>(t.nanoseconds) / 1000000;
+    var seconds: i64 = 0;
+    var nanoseconds: i64 = 0;
+    unsafe { ceessh_monotonic(borrow mut seconds as *mut i64, borrow mut nanoseconds as *mut i64); }
+    return truncate<u64>(seconds) * 1000 + truncate<u64>(nanoseconds) / 1000000;
 }
 
 /// Seconds since 1970.

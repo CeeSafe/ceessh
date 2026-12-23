@@ -58,8 +58,12 @@ fn main() {
     // it has their rights alone.
     openLog();
     let inside = Environment.variable("CEESSHD_LOG").isSome();
+    if (!inside) { keepInherited(); }
     if (inside && mode == "-N") {
         runNetwork();
+    }
+    if (inside && mode == "-R") {
+        runReach();
     }
     let part = inside && (mode == "-M" || mode == "-U");
     var o = readArguments(if (part) 2 else 1);
@@ -67,7 +71,7 @@ fn main() {
     if (inside && mode == "-U") {
         runUser(o.source);
     }
-    let config = match (Config.from(o.source, null)) {
+    let config = match (configFor(o.source, null)) {
         Ok(c) => c,
         Err(e) => { die(e.text().view()); }
     };
@@ -266,7 +270,7 @@ fn showConfig(o: borrow Options, config: borrow Config) {
             }
         }
     }
-    match (Config.from(o.source, Some(borrow peer))) {
+    match (configFor(o.source, Some(borrow peer))) {
         Ok(c) => { Console.write(c.show()); }
         Err(e) => { die(e.text().view()); }
     }
@@ -313,6 +317,12 @@ fn serveOnce(options: Options, config: Config) -> never {
             Process.exit(serveConnection(o.source, config, keys, Fd.own(n), null, Fd { n: -1 }, o.passed));
         }
     }
+}
+
+/// What whoever started this program had open stays here: no process of a connection, and so no user, gets it.
+/// Safety: a flag of a descriptor is set, and a number that is none is refused.
+fn keepInherited() {
+    for (n in 3i32..65536) { unsafe { fcntl(n, F_SETFD, FD_CLOEXEC); } }
 }
 
 /// Leaves the terminal: goes on in a process of its own, in the root directory, with nothing on its streams but the log.

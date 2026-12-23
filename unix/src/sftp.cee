@@ -46,7 +46,7 @@ fn serveSftpWith(options: StringView, inside: bool) -> never {
             }
             "-u" => {
                 let mask = value.parseIntRadix<u32>(8) ?? { die("-u needs an octal number"); };
-                unsafe { umask(mask & 0o777); }
+                unsafe { ceessh_umask(mask & 0o777); }
             }
             "-f" => { facility = facilityOf(value) ?? { usage(); }; }
             "-l" => { level = logLevel(value) ?? { usage(); }; }

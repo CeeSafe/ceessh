@@ -1,0 +1,14 @@
+ceessh is installed. Its icon in the menu bar shows whether the SSH server runs, and starts and stops it.
+
+If Remote Login is on, OpenSSH's server has port 22 and keeps it. To put ceessh in its place, with its configuration:
+
+    sudo /opt/ceessh/ceesshctl replace
+
+and to go back:
+
+    sudo /opt/ceessh/ceesshctl restore
+
+macOS keeps some folders (Documents, Desktop, Downloads and others) from programs: for these over SSH, add
+/opt/ceessh/ceesshd to Full Disk Access in System Settings, under Privacy & Security.
+
+To remove ceessh: sudo /opt/ceessh/ceesshctl uninstall
