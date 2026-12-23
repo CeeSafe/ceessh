@@ -32,7 +32,7 @@ is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\Prog
 - **The icon** runs without an administrator's rights. The Windows installer gives the user who installs the rights to
   start and stop this one service; the macOS one lets that user run `ceesshctl start` and `ceesshctl stop` as root
   without a password, and nothing else. Quit leaves the server as it is.
-- **Windows' server** must be made from C that Windows' own ceesafec writes (CEESAFE_GAPS.md, 7).
+- **Windows' server** can be made on Linux or macOS (`tools/windows.sh`), with ceesafec 0.95.121 or later.
 - **Signing.** `SIGN_APP`, `SIGN_PKG` and `NOTARIZE=1` are for `macos/pkg.sh`. The Windows and Linux packages are not
   signed.
 

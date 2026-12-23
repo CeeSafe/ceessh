@@ -36,7 +36,8 @@ unix/out/ceesshd -D -e -f /tmp/ceesshd.conf     # -D stays in the foreground, -e
 ## Windows
 
 ```sh
-CEESAFEC_EXE=…/ceesafec.exe tools/windows.sh                    # out/ceesshd.exe, on Linux with MinGW-w64 and Wine
+tools/windows.sh                                                # out/ceesshd.exe, on Linux or macOS with MinGW-w64
+CC="zig cc -target x86_64-windows-gnu" tools/windows.sh         # the same with zig
 python3 -I tools/windows_check.py --server out/ceesshd.exe …    # OpenSSH's client against it, on Windows or Wine
 ```
 

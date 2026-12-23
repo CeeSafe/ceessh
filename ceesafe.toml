@@ -2,7 +2,7 @@
 name = "ceessh"
 version = "0.1.1"
 kind = "library"
-ceesafec = ">=0.95.120"
+ceesafec = ">=0.95.121"
 # One connection is one process (docs/PLAN.md §3), so running out of memory ends that connection and no other.
 out-of-memory = "panic"
 tests = ["tests"]
