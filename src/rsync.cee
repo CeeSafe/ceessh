@@ -88,6 +88,9 @@ const ITEM_TRANSFER: u32 = 0x8000;
 const RSYNC_CHUNK: usize = 256 * 1024;
 const RSYNC_ANSWERS: usize = 64 * 1024;
 const RSYNC_LONGEST_RULE: usize = 8192;
+/// The most bytes of all rules, and the most users and groups that are named.
+const RSYNC_MOST_RULES: usize = 1024 * 1024;
+const RSYNC_MOST_NUMBERS: usize = 200000;
 
 /// What there was of a file's bytes.
 enum RsyncData {
@@ -193,6 +196,9 @@ public struct RsyncReceiver<F: RsyncFiles> {
     rules: RsyncRules;
     list: RsyncList;
     /// The numbers here of the client's users and groups.
+    /// The bytes of the rules so far, and how many users and groups have come.
+    ruled: usize;
+    numbered: usize;
     users: HashMap<u32, u32>;
     groups: HashMap<u32, u32>;
     /// The client could not read all that it was to send.
@@ -265,6 +271,8 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             step: RsyncStep.Version,
             rules: rules,
             list: RsyncList.create(),
+            ruled: 0,
+            numbered: 0,
             users: HashMap<u32, u32>.create(),
             groups: HashMap<u32, u32>.create(),
             incomplete: false,
@@ -506,6 +514,10 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             this.step = RsyncStep.List;
             return Ok(true);
         }
+        this.ruled += n;
+        if (this.ruled > RSYNC_MOST_RULES) {
+            return Err(this.stop(1, "there are too many filter rules"));
+        }
         match (this.rules.add(text.view())) {
             Ok => { return Ok(true); }
             Err(why) => {
@@ -531,6 +543,11 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                     return Ok(true);
                 }
                 RsyncRead.More => { return Ok(false); }
+                RsyncRead.Full => {
+                    return Err(
+                        this.stop(RSYNC_BAD_IO, "there are too many files for one transfer: send fewer at a time"),
+                    );
+                }
                 RsyncRead.Wrong(why) => { return Err(this.broken(why.view())); }
             }
         }
@@ -552,6 +569,10 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         let name = r.take(n);
         if (r.short) {
             return Ok(false);
+        }
+        this.numbered += 1;
+        if (this.numbered > RSYNC_MOST_NUMBERS) {
+            return Err(this.broken("it names too many users and groups"));
         }
         let ours = if (user) this.files.userNumber(name) else this.files.groupNumber(name);
         this.at += r.at;

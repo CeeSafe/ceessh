@@ -98,11 +98,17 @@ enum RsyncRead {
     Entry(usize),
     End(usize),
     More,
+    /// The list is longer than this server takes.
+    Full,
     Wrong(String),
 }
 
 /// The longest name that is taken; no system here has a longer path.
 const LONGEST_NAME: usize = 4096;
+
+/// The most files of one transfer, and the most bytes of their names, so that a client cannot fill the memory.
+const MOST_FILES: usize = 10000000;
+const MOST_NAMES: usize = 1024 * 1024 * 1024;
 
 impl RsyncList {
     public fn create() -> RsyncList => RsyncList {
@@ -140,6 +146,9 @@ impl RsyncList {
         }
         if (flags == 0) {
             return RsyncRead.End(1);
+        }
+        if (this.entries.length >= MOST_FILES || this.text.length >= MOST_NAMES) {
+            return RsyncRead.Full;
         }
         if ((flags & 0x04) != 0) { flags = flags | ((r.byte() as u32) << 8); }
         let shared: usize = if ((flags & 0x20) != 0) r.byte() as usize else 0;

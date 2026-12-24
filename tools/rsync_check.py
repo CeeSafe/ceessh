@@ -142,7 +142,7 @@ def tree(folder, times=True, folder_times=True, modes=True):
                 data = hashlib.sha256(f.read()).hexdigest()[:12] + f" {s.st_size}"
         else:
             data = os.readlink(path) if stat.S_ISLNK(s.st_mode) else None
-        out[name] = (kind, mode, when, s.st_gid, data)
+        out[name] = (kind, mode, when, (s.st_uid, s.st_gid), data)
         if stat.S_ISDIR(s.st_mode):
             for n in sorted(os.listdir(path)):
                 add(path + b"/" + n, name + b"/" + n)
@@ -160,6 +160,9 @@ def differences(a, b):
 
 NAMES = ["a", "b", "c", "A b", "a.b", "a-b", "a0", "C2", ".x", "-n", "it's", 'q"q', "do$l", "[1]", "st*r", "ä", "日本", "x\\y", "keep", "z.o", "tab\tx",
          "new\nline", "~", "#h", "x" * 200]
+if sys.platform == "linux":
+    # Names that are one on macOS, and one that is not text.
+    NAMES += ["B", "X\\Y", os.fsdecode(b"\xffodd")]
 
 
 def make_tree(r, folder, depth=0):
@@ -180,6 +183,12 @@ def make_one(r, path, depth):
     else:
         size = r.choice([0, 1, 5, 699, 700, 701, 1400, 5000, 40_000, 300_000, 600_000])
         write(path, data_of(r, size), r.choice([0o644, 0o644, 0o600, 0o755, 0o444, 0o4755]), 1_500_000_000 + r.randint(0, 3))
+    if os.geteuid() == 0 and r.random() < 0.4:
+        # 4321 is nobody's number.
+        when = os.lstat(path)
+        os.chown(path, r.choice([0, 1, 4321]), r.choice([0, 2, 4321]), follow_symlinks=False)
+        if not path.is_symlink():
+            path.chmod(stat.S_IMODE(when.st_mode))
 
 
 def data_of(r, size):
@@ -267,7 +276,7 @@ def listing(output, options):
     """The client's lines, but for those that say when and how much; a folder's order against its files' deletions is free."""
     # Control characters in the server's own messages.
     output = output.replace(b"new\nline", b"new?line").replace(rb"new\#012line", b"new?line")
-    output = re.sub(rb"(skipping non-regular file)(.*)", lambda m: m[1] + m[2].replace(b"\t", b"?"), output)
+    output = re.sub(rb"(skipping non-regular file)(.*)", lambda m: m[1] + re.sub(rb"\\#\d{3}|[^ -~]", b"?", m[2]), output)
     # A folder's time, which deletions in it change before or after rsync looks.
     output = re.sub(rb"(?m)^\.d\.\.t", b".d...", output)
     lines = output.decode("utf-8", "replace").split("\n")
@@ -337,6 +346,11 @@ def random_folders(bed, args):
                 if b"" in t and sources[0] == source:
                     # The target itself was not sent.
                     t[b""] = t[b""][:2]
+            if "-a" not in options and "-p" not in options:
+                # A folder made in a set-group-ID one is one too on Linux; rsync loses that for those that are read-only.
+                for n in set(a) & set(b):
+                    if a[n][0] == b[n][0] == stat.S_IFDIR and a[n][1] == b[n][1] | 0o2000:
+                        b[n] = b[n][:1] + (a[n][1],) + b[n][2:]
             if a != b or got.returncode != want.returncode:
                 wrong.append(f"{what}\n{differences(a, b)}\nceessh {got.returncode} {got.stderr.decode()}\nrsync {want.returncode} {want.stderr.decode()}\nin {top}")
                 continue
@@ -398,8 +412,9 @@ def random_rules(bed, args):
         got = bed.send(client, ["-r", "--delete", *rules], [f"{source}/"], one, ok=None)
         want = bed.send(client, ["-r", "--delete", *source_rules], [f"{source}/"], two, ok=None, reference=True)
         a, b = (tree(p, times=False, modes=False) for p in (one, two))
-        if b"Unknown filter rule" in want.stderr and got.returncode and not set(b) - set(a):
-            # rsync ends at such a rule in a file; here the deleting does.
+        ruled = {os.fsencode(p.name) for p in two.iterdir() if (p / ".rules").exists()}
+        if b"Unknown filter rule" in want.stderr and got.returncode and not any(p.split(b"/")[1] in ruled for p in set(b) - set(a)):
+            # rsync ends at such a rule in a file; here the deleting does, with that folder and all others that have one whole.
             remove(top)
             continue
         if a != b or got.returncode != want.returncode:
@@ -703,6 +718,25 @@ def broken_connections(bed, args):
 
 
 @check
+def lists_without_end(bed, args):
+    """Rules, users and files that would fill the memory."""
+    same_name = struct.pack("<BBBiIi", 0x20, 1, 0, 0, 1, 0o100644)
+    for what, options, data in (
+        ("too many filter rules", "-r --delete", (struct.pack("<i", 8002) + b"- " + b"x" * 8000) * 200),
+        ("too many users", "-ro", Raw.entry(".", mode=0o040755, flags=1) + bytes(5) + struct.pack("<iB", 5, 4) * 1 + b"none" + (struct.pack("<iB", 7, 4) + b"root") * 200_001),
+        ("too many files", "-r", Raw.entry("x") + same_name * 10_000_001),
+    ):
+        t = bed.folder("t")
+        c = Raw(bed, options, t)
+        try:
+            c.send(data)
+        except OSError:
+            pass
+        status, said = c.end()
+        assert status and what.encode() in said and not names_in(t), (what, status, said)
+
+
+@check
 def versions(bed, args):
     t = bed.folder("t")
     c = Raw(bed, "-r", t, version=28)
@@ -813,6 +847,8 @@ def targets(bed, args):
 @check
 def errors_while_files_come(bed, args):
     """What goes wrong is told, and the rest arrives, also with a client that stops to listen."""
+    if sys.platform != "darwin":
+        raise Skip("needs macOS's chflags")
     s, t = bed.folder("s"), bed.folder("t")
     r = random.Random(3)
     for n in range(40):
@@ -823,8 +859,7 @@ def errors_while_files_come(bed, args):
             remove(p) if p not in locked else run(["chflags", "nouchg", str(p)])
         for p in locked:
             write(p, b"old")
-            if run(["chflags", "uchg", str(p)], ok=None).returncode:
-                raise Skip("needs macOS's chflags")
+            run(["chflags", "uchg", str(p)])
         try:
             got = bed.send(client, ["-a"], [f"{s}/"], t, ok=None)
         finally:
