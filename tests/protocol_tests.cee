@@ -342,12 +342,165 @@ fn damagedMessages() -> Result<void, TestFailure> {
             match (s.message(m.view())) {
                 Ok(Some(Event.OpenSession(id))) => { s.accept(id)!; }
                 Ok(Some(Event.Request(id, _))) => { s.answerRequest(id, true)!; }
-                Ok(Some(Event.Data(id, d))) => { s.consumed(id, d.length)!; }
+                Ok(Some(Event.Data(id, d))) => { s.consumed(id, d.length, 1)!; }
                 Ok(_) => {}
                 Err(_) => { break; }
             }
         }
     }
+    return Ok();
+}
+
+/// A queue gives back what was put in, in order, whatever the pieces, and does not keep what was taken.
+@test
+fn queues() -> Result<void, TestFailure> {
+    var noise = Noise { state: 2862933555777941757 };
+    var q = Queue.create();
+    var put: usize = 0;
+    var taken: usize = 0;
+    for (round in 0..20000) {
+        var piece = Vector<u8>.create();
+        for (i in 0..noise.below(50)) { piece.push(truncate<u8>((put + i) % 251)); }
+        q.add(piece.view());
+        put += piece.length;
+        let n = noise.below(q.length().min(60) + 1);
+        for (b in q.view()[..n]) {
+            Check.isTrue(b as usize == taken % 251, "the order")?;
+            taken += 1;
+        }
+        q.take(n);
+        Check.isTrue(q.length() == put - taken, "the length")?;
+        Check.isTrue(q.bytes.length <= 2 * q.length(), "what is kept")?;
+    }
+    q.take(q.length());
+    Check.isTrue(q.length() == 0 && q.bytes.length == 0, "emptied")?;
+    q.add("abc".bytes());
+    q.take(1);
+    Check.equalBytes("bc".bytes(), q.view())?;
+    q.clear();
+    Check.isTrue(q.length() == 0 && q.gone == 0, "cleared")?;
+    return Ok();
+}
+
+/// A server whose client has logged in and opened `count` sessions.
+fn withSessions(count: u32) -> Server {
+    var a = Algorithms.defaults();
+    a.hostKeys.push(String.from("ssh-ed25519"));
+    var s = Server.create(a, "test", Limits { authTries: 6, channels: 100 })!;
+    s.phase = AuthPhase.Done;
+    for (i in 0..count) {
+        match (s.message(hexBytes("5a0000000773657373696f6e000000050020000000008000").view())!) {
+            Some(Event.OpenSession(id)) => { s.accept(id)!; }
+            _ => { panic("a session"); }
+        }
+    }
+    return s;
+}
+
+/// One data message of 32 KB from the client; the error, if any.
+fn dataFor(s: borrow mut Server, id: u32) -> SshError? {
+    var m = Vector<u8>.create();
+    m.push(MSG_CHANNEL_DATA);
+    m.pushBE(id);
+    m.pushBE(MAX_DATA);
+    m.resize(9 + MAX_DATA as usize, 0);
+    return match (s.message(m.view())) { Ok(_) => null, Err(e) => Some(e) };
+}
+
+/// How much the client can send that nobody uses before it is refused.
+fn unread(s: borrow mut Server, id: u32) -> usize {
+    var sent: usize = 0;
+    while (sent < 1 << 30 && dataFor(mut s, id).isNull()) { sent += MAX_DATA as usize; }
+    return sent;
+}
+
+/// An upload of `count` bytes over a link that takes `trip` milliseconds there and back and carries `speed` bytes in one,
+/// from `now` on. The client sends as much as it may, and the program uses it at once. When it ends.
+fn upload(s: borrow mut Server, id: u32, count: usize, trip: u64, speed: usize, now: u64) -> u64 {
+    var clock = now;
+    var left = count;
+    var line: usize = 0;
+    // What each millisecond has allowed the client to send, until it knows.
+    var allowed = Vector<usize>.create();
+    allowed.resize(trip as usize + 1, 0);
+    var may = s.channel(id)!.ourWindow as usize;
+    var known = may;
+    var at: usize = 0;
+    while (left > 0) {
+        clock += 1;
+        line = (line + speed).min(speed + MAX_DATA as usize);
+        at = (at + 1) % allowed.length;
+        may += allowed[at];
+        allowed[at] = 0;
+        while (left > 0 && line >= MAX_DATA as usize && may >= MAX_DATA as usize) {
+            Check.isTrue(dataFor(mut s, id).isNull(), "the server takes what it allowed")!;
+            s.consumed(id, MAX_DATA as usize, clock)!;
+            known -= MAX_DATA as usize;
+            may -= MAX_DATA as usize;
+            line -= MAX_DATA as usize;
+            left = left.saturatingSub(MAX_DATA as usize);
+            let open = s.channel(id)!.ourWindow as usize;
+            allowed[at] += open - known;
+            known = open;
+        }
+    }
+    return clock;
+}
+
+/// The window grows when it is what holds the client back, as far as that helps, and never beyond 16 MB.
+@test
+fn windowsGrow() -> Result<void, TestFailure> {
+    let mb: usize = 1024 * 1024;
+    var new = withSessions(1);
+    Check.isTrue(unread(mut new, 0) == 2 * mb, "a new channel's window")?;
+    // Far away on a fast line.
+    var far = withSessions(1);
+    let took = upload(mut far, 0, 200 * mb, 100, mb, 1);
+    Check.isTrue(far.channel(0)!.whole == MOST_WINDOW, "far away")?;
+    Check.isTrue(took < 4000, "and four times as fast as 2 MB in each 100 ms")?;
+    Check.isTrue(unread(mut far, 0) <= 16 * mb, "the most that it can leave in memory")?;
+    // Far away on a line of 30 MB a second: 3 MB are on their way at most.
+    var slow = withSessions(1);
+    let _ = upload(mut slow, 0, 200 * mb, 100, 30 * 1024, 1);
+    Check.isTrue(slow.channel(0)!.whole <= 2 * 4 * 1024 * 1024, "as much as the line holds, and one more")?;
+    // Near: the window is not what holds it back.
+    var near = withSessions(1);
+    let _ = upload(mut near, 0, 200 * mb, 1, 150 * 1024, 1);
+    Check.isTrue(near.channel(0)!.whole == WINDOW, "near")?;
+    return Ok();
+}
+
+/// A program that is slower than the link leaves the window as it is, however long that takes.
+@test
+fn slowProgramsKeepTheirWindow() -> Result<void, TestFailure> {
+    var s = withSessions(1);
+    while (s.channel(0)!.ourWindow > MAX_DATA) { Check.isTrue(dataFor(mut s, 0).isNull(), "filled")?; }
+    for (i in 0u64..4000) {
+        s.consumed(0, MAX_DATA as usize, 1 + i * 5)!;
+        while (s.channel(0)!.ourWindow > MAX_DATA) { Check.isTrue(dataFor(mut s, 0).isNull(), "filled again")?; }
+    }
+    Check.isTrue(s.channel(0)!.whole == WINDOW, "the window")?;
+    return Ok();
+}
+
+/// However many channels are busy, they have at most 32 MB beyond the windows they start with, and one that closes makes
+/// room for another.
+@test
+fn windowsShareALimit() -> Result<void, TestFailure> {
+    let mb: usize = 1024 * 1024;
+    var s = withSessions(20);
+    for (id in 0u32..20) { let _ = upload(mut s, id, 60 * mb, 100, mb, 1); }
+    var growth: u32 = 0;
+    for (id in 0u32..20) { growth += s.channel(id)!.whole - WINDOW; }
+    Check.isTrue(growth <= MOST_GROWTH && growth > MOST_GROWTH / 2, "the growth of all")?;
+    for (id in 0u32..19) {
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_CLOSE);
+        m.pushBE(id);
+        let _ = s.message(m.view())!;
+    }
+    let _ = upload(mut s, 19, 200 * mb, 100, mb, 100000);
+    Check.isTrue(s.channel(19)!.whole == MOST_WINDOW, "the last one's window")?;
     return Ok();
 }
 

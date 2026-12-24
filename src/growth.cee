@@ -1,0 +1,58 @@
+// When a channel's window should grow.
+
+/// A window that goes by faster than this is not what holds the client back.
+const LINK_MILLIS: u64 = 25;
+/// A pause this long is the client's, not the link's.
+const PAUSE_MILLIS: u64 = 1000;
+/// How many windows are timed before one is found too small. The first after a change is always slower than the rest.
+const TIMED_WINDOWS: u32 = 3;
+
+/// Times how long the client takes to send a whole window. When the window is what holds it back, that is the link's round
+/// trip, however large the window is. When something else does, twice the window takes twice as long, and only costs memory
+/// and time.
+struct Growth {
+    /// The bytes of the window that is being timed, when it began, and when the last of them were used.
+    passed: usize;
+    since: u64;
+    last: u64;
+    /// How many have been timed at this size, the fastest of them, and the fastest at half the size.
+    timed: u32;
+    fastest: u64;
+    before: u64?;
+
+    fn create() -> Growth => Growth { passed: 0, since: 0, last: 0, timed: 0, fastest: 0, before: null };
+
+    /// Another `count` bytes of a window of `whole` have been used at `now`, in milliseconds. Whether twice the window
+    /// would be faster.
+    fn wanted(borrow mut this, count: usize, whole: usize, now: u64) -> bool {
+        if (this.last == 0 || now < this.last || now - this.last > PAUSE_MILLIS) {
+            this.passed = 0;
+            this.since = now;
+            this.last = now;
+            return false;
+        }
+        this.last = now;
+        this.passed += count;
+        if (this.passed < whole) {
+            return false;
+        }
+        let took = now - this.since;
+        this.passed = 0;
+        this.since = now;
+        this.fastest = if (this.timed == 0) took else this.fastest.min(took);
+        this.timed = this.timed.saturatingAdd(1);
+        if (this.timed < TIMED_WINDOWS || this.fastest < LINK_MILLIS) {
+            return false;
+        }
+        // The last time, did it take less than half as long again for twice as much?
+        return match (this.before) { Some(b) => this.fastest < b + b / 2, null => true };
+    }
+
+    /// The window has been doubled.
+    fn grown(borrow mut this) {
+        this.before = Some(this.fastest);
+        this.timed = 0;
+        this.passed = 0;
+        this.since = this.last;
+    }
+}

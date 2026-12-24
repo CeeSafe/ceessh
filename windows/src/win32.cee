@@ -90,6 +90,10 @@ extern "C" {
     fn GetCurrentProcessId() -> CULong;
     fn GetCurrentProcess() -> *mut void;
     fn GetTickCount64() -> u64;
+    @ctype("LARGE_INTEGER")
+    struct LARGE_INTEGER;
+    fn QueryPerformanceCounter(count: *mut LARGE_INTEGER) -> i32;
+    fn QueryPerformanceFrequency(count: *mut LARGE_INTEGER) -> i32;
     fn GetStdHandle(which: CULong) -> *mut void;
     fn SetStdHandle(which: CULong, handle: *mut void) -> i32;
     fn SetHandleInformation(handle: *mut void, mask: CULong, flags: CULong) -> i32;
@@ -284,6 +288,21 @@ unsafe fn textAt(p: *u16) -> String {
 /// Milliseconds of a clock that only goes forward.
 /// Safety: it takes nothing and cannot fail.
 fn ticks() -> u64 => unsafe { GetTickCount64() };
+
+/// The same with another start, and good to a millisecond: `ticks` goes on by about 16 at a time.
+/// Safety: each number is a LARGE_INTEGER, which is one of 64 bits, and the system sets it.
+fn preciseMillis() -> u64 {
+    var count: i64 = 0;
+    var second: i64 = 0;
+    unsafe {
+        QueryPerformanceCounter(borrow mut count as *mut i64 as *mut LARGE_INTEGER);
+        QueryPerformanceFrequency(borrow mut second as *mut i64 as *mut LARGE_INTEGER);
+    }
+    if (second <= 0) {
+        return ticks();
+    }
+    return truncate<u64>(count / second * 1000 + count % second * 1000 / second);
+}
 
 /// Safety: as `ticks`.
 fn lastError() -> u32 => low(unsafe { GetLastError() });

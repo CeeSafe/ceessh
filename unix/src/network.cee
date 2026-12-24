@@ -18,7 +18,7 @@ struct Session {
     output: Fd;
     errors: Fd;
     /// Input kept for a program that is not reading; the channel's window bounds it.
-    pending: Vector<u8>;
+    pending: Queue;
     inputDone: bool;
     reported: bool;
 
@@ -29,7 +29,7 @@ struct Session {
         input: Fd { n: -1 },
         output: Fd { n: -1 },
         errors: Fd { n: -1 },
-        pending: Vector<u8>.create(),
+        pending: Queue.create(),
         inputDone: false,
         reported: false,
     };
@@ -43,7 +43,7 @@ struct Forward {
     /// Closed until the place is reached, or the client takes the channel.
     socket: Fd;
     open: bool;
-    pending: Vector<u8>;
+    pending: Queue;
     /// The client sends no more; and we have said so to the other side.
     inputDone: bool;
     shut: bool;
@@ -55,7 +55,7 @@ struct Forward {
     fn create() -> Forward => Forward {
         socket: Fd { n: -1 },
         open: false,
-        pending: Vector<u8>.create(),
+        pending: Queue.create(),
         inputDone: false,
         shut: false,
         outputDone: false,
@@ -68,10 +68,8 @@ impl Forward {
     fn drain(borrow mut this) -> bool {
         match (this.socket.write(this.pending.view())) {
             Transfer.Moved(n) => {
-                let left = this.pending.length - n;
-                this.pending.copyWithin(n, 0, left);
-                this.pending.truncate(left);
-                return left == 0;
+                this.pending.take(n);
+                return this.pending.length() == 0;
             }
             Transfer.Later => { return false; }
             Transfer.Failed => { return true; }
@@ -428,13 +426,13 @@ impl Connection {
         let s = this.sessions[i].asBorrow() ?? { return; };
         if (s.terminal) {
             var want: u32 = if (room) truncate<u32>(POLLIN) else 0;
-            if (s.pending.length > 0) { want = want | truncate<u32>(POLLOUT); }
+            if (s.pending.length() > 0) { want = want | truncate<u32>(POLLOUT); }
             if (want != 0 && s.input.isOpen()) {
                 polls.push(PollEntry { fd: s.input.n, events: truncate<i16>(truncate<i32>(want)), ready: 0 });
             }
             return;
         }
-        if (s.pending.length > 0 && s.input.isOpen()) {
+        if (s.pending.length() > 0 && s.input.isOpen()) {
             polls.push(PollEntry { fd: s.input.n, events: truncate<i16>(POLLOUT), ready: 0 });
         }
         if (room && s.output.isOpen()) {
@@ -528,7 +526,7 @@ impl Connection {
             return;
         }
         var want: u32 = if (room && !f.outputDone) truncate<u32>(POLLIN) else 0;
-        if (f.pending.length > 0) { want |= truncate<u32>(POLLOUT); }
+        if (f.pending.length() > 0) { want |= truncate<u32>(POLLOUT); }
         if (want != 0) {
             polls.push(PollEntry { fd: f.socket.n, events: truncate<i16>(truncate<i32>(want)), ready: 0 });
         }
@@ -542,27 +540,25 @@ impl Connection {
         if (!f.open || !f.socket.isOpen()) {
             return Ok();
         }
-        if (f.pending.length > 0) {
+        if (f.pending.length() > 0) {
             var used: usize = 0;
             if (f.shut) {
-                used = f.pending.length;
+                used = f.pending.length();
             } else {
                 match (f.socket.write(f.pending.view())) {
                     Transfer.Moved(n) => { used = n; }
                     Transfer.Later => {}
                     Transfer.Failed => {
                         // It takes no more: what comes is dropped.
-                        used = f.pending.length;
+                        used = f.pending.length();
                         f.shut = true;
                     }
                 }
             }
-            let left = f.pending.length - used;
-            f.pending.copyWithin(used, 0, left);
-            f.pending.truncate(left);
-            this.server.consumed(id, used)?;
+            f.pending.take(used);
+            this.server.consumed(id, used, monotonicMillis())?;
         }
-        if (f.inputDone && f.pending.length == 0 && !f.shut) {
+        if (f.inputDone && f.pending.length() == 0 && !f.shut) {
             unsafe { shutdown(f.socket.n, SHUT_WR); }
             f.shut = true;
         }
@@ -659,27 +655,25 @@ impl Connection {
             return Ok();
         }
         // The client's bytes, to the program.
-        if (s.pending.length > 0) {
+        if (s.pending.length() > 0) {
             var used: usize = 0;
             if (!s.input.isOpen()) {
-                used = s.pending.length;
+                used = s.pending.length();
             } else {
                 match (s.input.write(s.pending.view())) {
                     Transfer.Moved(n) => { used = n; }
                     Transfer.Later => {}
                     Transfer.Failed => {
                         // It reads no more: what comes is dropped.
-                        used = s.pending.length;
+                        used = s.pending.length();
                         if (!s.terminal) { s.input.shut(); }
                     }
                 }
             }
-            let left = s.pending.length - used;
-            s.pending.copyWithin(used, 0, left);
-            s.pending.truncate(left);
-            this.server.consumed(id, used)?;
+            s.pending.take(used);
+            this.server.consumed(id, used, monotonicMillis())?;
         }
-        if (s.inputDone && s.pending.length == 0 && !s.terminal) {
+        if (s.inputDone && s.pending.length() == 0 && !s.terminal) {
             s.input.shut();
         }
         // The program's bytes, to the client.
@@ -843,22 +837,22 @@ impl Connection {
                     match (this.forwards[id as usize].asBorrowMut()) {
                         Some(f) => {
                             if (f.tunnel == 0) {
-                                f.pending.extend(bytes.view());
+                                f.pending.add(bytes.view());
                                 return Ok();
                             }
                             // A packet goes in whole or is lost, as on any network.
                             let skip: usize = if (f.tunnel == 1) 4 else 0;
                             if (f.open && bytes.length > skip) { let _ = f.socket.write(bytes.view()[skip..]); }
-                            return this.server.consumed(id, bytes.length);
+                            return this.server.consumed(id, bytes.length, monotonicMillis());
                         }
                         null => {}
                     }
                 }
                 let s = this.sessions[id as usize].asBorrowMut() ?? { return Ok(); };
                 if (s.inputDone) {
-                    return this.server.consumed(id, bytes.length);
+                    return this.server.consumed(id, bytes.length, monotonicMillis());
                 }
-                s.pending.extend(bytes.view());
+                s.pending.add(bytes.view());
                 return Ok();
             }
             Event.Eof(id) => {
@@ -880,7 +874,7 @@ impl Connection {
             Event.Closed(id) => {
                 if ((id as usize) < this.forwards.length && this.forwards[id as usize].isSome()) {
                     let f = replace(mut this.forwards[id as usize], null) ?? { return Ok(); };
-                    if (f.socket.isOpen() && !f.shut && f.pending.length > 0) { this.leaving.push(f); }
+                    if (f.socket.isOpen() && !f.shut && f.pending.length() > 0) { this.leaving.push(f); }
                     return Ok();
                 }
                 this.sessions[id as usize] = null;

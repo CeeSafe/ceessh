@@ -26,8 +26,15 @@ const MSG_CHANNEL_FAILURE: u8 = 100;
 const MSG_PING: u8 = 192;
 const MSG_PONG: u8 = 193;
 
-/// What a client may have on its way to us in one channel, and the longest data message, as OpenSSH's.
+/// What a client may have on its way to us in a new channel, as OpenSSH's. Over a long link this is what limits an upload,
+/// so it grows, up to `MOST_WINDOW`, while that makes it faster (`Growth`). A program that then stops reading leaves at most a
+/// window in memory; `MOST_GROWTH` is what all of a connection's channels may have beyond `WINDOW` each.
 const WINDOW: u32 = 2 * 1024 * 1024;
+const MOST_WINDOW: u32 = 16 * 1024 * 1024;
+const MOST_GROWTH: u32 = 32 * 1024 * 1024;
+/// The client is told once so many bytes are used.
+const ADJUST_AFTER: u32 = 256 * 1024;
+/// The longest data message, as OpenSSH's.
 const MAX_DATA: u32 = 32 * 1024;
 
 /// Channels of every kind on one connection.
@@ -185,6 +192,9 @@ struct Channel {
     /// What the client may still send, and what the caller has used since the last window adjustment.
     ourWindow: u32;
     used: u32;
+    /// The whole window: `ourWindow`, `used`, and what the caller still holds.
+    whole: u32;
+    growth: Growth;
     accepted: bool;
     /// It is one of the client's sessions, which `MaxSessions` counts.
     session: bool;
@@ -207,6 +217,8 @@ enum AuthPhase {
 
 public struct Server {
     transport: Transport;
+    /// How much of the transport's output has been sent.
+    gone: usize;
     limits: Limits;
     phase: AuthPhase;
     user: String;
@@ -234,6 +246,7 @@ impl Server {
     public fn create(algorithms: Algorithms, software: StringView, limits: Limits) -> Result<Server, SshError> =>
         Ok(Server {
             transport: Transport.create(algorithms, software)?,
+            gone: 0,
             limits: limits,
             phase: AuthPhase.Before,
             user: String.create(),
@@ -256,14 +269,11 @@ impl Server {
     }
 
     /// The bytes to send to the client. Take off what was sent with `sent`.
-    public fn output(borrow this) -> Slice<u8> => this.transport.output.view();
+    public fn output(borrow this) -> Slice<u8> => this.transport.output[this.gone..];
 
     /// The first `count` bytes of `output` have been sent.
     public fn sent(borrow mut this, count: usize) {
-        let out = borrow mut this.transport.output;
-        let left = out.length - count;
-        out.copyWithin(count, 0, left);
-        out.truncate(left);
+        takeFront(mut this.transport.output, mut this.gone, count);
     }
 
     /// The client's identification line, once it has come.
@@ -772,6 +782,8 @@ impl Server {
             maxData: maxData,
             ourWindow: WINDOW,
             used: 0,
+            whole: WINDOW,
+            growth: Growth.create(),
             accepted: false,
             session: session,
             offered: offered,
@@ -949,15 +961,23 @@ impl Server {
             return Err(SshError.WindowExceeded);
         }
         c.ourWindow -= size;
-        this.consumed(id, size as usize)?;
+        this.free(id, size)?;
         return Ok(null);
     }
 
-    /// The caller has used `count` bytes of a channel's data, so the client may send as many more.
-    public fn consumed(borrow mut this, id: u32, count: usize) -> Result<void, SshError> {
+    /// The caller has used `count` bytes of a channel's data, so the client may send as many more. `now` is in milliseconds,
+    /// of any clock that only goes forward and is good to a few of them.
+    public fn consumed(borrow mut this, id: u32, count: usize, now: u64) -> Result<void, SshError> {
         let Ok(c) = this.channel(id) else { return Ok(); };
-        c.used += truncate<u32>(count);
-        if (c.used < WINDOW / 4 || c.eofSeen || c.closeSent) {
+        if (c.growth.wanted(count, c.whole as usize, now)) { this.grow(id, truncate<u32>(count)); }
+        return this.free(id, truncate<u32>(count));
+    }
+
+    /// Lets the client send `count` more bytes, and says so once they are enough.
+    fn free(borrow mut this, id: u32, count: u32) -> Result<void, SshError> {
+        let c = this.channel(id)?;
+        c.used += count;
+        if (c.used < ADJUST_AFTER || c.eofSeen || c.closeSent) {
             return Ok();
         }
         let more = c.used;
@@ -969,6 +989,22 @@ impl Server {
         m.pushBE(remote);
         m.pushBE(more);
         return this.transport.send(m);
+    }
+
+    /// Doubles a channel's window, unless much of it is held beyond the `count` bytes just used: then the program is slower
+    /// than the link, and a larger window would only fill memory.
+    fn grow(borrow mut this, id: u32, count: u32) {
+        var growth: u32 = 0;
+        for (other in this.channels.view()) {
+            match (borrow other) { Some(c) => { growth += c.whole - WINDOW; } null => {} }
+        }
+        let Ok(c) = this.channel(id) else { return; };
+        let held = c.whole - c.ourWindow - c.used - count;
+        if (c.whole < MOST_WINDOW && held <= c.whole / 2 && growth + c.whole <= MOST_GROWTH) {
+            c.used += c.whole;
+            c.whole *= 2;
+            c.growth.grown();
+        }
     }
 
     fn channelEof(borrow mut this, request: Reader) -> Result<Event?, SshError> {

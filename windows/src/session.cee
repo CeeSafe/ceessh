@@ -255,7 +255,7 @@ struct Session {
     input: Pipe?;
     output: Pipe?;
     errors: Pipe?;
-    pending: Vector<u8>;
+    pending: Queue;
     inputDone: bool;
     reported: bool;
 
@@ -276,7 +276,7 @@ struct Session {
         input: null,
         output: null,
         errors: null,
-        pending: Vector<u8>.create(),
+        pending: Queue.create(),
         inputDone: false,
         reported: false,
     };
@@ -299,7 +299,7 @@ struct Session {
         match (name) {
             "INT" => {
                 if (!this.isTerminal()) { return unsafe { TerminateJobObject(this.job.h, TERMINATED) } != 0; }
-                this.pending.push(3);
+                this.pending.add([3u8][..]);
                 return true;
             }
             "KILL" | "TERM" | "HUP" | "QUIT" | "ABRT" => {
