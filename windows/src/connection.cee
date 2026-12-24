@@ -540,6 +540,28 @@ impl Connection {
                 }
                 return Ok();
             }
+            Event.Unread(id) => {
+                let i = id as usize;
+                match (if (i < this.forwards.length) this.forwards[i].asBorrowMut() else null) {
+                    Some(f) => {
+                        f.outputDone = true;
+                        return this.server.eof(id);
+                    }
+                    null => {}
+                }
+                match (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) {
+                    Some(s) => {
+                        // The program finds its pipes closed, and most end at that. A terminal is read on: a program that
+                        // waits for it could not be interrupted.
+                        if (!s.isTerminal()) {
+                            s.output = null;
+                            s.errors = null;
+                        }
+                    }
+                    null => {}
+                }
+                return Ok();
+            }
             Event.Closed(id) => {
                 let i = id as usize;
                 this.pace.closed(ticks());

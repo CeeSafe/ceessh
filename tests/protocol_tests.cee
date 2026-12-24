@@ -504,6 +504,43 @@ fn windowsShareALimit() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// A client that reads no more is sent no more, whatever its window, and may still send.
+@test
+fn unreadChannels() -> Result<void, TestFailure> {
+    for (wanted in [false, true]) {
+        var s = withSessions(2);
+        s.transport.phase = KexPhase.Idle; // nothing is held back
+        s.send(0, "abc".bytes(), false)!;
+        Check.isTrue(s.room(0) == 0x200000 - 3, "the client's window")?;
+        var m = Vector<u8>.create();
+        m.push(MSG_CHANNEL_REQUEST);
+        m.pushBE(0u32);
+        Wire.string(mut m, "eow@openssh.com".bytes());
+        Wire.boolean(mut m, wanted);
+        let before = s.output().length;
+        match (s.message(m.view())!) {
+            Some(Event.Unread(id)) => { Check.isTrue(id == 0, "its channel")?; }
+            _ => { Check.isTrue(false, "the event")?; }
+        }
+        Check.isTrue((s.output().length > before) == wanted, "an answer if it wants one")?;
+        let after = s.output().length;
+        for (i in 0..200) {
+            let n = s.room(0);
+            Check.isTrue(n > 0, "a program is read on")?;
+            var data = Vector<u8>.create();
+            data.resize(n, 0);
+            s.send(0, data.view(), i % 2 == 1)!;
+        }
+        Check.isTrue(s.output().length == after, "nothing is sent")?;
+        Check.isTrue(dataFor(mut s, 0).isNull(), "the client still sends")?;
+        s.eof(0)!;
+        Check.isTrue(s.room(0) == 0, "no room after the end")?;
+        Check.isTrue(s.output().length > after, "the end is told")?;
+        Check.isTrue(s.room(1) == 0x200000, "the other channel is as it was")?;
+    }
+    return Ok();
+}
+
 /// Bytes before any key: the identification line and packets of noise with a plausible form.
 @test
 fn damagedStart() -> Result<void, TestFailure> {

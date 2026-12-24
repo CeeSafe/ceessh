@@ -871,6 +871,30 @@ impl Connection {
                 }
                 return Ok();
             }
+            Event.Unread(id) => {
+                let i = id as usize;
+                match (if (i < this.forwards.length) this.forwards[i].asBorrowMut() else null) {
+                    Some(f) => {
+                        // A tunnel's packets are only dropped.
+                        if (f.tunnel != 0) { return Ok(); }
+                        f.outputDone = true;
+                        return this.server.eof(id);
+                    }
+                    null => {}
+                }
+                match (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) {
+                    Some(s) => {
+                        // The program finds its pipes closed, and most end at that. A terminal is read on: a program that
+                        // waits for it could not be interrupted.
+                        if (!s.terminal) {
+                            s.output.shut();
+                            s.errors.shut();
+                        }
+                    }
+                    null => {}
+                }
+                return Ok();
+            }
             Event.Closed(id) => {
                 if ((id as usize) < this.forwards.length && this.forwards[id as usize].isSome()) {
                     let f = replace(mut this.forwards[id as usize], null) ?? { return Ok(); };
