@@ -19,6 +19,12 @@ With this line in the configuration, off by default, `rsync -a folder/ host:fold
 - **Speed:** as with a real rsync over the same connection: 1 GB in 5.4 s, 10,000 files of 4 KB in 3.5 s (rsync: 5.4
   and 3.3 s), on one Mac.
 
+- **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
+  `git-shell` as its shell, and a key or password to log in with, can upload once this line is there. A `Match` block
+  with `ForceCommand` prevents it.
+- **If the connection breaks,** the old file stays as it was. `--partial` keeps what has come under the file's name,
+  dated 1970 or before, so that the next run finishes it; `--inplace` leaves a damaged file dated the same way.
+
 Where it differs from rsync on purpose:
 
 | | rsync | ceessh |

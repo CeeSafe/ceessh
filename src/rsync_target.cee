@@ -236,18 +236,24 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         return flags;
     }
 
-    /// Gives the file at `path` the client's owner, and `permissions`; null leaves those it has.
+    /// Gives the file at `path` the client's owner, and `permissions`; null leaves those it has. If the file is held
+    /// open, another that has come to have its name is left alone.
     fn dress(borrow mut this, e: borrow RsyncEntry, path: Slice<u8>, permissions: u32?) -> bool {
-        let now = match (this.look(path)) {
-            Ok(Some(s)) => s,
-            _ => { return false; }
+        let look = match (borrow this.held) {
+            Some(file) => this.files.statusOf(file).ok(),
+            null => this.look(path).ok() ?? null,
         };
+        let now = look ?? { return false; };
         var good = true;
         let user = this.userOf(e);
         let group = this.groupOf(e);
         let changes = (user ?? now.user) != now.user || (group ?? now.group) != now.group;
         if (changes) {
-            match (this.files.setOwner(path, user, group)) {
+            let done = match (borrow this.held) {
+                Some(file) => this.files.setOwnerOf(file, path, user, group),
+                null => this.files.setOwner(path, user, group),
+            };
+            match (done) {
                 Ok => {}
                 Err(x) => {
                     this.failure("set the owner of", path, x);
@@ -256,10 +262,16 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             }
         }
         match (permissions) {
-            Some(p) => {
+            Some(wanted) => {
+                // A program that runs as its owner must not do so as another than the client's.
+                let p = if (good) wanted else wanted & 0o1777;
                 // A new owner takes away some bits.
                 if (p != now.permissions || changes) {
-                    match (this.files.setPermissions(path, p)) {
+                    let done = match (borrow this.held) {
+                        Some(file) => this.files.setPermissionsOf(file, path, p),
+                        null => this.files.setPermissions(path, p),
+                    };
+                    match (done) {
                         Ok => {}
                         Err(x) => {
                             this.failure("set the permissions of", path, x);
@@ -746,10 +758,40 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         if (!this.options.inPlace) { let _ = this.files.remove(f.written.view()); }
     }
 
+    /// The permissions for a file whose bytes have come.
+    fn permissionsFor(borrow this, f: borrow RsyncIncoming<F>) -> u32 {
+        let e = this.list.entries[f.asked.index];
+        return if (this.options.permissions) e.permissions else f.old ?? (e.permissions & 0o777 & ~this.files.mask());
+    }
+
+    /// Dates a file that is not whole so that no next run takes it for the client's: older than `-u` minds, and never
+    /// the client's own time.
+    fn dateBefore(borrow this, f: borrow RsyncIncoming<F>) -> bool {
+        let e = this.list.entries[f.asked.index];
+        let seconds: i64 = if (e.modified > this.options.window as i64 + 1) 0 else -86400;
+        return match (f.file.asBorrow()) {
+            Some(file) => this.files.setModifiedOf(file, seconds).isOk(),
+            null => false,
+        };
+    }
+
+    /// Leaves a file that `--inplace` has changed and not finished so that the next run sees it.
+    fn spoil(borrow this, f: borrow RsyncIncoming<F>) {
+        if (f.size > 0 || f.old.isNull()) { let _ = this.dateBefore(f); }
+        match (f.file.asBorrow()) {
+            Some(file) => { let _ = this.files.setPermissionsOf(file, f.path.view(), this.permissionsFor(f) & 0o1777); }
+            null => {}
+        }
+    }
+
     /// The connection ended within a file. `--partial` keeps it, unless that would replace a file that has more.
     fn keepPartial(borrow mut this, f: borrow mut RsyncIncoming<F>) {
         this.flush(mut f);
-        if (f.file.isNull() || this.options.inPlace) {
+        if (f.file.isNull()) {
+            return;
+        }
+        if (this.options.inPlace) {
+            this.spoil(f);
             return;
         }
         if (this.options.partial && f.size > 0) {
@@ -757,10 +799,18 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                 Ok(s) => s.kind is FileKind.File && s.size <= f.size,
                 Err(e) => e is IoError.NotFound,
             };
-            // The oldest time there is: neither the next run nor `-u` takes it for the whole file.
-            if (better && this.files.setModified(f.written.view(), 0).isOk() &&
-                this.files.rename(f.written.view(), f.path.view()).isOk()) {
-                return;
+            if (better && this.dateBefore(f)) {
+                // The next run takes these for those that the file had.
+                match (f.file.asBorrow()) {
+                    Some(file) => {
+                        let p = this.permissionsFor(f) & 0o1777;
+                        let _ = this.files.setPermissionsOf(file, f.written.view(), p);
+                    }
+                    null => {}
+                }
+                if (this.files.rename(f.written.view(), f.path.view()).isOk()) {
+                    return;
+                }
             }
         }
         this.discard(mut f);
@@ -775,6 +825,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             return;
         }
         if (!right) {
+            if (this.options.inPlace) { if (f.asked.again) { this.spoil(f); } else { let _ = this.dateBefore(f); } }
             this.discard(mut f);
             if (!f.asked.again) {
                 this.again.push(i);
@@ -789,12 +840,17 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                 Err(x) => { this.failure("write", f.path.view(), x); }
             }
         }
-        f.file = null;
         f.basis = null;
-        let permissions = if (this.options.permissions) e.permissions
-            else f.old ?? (e.permissions & 0o777 & ~this.files.mask());
+        let permissions = this.permissionsFor(f);
+        this.held = replace(mut f.file, null);
         this.dress(e, f.written.view(), Some(permissions));
-        if (this.options.times) { this.date(f.written.view(), e.modified); }
+        if (this.options.times) {
+            match (this.files.setModifiedOf(this.held.asBorrow()!, e.modified)) {
+                Ok => {}
+                Err(x) => { this.failure("set the time of", f.path.view(), x); }
+            }
+        }
+        this.held = null;
         if (this.options.inPlace) {
             return;
         }

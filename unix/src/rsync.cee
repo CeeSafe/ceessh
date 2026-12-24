@@ -80,12 +80,19 @@ impl RsyncFiles for RsyncDisk {
         return Ok(out);
     }
 
-    fn open(borrow this, path: Slice<u8>) -> Result<File, IoError> =>
-        File.openWith(at(path), OpenOptions.of().read().noSymbolicLinks());
+    /// `openRegular` does not wait for a pipe's other end, but follows links: so what it opened has to be what the path
+    /// is without them.
+    fn open(borrow this, path: Slice<u8>) -> Result<File, IoError> {
+        let file = File.openRegular(at(path))?;
+        let here = this.status(path)?;
+        let there = this.statusOf(file)?;
+        return if (here.inode == there.inode && here.device == there.device) Ok(file) else Err(IoError.SymbolicLink);
+    }
 
     fn write(borrow this, path: Slice<u8>, fresh: bool, permissions: u32) -> Result<File, IoError> {
         let how = OpenOptions.of().write().noSymbolicLinks();
-        return File.openWith(at(path), if (fresh) how.create(permissions).exclusive() else how);
+        let file = File.openWith(at(path), if (fresh) how.create(permissions).exclusive() else how)?;
+        return if (this.statusOf(file)?.kind is FileKind.File) Ok(file) else Err(IoError.InvalidInput);
     }
 
     fn readAt(borrow this, file: borrow mut File, at: u64, into: SliceMut<u8>) -> Result<usize, IoError> =>
@@ -125,6 +132,17 @@ impl RsyncFiles for RsyncDisk {
         noLinks(),
     );
 
+    fn statusOf(borrow this, file: borrow File) -> Result<FileStatus, IoError> => file.status();
+
+    fn setOwnerOf(borrow this, file: borrow File, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
+        setOpen(file, path, user ?? 0xFFFFFFFF, group ?? 0xFFFFFFFF, -1);
+
+    fn setPermissionsOf(borrow this, file: borrow File, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        setOpen(file, path, 0xFFFFFFFF, 0xFFFFFFFF, truncate<i32>(permissions & 0o7777));
+
+    fn setModifiedOf(borrow this, file: borrow File, seconds: i64) -> Result<void, IoError> =>
+        file.setTimes(FileTime.Keep, FileTime.At(UnixTime { seconds: seconds, nanoseconds: 0 }));
+
     fn userNumber(borrow this, name: Slice<u8>) -> u32? => match (Account.named(StringView.fromUtf8(name)?)) {
         Some(a) => Some(a.user),
         null => null,
@@ -151,10 +169,43 @@ impl RsyncFiles for RsyncDisk {
     fn mask(borrow this) -> u32 => this.umask;
 }
 
+/// Safety: the path lives through the call, which reads it only.
+fn setOpen(file: borrow File, path: Slice<u8>, user: u32, group: u32, mode: i32) -> Result<void, IoError> {
+    let s = file.status()?;
+    var name = Vector<u8>.create();
+    name.extend(path);
+    name.push(0);
+    let done = unsafe { ceessh_set_open(name.view().ptr as *CChar, s.device, s.inode, user, group, mode) };
+    return match (done) {
+        0 => Ok(),
+        1 => Err(IoError.NotFound),
+        _ => Err(IoError.PermissionDenied),
+    };
+}
+
+/// The connection has ended, or the server is to stop.
+static mut HUNG_UP: i32 = 0;
+
+/// How long the upload may take to put things in order after that.
+const LAST_SECONDS: u32 = 15;
+
+/// Safety: `alarm` may be called in a signal handler, and the number is one that only the loop reads.
+@callback
+fn hungUp(number: i32) {
+    unsafe {
+        HUNG_UP = 1;
+        alarm(LAST_SECONDS);
+    }
+}
+
 /// Runs the client's `rsync --server …`, which `isRsyncUpload` has recognised.
-/// Safety: `signal` takes plain values.
+/// Safety: `signal` takes plain values, and `HUNG_UP` is a number that is only ever set.
 fn serveRsync(command: StringView) -> never {
-    unsafe { signal(SIGPIPE, ignoreSignal()); }
+    unsafe {
+        signal(SIGPIPE, ignoreSignal());
+        signal(SIGALRM, 0 as extern "C" fn(i32));
+        for (s in [SIGHUP, SIGTERM, SIGINT]) { signal(s, hungUp); }
+    }
     var refusal = String.create();
     var options: RsyncOptions? = null;
     match (rsyncWords(command.bytes(), (name) => homeBytes(name))) {
@@ -192,6 +243,10 @@ fn serveRsync(command: StringView) -> never {
     var status: i32? = null;
     loop {
         var moved = false;
+        if (unsafe { HUNG_UP } != 0) {
+            receiver.abandon();
+            Process.exit(status ?? 12);
+        }
         if (status.isNull()) {
             match (receiver.turn()) {
                 RsyncTurn.Busy => { moved = true; }

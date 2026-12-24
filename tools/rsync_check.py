@@ -428,8 +428,9 @@ def random_rules(bed, args):
 class Raw:
     """A client whose every byte is chosen here."""
 
-    def __init__(self, bed, options, target, version=29):
-        self.p = subprocess.Popen([*bed.ssh(), "-o", f"ControlPath={bed.mux}/m", "x", f"rsync --server {options} . {target}"],
+    def __init__(self, bed, options, target, version=29, own=False):
+        # `own`: a connection for this one alone, which then ends with it.
+        self.p = subprocess.Popen([*bed.ssh(), "-o", "ControlPath=" + ("none" if own else f"{bed.mux}/m"), "x", f"rsync --server {options} . {target}"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.data, self.messages = b"", []
         self.send(struct.pack("<i", version))
@@ -736,6 +737,117 @@ def lists_without_end(bed, args):
         assert status and what.encode() in said and not names_in(t), (what, status, said)
 
 
+def settled(t, wanted, seconds=8):
+    """The server has a moment to put things in order once nobody listens."""
+    end = time.time() + seconds
+    while names_in(t) != wanted and time.time() < end:
+        time.sleep(0.05)
+    time.sleep(0.2)
+    return names_in(t)
+
+
+@check
+def lost_connections(bed, args):
+    """The whole connection goes, and not only the client's input."""
+    piece = b"n" * 40_000
+    for how in (signal.SIGKILL, signal.SIGTERM):
+        for option, old, left in (("", None, None), ("", b"old", b"old"), ("--partial", None, piece), ("--partial", b"old", piece)):
+            t = bed.folder("t")
+            (t / "d").mkdir()
+            if old:
+                write(t / "d/f", old, when=5)
+            c = Raw(bed, f"-rtpW {option}", t, own=True)
+            c.send(FOLDER, Raw.entry("d", mode=0o040555), Raw.entry("d/f", bytes(60_000)), END)
+            i, head = c.asked()
+            c.send(struct.pack("<iH4i", i, 0x8000, *head), 60_000, piece)
+            time.sleep(0.2)
+            c.p.send_signal(how)
+            c.p.wait()
+            same(settled(t, ["d", "d/f"] if left else ["d"]), ["d", "d/f"] if left else ["d"], f"{how.name} {option}")
+            if left:
+                same((t / "d/f").read_bytes() == left, True, f"{how.name} {option}: what is left")
+            same(stat.S_IMODE((t / "d").stat().st_mode), 0o555, "the folder's permissions")
+            (t / "d").chmod(0o755)
+
+
+@check
+def the_run_after_a_broken_one(bed, args):
+    """What a broken upload leaves, the next one puts right: the bytes and the permissions."""
+    data = data_of(random.Random(9), 300_000)
+    for when in (1_600_000_000, 0):
+        s = bed.folder("s")
+        write(s / "f", data, mode=0o755, when=when)
+        for option in ("--partial", "--inplace", "--partial -u", "--inplace -u"):
+            for client in bed.clients:
+                t = bed.folder("t")
+                write(t / "f", b"o" * 300_000 if "inplace" in option else b"old", mode=0o755, when=-10 if when == 0 else 5)
+                c = Raw(bed, f"-rtW {option}", t)
+                c.send(FOLDER, Raw.entry("f", data, mode=0o100755, when=when), END)
+                i, head = c.asked()
+                c.send(struct.pack("<iH4i", i, 0x8000, *head), 300_000, data[:100_000])
+                time.sleep(0.1)
+                c.end(cut=True)
+                what = f"{client} {option} {when}"
+                assert (t / "f").read_bytes() != data
+                bed.send(client, ["-rt", *option.split()], [f"{s}/"], t)
+                same((t / "f").read_bytes() == data, True, what)
+                same((oct(stat.S_IMODE((t / "f").stat().st_mode)), int((t / "f").stat().st_mtime)), ("0o755", when), what)
+
+
+@check
+def files_put_in_the_way(bed, args):
+    """Someone else who may write in the target changes files there while they are sent."""
+    for option in ("-rt", "-rtp"):
+        t, secret = bed.folder("t"), write(bed.folder("v") / "secret", b"secret", mode=0o600)
+        c = Raw(bed, option, t)
+        c.send(FOLDER, Raw.entry("f", b"hello", mode=0o100666), END)
+        i, head = c.asked()
+        c.send(struct.pack("<iH4i", i, 0x8000, *head))
+        end = time.time() + 5
+        while not names_in(t) and time.time() < end:
+            time.sleep(0.02)
+        (coming,) = t.iterdir()
+        coming.unlink()
+        os.link(secret, coming)
+        c.send(5, b"hello", 0, hashlib.new("md4", c.seed + b"hello").digest())
+        for _ in range(3):
+            same(c.asked()[0], -1)
+            c.send(-1)
+        status, said = c.end()
+        same((oct(stat.S_IMODE(secret.stat().st_mode)), int(secret.stat().st_mtime), secret.read_bytes()), ("0o600", 1_600_000_000, b"secret"))
+        same(status, 23, repr(said))
+    # A pipe, which nobody writes to.
+    for option in ("-rt", "-rtc", "-rt --inplace"):
+        t = bed.folder("t")
+        write(t / "f", b"o" * 5000, when=5)
+        c = Raw(bed, option, t)
+        extra = hashlib.new("md4", b"hello").digest() if "c" in option.split()[0] else b""
+        c.send(FOLDER, Raw.entry("f", b"hello") + extra, END)
+        i, head = c.asked()
+        (t / "f").unlink()
+        os.mkfifo(t / "f")
+        c.send(struct.pack("<iH4i", i, 0x8000, *head), 5, b"he")
+        time.sleep(0.2)
+        try:
+            same(c.end(cut=True)[0], 12, option)
+        except subprocess.TimeoutExpired:
+            c.p.kill()
+            raise AssertionError(f"{option}: it waits for a pipe") from None
+
+
+@check
+def folders_with_one_name(bed, args):
+    t = bed.folder("t")
+    c = Raw(bed, "-r", t)
+    begun = time.time()
+    c.send(FOLDER, Raw.entry("d", mode=0o040755), struct.pack("<BBi", 0x80 | 0x02 | 0x01, 1, 0).replace(b"\x01\0\0\0\0", b"\x01d\0\0\0\0") * 400_000, END)
+    while c.asked()[0] != -1:
+        pass
+    c.end(cut=True)
+    same(names_in(t), ["d"])
+    assert time.time() - begun < 20, f"{time.time() - begun:.0f} s"
+
+
 @check
 def versions(bed, args):
     t = bed.folder("t")
@@ -910,6 +1022,8 @@ def what_is_not_caught(bed, args):
     """A forced command stays what it is, and a download, a terminal or another rsync are the shell's."""
     r = bed.send(bed.clients[0], ["-a"], [bed.dir / "key.pub"], bed.dir / "never", ok=None, key="forced")
     assert not (bed.dir / "never").exists() and r.returncode, r
+    r = run([*bed.ssh(), "x", "rsync --server --daemon --nothing"], ok=None)
+    assert b"ceessh" not in r.stderr, r.stderr
     r = run([*bed.ssh("forced"), "x", "rsync --server -r . /nowhere"])
     same(r.stdout, b"forced: rsync --server -r . /nowhere\n")
     t = bed.folder("t")

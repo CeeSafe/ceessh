@@ -278,18 +278,21 @@ impl RsyncList {
         var sorted = Vector<RsyncEntry>.create();
         for (i in order.view()) { sorted.push(this.entries[i]); }
         this.entries = sorted;
+        // The first of the folders with one name.
+        var head: usize = 0;
         for (i in 1..n.max(1)) {
             if (this.entries[i].kind != RsyncKind.Folder || this.entries[i - 1].kind != RsyncKind.Folder) {
                 if (this.entries[i].kind != RsyncKind.Folder && this.entries[i - 1].kind != RsyncKind.Folder &&
                     this.name(i) == this.name(i - 1)) { this.entries[i].dropped = true; }
+                head = i;
                 continue;
             }
             if (this.name(i) == this.name(i - 1)) {
                 this.entries[i].dropped = true;
                 // The number that stays is the first of them all.
-                var k = i - 1;
-                while (this.entries[k].dropped) { k -= 1; }
-                this.entries[k].top = this.entries[k].top || this.entries[i].top;
+                this.entries[head].top = this.entries[head].top || this.entries[i].top;
+            } else {
+                head = i;
             }
         }
         // A folder and a file with one name: the folder stays, since the list may have what is in it.

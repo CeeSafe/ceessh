@@ -19,6 +19,7 @@ public interface RsyncFiles {
     fn names(borrow this, path: Slice<u8>) -> Result<Vector<RsyncName>, IoError>;
     /// A small file as a whole.
     fn text(borrow this, path: Slice<u8>, limit: usize) -> Result<Vector<u8>, IoError>;
+    /// Opens a file to read; anything else is an error, and nothing is waited for.
     fn open(borrow this, path: Slice<u8>) -> Result<Self.Open, IoError>;
     /// Opens to write; `fresh` makes the file, which must not be there.
     fn write(borrow this, path: Slice<u8>, fresh: bool, permissions: u32) -> Result<Self.Open, IoError>;
@@ -36,6 +37,22 @@ public interface RsyncFiles {
     fn setOwner(borrow this, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError>;
     fn setPermissions(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError>;
     fn setModified(borrow this, path: Slice<u8>, seconds: i64) -> Result<void, IoError>;
+    /// The same of a file that is open here, and of no other that has come to have its name: `NotFound` then.
+    fn statusOf(borrow this, file: borrow Self.Open) -> Result<FileStatus, IoError>;
+    fn setOwnerOf(
+        borrow this,
+        file: borrow Self.Open,
+        path: Slice<u8>,
+        user: u32?,
+        group: u32?,
+    ) -> Result<void, IoError>;
+    fn setPermissionsOf(
+        borrow this,
+        file: borrow Self.Open,
+        path: Slice<u8>,
+        permissions: u32,
+    ) -> Result<void, IoError>;
+    fn setModifiedOf(borrow this, file: borrow Self.Open, seconds: i64) -> Result<void, IoError>;
     fn userNumber(borrow this, name: Slice<u8>) -> u32?;
     fn groupNumber(borrow this, name: Slice<u8>) -> u32?;
     /// May give files to any user.
@@ -221,6 +238,8 @@ public struct RsyncReceiver<F: RsyncFiles> {
     again: Vector<usize>;
     againAt: usize;
     incoming: RsyncIncoming<F>?;
+    /// The file that has come, while it is given its owner, permissions and time.
+    held: F.Open?;
     /// Bytes to write at the end of the incoming file, and the last that were read from its basis.
     pending: Vector<u8>;
     window: Vector<u8>;
@@ -290,6 +309,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             again: Vector<usize>.create(),
             againAt: 0,
             incoming: null,
+            held: null,
             pending: Vector<u8>.create(),
             window: Vector<u8>.create(),
             windowAt: 0,
@@ -1013,6 +1033,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             Ok => { f.size += bytes.length as u64; }
             Err(e) => {
                 this.failure("write", f.path.view(), e);
+                if (this.options.inPlace) { this.spoil(f); }
                 this.discard(mut f);
             }
         }
