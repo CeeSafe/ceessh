@@ -1,0 +1,92 @@
+// MD4 (RFC 1320), which rsync's protocol 29 names blocks and files by. **MD4 is broken**: two texts with one digest are
+// easy to make. It finds damage and tells what has changed; it protects nothing. SSH does that.
+
+public struct Md4 {
+    state: [u32; 4];
+    /// A block that is not whole yet, of `used` bytes.
+    block: [u8; 64];
+    used: usize;
+    length: u64;
+
+    public fn create() -> Md4 => Md4 {
+        state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476],
+        block: [0u8; 64],
+        used: 0,
+        length: 0,
+    };
+
+    /// §3.4: three rounds of sixteen steps.
+    fn compress(state: borrow mut [u32; 4], data: Slice<u8>, at: usize) {
+        let block = data[at..at + 64];
+        var x = [0u32; 16];
+        for (i in 0..16usize) { x[i] = block.readLE<u32>(4 * i); }
+        var a = state[0];
+        var b = state[1];
+        var c = state[2];
+        var d = state[3];
+        for (k in [0usize, 4, 8, 12]) {
+            a = a.wrappingAdd((b & c) | ((b ^ 0xFFFFFFFF) & d)).wrappingAdd(x[k]).rotateLeft(3);
+            d = d.wrappingAdd((a & b) | ((a ^ 0xFFFFFFFF) & c)).wrappingAdd(x[k + 1]).rotateLeft(7);
+            c = c.wrappingAdd((d & a) | ((d ^ 0xFFFFFFFF) & b)).wrappingAdd(x[k + 2]).rotateLeft(11);
+            b = b.wrappingAdd((c & d) | ((c ^ 0xFFFFFFFF) & a)).wrappingAdd(x[k + 3]).rotateLeft(19);
+        }
+        let two: u32 = 0x5A827999;
+        for (k in 0..4usize) {
+            a = a.wrappingAdd((b & c) | (b & d) | (c & d)).wrappingAdd(x[k]).wrappingAdd(two).rotateLeft(3);
+            d = d.wrappingAdd((a & b) | (a & c) | (b & c)).wrappingAdd(x[k + 4]).wrappingAdd(two).rotateLeft(5);
+            c = c.wrappingAdd((d & a) | (d & b) | (a & b)).wrappingAdd(x[k + 8]).wrappingAdd(two).rotateLeft(9);
+            b = b.wrappingAdd((c & d) | (c & a) | (d & a)).wrappingAdd(x[k + 12]).wrappingAdd(two).rotateLeft(13);
+        }
+        let three: u32 = 0x6ED9EBA1;
+        for (k in [0usize, 2, 1, 3]) {
+            a = a.wrappingAdd(b ^ c ^ d).wrappingAdd(x[k]).wrappingAdd(three).rotateLeft(3);
+            d = d.wrappingAdd(a ^ b ^ c).wrappingAdd(x[k + 8]).wrappingAdd(three).rotateLeft(9);
+            c = c.wrappingAdd(d ^ a ^ b).wrappingAdd(x[k + 4]).wrappingAdd(three).rotateLeft(11);
+            b = b.wrappingAdd(c ^ d ^ a).wrappingAdd(x[k + 12]).wrappingAdd(three).rotateLeft(15);
+        }
+        state[0] = state[0].wrappingAdd(a);
+        state[1] = state[1].wrappingAdd(b);
+        state[2] = state[2].wrappingAdd(c);
+        state[3] = state[3].wrappingAdd(d);
+    }
+
+    public fn update(borrow mut this, bytes: Slice<u8>) {
+        this.length = this.length.wrappingAdd(bytes.length as u64);
+        var at: usize = 0;
+        if (this.used > 0) {
+            at = (64 - this.used).min(bytes.length);
+            this.block[this.used..this.used + at].copyFrom(bytes[..at]);
+            this.used += at;
+            if (this.used < 64) {
+                return;
+            }
+            Md4.compress(mut this.state, this.block[..], 0);
+            this.used = 0;
+        }
+        while (bytes.length - at >= 64) {
+            Md4.compress(mut this.state, bytes, at);
+            at += 64;
+        }
+        let rest = bytes.length - at;
+        this.block[..rest].copyFrom(bytes[at..]);
+        this.used = rest;
+    }
+
+    public fn finish(borrow mut this) -> [u8; 16] {
+        let bits = this.length.wrappingMul(8);
+        var pad = [0u8; 72];
+        pad[0] = 0x80;
+        let zeros: usize = if (this.used < 56) 56 - this.used else 120 - this.used;
+        pad[..].writeLE(zeros, bits);
+        this.update(pad[..zeros + 8]);
+        var digest = [0u8; 16];
+        for (i in 0..4usize) { digest[..].writeLE(4 * i, this.state[i]); }
+        return digest;
+    }
+
+    public fn of(bytes: Slice<u8>) -> [u8; 16] {
+        var h = Md4.create();
+        h.update(bytes);
+        return h.finish();
+    }
+}

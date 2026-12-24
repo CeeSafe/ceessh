@@ -31,6 +31,7 @@ extern "C" {
     }
     struct group {
         gr_name: *mut CChar;
+        gr_gid: u32;
     }
     struct addrinfo {
         ai_flags: i32;
@@ -149,6 +150,9 @@ extern "C" {
     fn getpwnam(name: *CChar) -> *mut passwd;
     fn getpwuid(id: u32) -> *mut passwd;
     fn getgrgid(id: u32) -> *mut group;
+    fn getgrnam(name: *CChar) -> *mut group;
+    fn getgroups(count: i32, into: *mut u32) -> i32;
+    fn getegid() -> u32;
     fn geteuid() -> u32;
     fn setgid(id: u32) -> i32;
     fn setuid(id: u32) -> i32;

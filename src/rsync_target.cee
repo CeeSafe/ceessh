@@ -1,0 +1,1192 @@
+// The receiving side of rsync: what is done to the files here. rsync.cee has the protocol.
+
+impl<F: RsyncFiles> RsyncReceiver<F> {
+    /// The path of a file of the list.
+    fn pathOf(borrow this, index: usize) -> Vector<u8> {
+        match (borrow this.single) {
+            Some(path) => { return path.clone(); }
+            null => {}
+        }
+        let name = this.list.name(index);
+        return if (name.length == 0) this.base.clone() else inFolder(this.base.view(), name);
+    }
+
+    /// Finds the folder the files go to, or the name the one file gets, and makes the folder if it is not there.
+    fn findTarget(borrow mut this) -> Result<void, RsyncStop> {
+        let n = this.list.length();
+        if (n == 0) {
+            return Ok();
+        }
+        let asked = this.options.target.clone();
+        let slash = asked[asked.length - 1] == '/';
+        // One file, or one empty folder: it gets the target's name, if there is nothing yet.
+        let one = n == 1 && this.list.name(0).length > 0;
+        let folder = this.list.entry(0).kind == RsyncKind.Folder;
+        match (this.files.follow(asked.view())) {
+            Ok(s) => {
+                if (s.kind is FileKind.Directory) {
+                    this.base = this.realOf(asked.view())?;
+                    return Ok();
+                }
+                if (!one || slash || folder) {
+                    let name = shownBytes(asked.view());
+                    var m = String.create();
+                    m.format($"the destination \"{name}\" is a file, and has to be a folder for what is sent");
+                    return Err(this.stop(RSYNC_BAD_FILES, m.view()));
+                }
+            }
+            Err(IoError.NotFound) => {}
+            Err(e) => {
+                this.failure("open", asked.view(), e);
+                return Err(RsyncStop { status: RSYNC_BAD_FILES });
+            }
+        }
+        let bare = withoutSlashes(asked.view());
+        if (one && !slash) {
+            // The file gets the target's last name; a link of that name is replaced, not followed.
+            let cut = parentLength(bare);
+            let around = if (cut == 0) (if (bare[0] == '/') "/".bytes() else ".".bytes()) else bare[..cut];
+            if (this.options.makePath && this.files.follow(around) is Err(_)) {
+                if (this.options.dryRun) {
+                    this.absent = true;
+                    this.single = Some(copyOf(bare));
+                    return Ok();
+                }
+                this.makePath(around, true)?;
+            }
+            let parent = this.realOf(around)?;
+            this.single = Some(inFolder(parent.view(), bare[if (cut == 0 && bare[0] != '/') 0 else cut + 1..]));
+            this.base = parent;
+            return Ok();
+        }
+        this.made = true;
+        if (this.options.verbose > 0 || this.options.itemized) {
+            var m = String.create();
+            let name = shownBytes(bare);
+            m.format($"created directory {name}\n");
+            this.message(RSYNC_INFO, m.view().bytes());
+        }
+        if (this.options.dryRun) {
+            this.absent = true;
+            this.base = copyOf(bare);
+            return Ok();
+        }
+        this.makePath(bare, this.options.makePath)?;
+        this.base = this.realOf(bare)?;
+        return Ok();
+    }
+
+    fn realOf(borrow mut this, path: Slice<u8>) -> Result<Vector<u8>, RsyncStop> {
+        match (this.files.real(path)) {
+            Ok(real) => { return Ok(real); }
+            Err(e) => {
+                this.failure("open", path, e);
+                return Err(RsyncStop { status: RSYNC_BAD_FILES });
+            }
+        }
+    }
+
+    /// Makes a folder at a path as the client gave it, and the ones around it when `all`.
+    fn makePath(borrow mut this, path: Slice<u8>, all: bool) -> Result<void, RsyncStop> {
+        var to: usize = 0;
+        while (to < path.length) {
+            // One name more each time.
+            while (to < path.length && path[to] == '/') { to += 1; }
+            while (to < path.length && path[to] != '/') { to += 1; }
+            if ((!all && to < path.length) || this.files.follow(path[..to]).isOk()) {
+                continue;
+            }
+            let made = match (this.files.real(path[..to])) {
+                Ok(real) => this.files.makeFolder(real.view(), 0o777),
+                Err(e) => Err(e),
+            };
+            match (made) {
+                Ok => {}
+                Err(e) => {
+                    this.failure("make the folder", path[..to], e);
+                    return Err(RsyncStop { status: RSYNC_BAD_IO });
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// The file at `path` now; null when there is none. An error is reported, and `Err`.
+    fn look(borrow mut this, path: Slice<u8>) -> Result<FileStatus?, IoError> {
+        if (this.absent) {
+            return Ok(null);
+        }
+        match (this.files.status(path)) {
+            Ok(s) => { return Ok(Some(s)); }
+            Err(IoError.NotFound) => { return Ok(null); }
+            Err(e) => {
+                // In a trial run a file or a link may still be where a folder would be.
+                if (this.options.dryRun && (e is IoError.NotDirectory || e is IoError.SymbolicLink)) {
+                    return Ok(null);
+                }
+                this.failure("look at", path, e);
+                return Err(e);
+            }
+        }
+    }
+
+    /// Does what a file of the list needs, but for its bytes: those it asks for.
+    fn visit(borrow mut this, i: usize) {
+        let e = this.list.entries[i];
+        if (e.dropped) {
+            return;
+        }
+        match (borrow this.skipped) {
+            Some(folder) => {
+                if (isInside(this.list.name(i), folder.view())) {
+                    return;
+                }
+            }
+            null => {}
+        }
+        this.skipped = null;
+        let path = this.pathOf(i);
+        match (e.kind) {
+            RsyncKind.Folder => { this.visitFolder(i, path.view()); }
+            RsyncKind.File => { this.visitFile(i, path.view()); }
+            RsyncKind.Link => {
+                if (this.options.links) { this.visitLink(i, path.view()); } else { this.passOver(path.view()); }
+            }
+            RsyncKind.Device | RsyncKind.Special => {
+                let wanted = if (e.kind == RsyncKind.Device) this.options.devices else this.options.specials;
+                if (!wanted) {
+                    this.passOver(path.view());
+                } else if (!this.isLeft(path.view())) {
+                    var m = String.create();
+                    let name = this.shown(path.view());
+                    m.format($"devices, sockets and pipes are not made here: \"{name}\" is left out");
+                    this.complain(m.view());
+                }
+            }
+        }
+    }
+
+    /// A path as the client knows it: from the target on.
+    fn shown(borrow this, path: Slice<u8>) -> String {
+        let cut = if (this.base.length == 1) 1usize else this.base.length + 1;
+        let inside = this.base.length > 0 && path.length > cut && path.startsWith(this.base.view());
+        return shownBytes(if (inside) path[cut..] else path);
+    }
+
+    /// Whether --existing or --ignore-existing leaves a file out.
+    fn isLeft(borrow mut this, path: Slice<u8>) -> bool {
+        if (!this.options.existing && !this.options.ignoreExisting) {
+            return false;
+        }
+        let Ok(old) = this.look(path) else { return true; };
+        return if (old.isSome()) this.options.ignoreExisting else this.options.existing;
+    }
+
+    fn passOver(borrow mut this, path: Slice<u8>) {
+        if (this.isLeft(path)) {
+            return;
+        }
+        var m = String.create();
+        let name = this.shown(path);
+        m.format($"skipping non-regular file \"{name}\"\n");
+        this.message(RSYNC_INFO, m.view().bytes());
+    }
+
+    fn isWrong(borrow this, e: borrow RsyncEntry, old: borrow FileStatus) -> bool {
+        let d = e.modified - old.modified.seconds;
+        return (if (d < 0) -d else d) > this.options.window as i64;
+    }
+
+    fn userOf(borrow this, e: borrow RsyncEntry) -> u32? {
+        if (!this.options.owners || !this.files.isRoot()) {
+            return null;
+        }
+        return Some(numberHere(this.users, e.user));
+    }
+
+    fn groupOf(borrow this, e: borrow RsyncEntry) -> u32? {
+        if (!this.options.groups) {
+            return null;
+        }
+        let id = numberHere(this.groups, e.group);
+        return if (this.files.isRoot() || this.files.hasGroup(id)) Some(id) else null;
+    }
+
+    /// How a file here differs from the client's, in the bits of an item. `moving`: its bytes come as well.
+    fn differences(borrow this, e: borrow RsyncEntry, old: borrow FileStatus, moving: bool) -> u32 {
+        var flags: u32 = 0;
+        let times = this.options.times && match (e.kind) {
+            RsyncKind.Folder => !this.options.omitDirectoryTimes,
+            RsyncKind.Link => !this.options.omitLinkTimes,
+            _ => true,
+        };
+        if (e.kind == RsyncKind.File && e.size != old.size) { flags = flags | ITEM_SIZE; }
+        if (if (times) this.isWrong(e, old) else moving) { flags = flags | ITEM_TIME; }
+        if (this.options.permissions && e.kind != RsyncKind.Link && e.permissions != old.permissions) {
+            flags = flags | ITEM_PERMISSIONS;
+        }
+        match (this.userOf(e)) {
+            Some(id) => { if (id != old.user) { flags = flags | ITEM_OWNER; } }
+            null => {}
+        }
+        match (this.groupOf(e)) {
+            Some(id) => { if (id != old.group) { flags = flags | ITEM_GROUP; } }
+            null => {}
+        }
+        return flags;
+    }
+
+    /// Gives the file at `path` the client's owner, and `permissions`; null leaves those it has.
+    fn dress(borrow mut this, e: borrow RsyncEntry, path: Slice<u8>, permissions: u32?) -> bool {
+        let now = match (this.look(path)) {
+            Ok(Some(s)) => s,
+            _ => { return false; }
+        };
+        var good = true;
+        let user = this.userOf(e);
+        let group = this.groupOf(e);
+        let changes = (user ?? now.user) != now.user || (group ?? now.group) != now.group;
+        if (changes) {
+            match (this.files.setOwner(path, user, group)) {
+                Ok => {}
+                Err(x) => {
+                    this.failure("set the owner of", path, x);
+                    good = false;
+                }
+            }
+        }
+        match (permissions) {
+            Some(p) => {
+                // A new owner takes away some bits.
+                if (p != now.permissions || changes) {
+                    match (this.files.setPermissions(path, p)) {
+                        Ok => {}
+                        Err(x) => {
+                            this.failure("set the permissions of", path, x);
+                            good = false;
+                        }
+                    }
+                }
+            }
+            null => {}
+        }
+        return good;
+    }
+
+    fn date(borrow mut this, path: Slice<u8>, seconds: i64) {
+        match (this.files.setModified(path, seconds)) {
+            Ok => {}
+            Err(x) => { this.failure("set the time of", path, x); }
+        }
+    }
+
+    /// Clears the way for a file of another kind. False when what is there has to stay.
+    fn makeWay(borrow mut this, path: Slice<u8>, old: borrow FileStatus) -> bool {
+        if (old.kind is FileKind.Directory) {
+            if (this.options.force || this.options.delete) {
+                if (this.removeTree(path, false)) {
+                    return true;
+                }
+            } else {
+                let empty = if (this.options.dryRun) this.files.names(path).ok() is Some(n) && n.length == 0
+                    else this.files.removeFolder(path).isOk();
+                if (empty) {
+                    return true;
+                }
+            }
+            var m = String.create();
+            let name = this.shown(path);
+            m.format($"the folder \"{name}\" is not empty, and cannot make way for a file (see --force)");
+            this.complain(m.view());
+            return false;
+        }
+        if (this.options.dryRun) {
+            return true;
+        }
+        match (this.files.remove(path)) {
+            Ok => { return true; }
+            Err(e) => {
+                this.failure("replace", path, e);
+                return false;
+            }
+        }
+    }
+
+    fn visitFolder(borrow mut this, i: usize, path: Slice<u8>) {
+        let e = this.list.entries[i];
+        let found = match (this.look(path)) {
+            Ok(s) => s,
+            Err(_) => {
+                this.skipped = Some(copyOf(this.list.name(i)));
+                return;
+            }
+        };
+        var old = found;
+        match (borrow old) {
+            Some(s) => {
+                if (!(s.kind is FileKind.Directory)) {
+                    if (this.options.ignoreExisting) {
+                        var m = String.create();
+                        let name = this.shown(path);
+                        m.format($"\"{name}\" is not a folder here, and stays: what the client has in it is left out");
+                        this.complain(m.view());
+                        this.skipped = Some(copyOf(this.list.name(i)));
+                        return;
+                    }
+                    if (!this.makeWay(path, s)) {
+                        this.skipped = Some(copyOf(this.list.name(i)));
+                        return;
+                    }
+                    old = null;
+                }
+            }
+            null => {}
+        }
+        if (found.isNull() && this.options.existing) {
+            this.skipped = Some(copyOf(this.list.name(i)));
+            return;
+        }
+        let isNew = old.isNull() || (e.length == 0 && this.made);
+        if (this.options.dryRun) {
+            let flags = match (borrow old) {
+                Some(s) => if (isNew) ITEM_NEW | ITEM_LOCAL else this.differences(e, s, false),
+                null => ITEM_NEW | ITEM_LOCAL,
+            };
+            if (flags != 0) { this.item(i, flags); }
+            return;
+        }
+        // Its own files have to be made in it, whatever its permissions will be.
+        let wide = if (this.files.isRoot()) 0u32 else 0o700;
+        if (old.isNull()) {
+            match (this.files.makeFolder(path, (e.permissions & 0o777) | wide)) {
+                Ok => {}
+                Err(x) => {
+                    this.failure("make the folder", path, x);
+                    this.skipped = Some(copyOf(this.list.name(i)));
+                    return;
+                }
+            }
+        }
+        let now = match (this.look(path)) {
+            Ok(Some(s)) => s,
+            _ => {
+                this.skipped = Some(copyOf(this.list.name(i)));
+                return;
+            }
+        };
+        let flags = if (isNew) ITEM_NEW | ITEM_LOCAL else this.differences(e, now, false);
+        let last = if (this.options.permissions) e.permissions
+            else if (old.isNull()) now.permissions & ~(wide & ~e.permissions)
+            else now.permissions;
+        let working = last | wide;
+        this.dress(e, path, Some(working));
+        if (working != last) { this.loosened.push(RsyncLoosened { index: i, permissions: last }); }
+        if (flags != 0) { this.item(i, flags); }
+    }
+
+    /// The last of a folder: its time, now that nothing more changes in it, and the permissions it is to have.
+    fn finishFolder(borrow mut this, i: usize) {
+        let e = this.list.entries[i];
+        if (e.kind != RsyncKind.Folder || e.dropped || this.options.dryRun) {
+            return;
+        }
+        var last: u32? = null;
+        if (this.loosened.length > 0 && this.loosened[this.loosened.length - 1].index == i) {
+            last = Some(this.loosened.pop()!.permissions);
+        }
+        let times = this.options.times && !this.options.omitDirectoryTimes;
+        if (last.isNull() && !times) {
+            return;
+        }
+        let path = this.pathOf(i);
+        match (this.files.status(path.view())) {
+            Ok(s) => {
+                if (!(s.kind is FileKind.Directory)) {
+                    return;
+                }
+                if (times && this.isWrong(e, s)) { this.date(path.view(), e.modified); }
+                match (last) {
+                    Some(p) => {
+                        match (this.files.setPermissions(path.view(), p)) {
+                            Ok => {}
+                            Err(x) => { this.failure("set the permissions of", path.view(), x); }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            // It was not made, and that has been said.
+            Err(_) => {}
+        }
+    }
+
+    fn visitLink(borrow mut this, i: usize, path: Slice<u8>) {
+        let e = this.list.entries[i];
+        let Ok(old) = this.look(path) else { return; };
+        var flags = ITEM_NEW | ITEM_LOCAL;
+        match (borrow old) {
+            Some(s) => {
+                if (this.options.ignoreExisting) {
+                    return;
+                }
+                if (s.kind is FileKind.SymbolicLink) {
+                    let says = this.files.readLink(path).ok() ?? Vector<u8>.create();
+                    flags = this.differences(e, s, false);
+                    if (says.view() == this.list.more(i)) {
+                        if (flags != 0) {
+                            if (!this.options.dryRun) {
+                                this.dress(e, path, null);
+                                if ((flags & ITEM_TIME) != 0) { this.date(path, e.modified); }
+                            }
+                            this.item(i, flags);
+                        }
+                        return;
+                    }
+                    flags = flags | ITEM_LOCAL | ITEM_CHANGE;
+                    if (!this.options.times) { flags = flags | ITEM_TIME; }
+                } else if (s.kind is FileKind.Directory && !this.makeWay(path, s)) {
+                    return;
+                }
+            }
+            null => {
+                if (this.options.existing) {
+                    return;
+                }
+            }
+        }
+        if (!this.options.dryRun) {
+            // Under another name first, so that there is always one or the other.
+            let target = copyOf(this.list.more(i));
+            var tries = 0;
+            var name = temporaryName(path);
+            loop {
+                match (this.files.makeLink(target.view(), name.view())) {
+                    Ok => { break; }
+                    Err(x) => {
+                        tries += 1;
+                        if (tries < 10 && x is IoError.AlreadyExists) {
+                            name = temporaryName(path);
+                            continue;
+                        }
+                        this.failure("make the link", path, x);
+                        return;
+                    }
+                }
+            }
+            this.dress(e, name.view(), null);
+            if (this.options.times && !this.options.omitLinkTimes) { this.date(name.view(), e.modified); }
+            match (this.files.rename(name.view(), path)) {
+                Ok => {}
+                Err(x) => {
+                    let _ = this.files.remove(name.view());
+                    this.failure("make the link", path, x);
+                    return;
+                }
+            }
+        }
+        this.item(i, flags);
+    }
+
+    fn visitFile(borrow mut this, i: usize, path: Slice<u8>) {
+        let e = this.list.entries[i];
+        let Ok(old) = this.look(path) else { return; };
+        match (borrow old) {
+            Some(s) => {
+                if (this.options.ignoreExisting) {
+                    return;
+                }
+                if (s.kind is FileKind.File) {
+                    if (this.options.update && e.modified - s.modified.seconds < this.options.window as i64) {
+                        return;
+                    }
+                    if (s.size == e.size) {
+                        if (this.options.checksum) {
+                            this.compare(i, path, s.size);
+                            return;
+                        }
+                        if (this.options.sizeOnly || (!this.options.ignoreTimes && !this.isWrong(e, s))) {
+                            this.keep(i, path, s);
+                            return;
+                        }
+                    }
+                    var flags = ITEM_TRANSFER | this.differences(e, s, true);
+                    if (this.options.checksum) { flags = flags | ITEM_CHANGE; }
+                    this.ask(i, flags, false);
+                    return;
+                }
+                if ((s.kind is FileKind.Directory || this.options.inPlace) && !this.makeWay(path, s)) {
+                    return;
+                }
+            }
+            null => {
+                if (this.options.existing) {
+                    return;
+                }
+            }
+        }
+        this.ask(i, ITEM_TRANSFER | ITEM_NEW, false);
+    }
+
+    /// A file whose bytes are the client's: only what it is dressed in may change.
+    fn keep(borrow mut this, i: usize, path: Slice<u8>, old: borrow FileStatus) {
+        let e = this.list.entries[i];
+        let flags = this.differences(e, old, false) & ~ITEM_SIZE;
+        if (flags == 0) {
+            return;
+        }
+        if (!this.options.dryRun) {
+            this.dress(e, path, if (this.options.permissions) Some(e.permissions) else null);
+            if ((flags & ITEM_TIME) != 0) { this.date(path, e.modified); }
+        }
+        this.item(i, flags);
+    }
+
+    /// Reads a file here for its digest, to see whether it is the client's.
+    fn compare(borrow mut this, i: usize, path: Slice<u8>, size: u64) {
+        match (this.files.open(path)) {
+            Ok(file) => {
+                this.reading = Some(RsyncReading {
+                    index: i,
+                    file: file,
+                    at: 0,
+                    size: size,
+                    block: 0,
+                    strong: 0,
+                    digest: Md4.create(),
+                });
+            }
+            Err(e) => { this.failure("read", path, e); }
+        }
+    }
+
+    /// Asks the client for a file's bytes, with checksums of the blocks that are here, if there is such a file.
+    fn ask(borrow mut this, i: usize, flags: u32, again: bool) {
+        this.item(i, flags);
+        this.awaited += 1;
+        var a = RsyncAsked { index: i, again: again, count: 0, block: 0, strong: 0, rest: 0 };
+        if (this.options.dryRun) {
+            this.asked.push(a);
+            return;
+        }
+        // With --inplace the first round may have spoilt the blocks: a client that does not mind that spoils them again.
+        if (!this.options.wholeFile && (flags & ITEM_NEW) == 0 && !(again && this.options.inPlace)) {
+            let path = this.pathOf(i);
+            match (this.files.status(path.view())) {
+                Ok(s) => {
+                    if (s.kind is FileKind.File && s.size > 0) {
+                        match (this.files.open(path.view())) {
+                            Ok(file) => {
+                                a.block = blockLength(s.size);
+                                a.strong = if (again) 16 else strongLength(s.size, a.block);
+                                a.rest = truncate<u32>(s.size % a.block as u64);
+                                let count = s.size / a.block as u64 + (if (a.rest > 0) 1u64 else 0);
+                                if (count < 0x7FFFFFFF) {
+                                    a.count = truncate<u32>(count);
+                                    this.reading = Some(RsyncReading {
+                                        index: i,
+                                        file: file,
+                                        at: 0,
+                                        size: s.size,
+                                        block: a.block,
+                                        strong: a.strong,
+                                        digest: Md4.create(),
+                                    });
+                                }
+                            }
+                            // One that cannot be read is sent as a whole.
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if (a.count == 0) { a = RsyncAsked { index: i, again: again, count: 0, block: 0, strong: 0, rest: 0 }; }
+        for (n in [a.count, a.block, a.strong, a.rest]) { little(mut this.plain, n); }
+        this.asked.push(a);
+    }
+
+    /// Reads one piece more of a file here for its checksums.
+    fn readOn(borrow mut this) {
+        let taken = replace(mut this.reading, null) ?? { return; };
+        var r = taken;
+        // Whole blocks, or anything for one digest.
+        let most = if (r.block == 0) RSYNC_CHUNK else RSYNC_CHUNK / r.block as usize * r.block as usize;
+        let wanted = saturatingTruncate<usize>(r.size - r.at).min(most);
+        var bytes = replace(mut this.scratch, Vector<u8>.create());
+        var have: usize = 0;
+        while (have < wanted) {
+            let n = this.files.readAt(mut r.file, r.at + have as u64, mut bytes[have..wanted]).ok() ?? 0;
+            if (n == 0) {
+                break;
+            }
+            have += n;
+        }
+        // A file that has become shorter: the blocks it was to have are still owed, and match nothing.
+        for (k in have..wanted) { bytes[k] = 0; }
+        r.at += wanted as u64;
+        if (r.block == 0) {
+            r.digest.update(bytes[..wanted]);
+        } else {
+            var from: usize = 0;
+            var seed = [0u8; 4];
+            seed[..].writeLE(0, this.seed);
+            while (from < wanted) {
+                let to = (from + r.block as usize).min(wanted);
+                let block = bytes[from..to];
+                little(mut this.plain, weakSum(block));
+                var strong = Md4.create();
+                strong.update(block);
+                strong.update(seed[..]);
+                this.plain.extend(strong.finish()[..r.strong as usize]);
+                from = to;
+            }
+        }
+        this.scratch = bytes;
+        if (r.at < r.size) {
+            this.reading = Some(r);
+            return;
+        }
+        if (r.block > 0) {
+            return;
+        }
+        let i = r.index;
+        let path = this.pathOf(i);
+        let Ok(Some(s)) = this.look(path.view()) else { return; };
+        if (r.digest.finish()[..] == this.list.more(i)) {
+            this.keep(i, path.view(), s);
+        } else {
+            let e = this.list.entries[i];
+            this.ask(i, ITEM_TRANSFER | ITEM_CHANGE | this.differences(e, s, true), false);
+        }
+    }
+
+    /// Gets ready for the bytes of a file.
+    fn begin(borrow mut this, a: RsyncAsked) -> RsyncIncoming<F> {
+        let path = this.pathOf(a.index);
+        this.pending.clear();
+        this.windowLength = 0;
+        this.windowAt = 0;
+        var basis: F.Open? = null;
+        if (a.count > 0) { basis = this.files.open(path.view()).ok(); }
+        var digest = Md4.create();
+        var seed = [0u8; 4];
+        seed[..].writeLE(0, this.seed);
+        digest.update(seed[..]);
+        var written = path.clone();
+        var file: F.Open? = null;
+        // As it is now: a write takes some bits away.
+        var old: u32? = null;
+        match (this.files.status(path.view())) {
+            Ok(s) => { if (s.kind is FileKind.File) { old = Some(s.permissions); } }
+            Err(_) => {}
+        }
+        let fresh = !this.options.inPlace || old.isNull();
+        var tries = 0;
+        loop {
+            if (!this.options.inPlace) { written = temporaryName(path.view()); }
+            match (this.files.write(written.view(), fresh, 0o600)) {
+                Ok(f) => {
+                    file = Some(f);
+                    break;
+                }
+                Err(e) => {
+                    tries += 1;
+                    if (!this.options.inPlace && tries < 10 && e is IoError.AlreadyExists) {
+                        continue;
+                    }
+                    if (!fresh && tries == 1 && e is IoError.PermissionDenied) {
+                        // Its owner may write to it all the same, as when it is replaced.
+                        if (this.files.setPermissions(path.view(), (old ?? 0) | 0o200).isOk()) {
+                            continue;
+                        }
+                    }
+                    this.failure("write", path.view(), e);
+                    break;
+                }
+            }
+        }
+        return RsyncIncoming {
+            asked: a,
+            path: path,
+            basis: basis,
+            file: file,
+            written: written,
+            old: old,
+            size: 0,
+            digest: digest,
+            literal: 0,
+            inflater: null,
+            deflated: false,
+            block: 0,
+            run: 0,
+            lost: false,
+            ended: false,
+        };
+    }
+
+    /// Says of a file that it could not be made.
+    fn lose(borrow mut this, i: usize, how: StringView) {
+        var m = String.create();
+        let name = this.shown(this.pathOf(i).view());
+        let state =
+            if (this.options.inPlace) "is damaged, since --inplace changes it as it comes" else "is not changed";
+        m.format($"\"{name}\" came out wrong {how}: it {state}");
+        this.complain(m.view());
+    }
+
+    /// Drops what has come of a file; the rest of it will be read over.
+    fn discard(borrow mut this, f: borrow mut RsyncIncoming<F>) {
+        if (f.file.isNull()) {
+            return;
+        }
+        f.file = null;
+        f.lost = true;
+        this.pending.clear();
+        if (!this.options.inPlace) { let _ = this.files.remove(f.written.view()); }
+    }
+
+    /// The connection ended within a file. `--partial` keeps it, unless that would replace a file that has more.
+    fn keepPartial(borrow mut this, f: borrow mut RsyncIncoming<F>) {
+        this.flush(mut f);
+        if (f.file.isNull() || this.options.inPlace) {
+            return;
+        }
+        if (this.options.partial && f.size > 0) {
+            let better = match (this.files.status(f.path.view())) {
+                Ok(s) => s.kind is FileKind.File && s.size <= f.size,
+                Err(e) => e is IoError.NotFound,
+            };
+            // The oldest time there is: neither the next run nor `-u` takes it for the whole file.
+            if (better && this.files.setModified(f.written.view(), 0).isOk() &&
+                this.files.rename(f.written.view(), f.path.view()).isOk()) {
+                return;
+            }
+        }
+        this.discard(mut f);
+    }
+
+    /// All of a file has come: `right` when its digest is the client's.
+    fn finish(borrow mut this, f: borrow mut RsyncIncoming<F>, right: bool) {
+        let i = f.asked.index;
+        let e = this.list.entries[i];
+        this.flush(mut f);
+        if (f.file.isNull()) {
+            return;
+        }
+        if (!right) {
+            this.discard(mut f);
+            if (!f.asked.again) {
+                this.again.push(i);
+                return;
+            }
+            this.lose(i, "twice");
+            return;
+        }
+        if (this.options.inPlace) {
+            match (this.files.setLength(mut f.file.asBorrowMut()!, f.size)) {
+                Ok => {}
+                Err(x) => { this.failure("write", f.path.view(), x); }
+            }
+        }
+        f.file = null;
+        f.basis = null;
+        let permissions = if (this.options.permissions) e.permissions
+            else f.old ?? (e.permissions & 0o777 & ~this.files.mask());
+        this.dress(e, f.written.view(), Some(permissions));
+        if (this.options.times) { this.date(f.written.view(), e.modified); }
+        if (this.options.inPlace) {
+            return;
+        }
+        match (this.files.rename(f.written.view(), f.path.view())) {
+            Ok => {}
+            Err(x) => {
+                let _ = this.files.remove(f.written.view());
+                this.failure("replace", f.path.view(), x);
+            }
+        }
+    }
+
+    // What --delete does.
+
+    /// Clears the next folder of what the client does not have; false when there is none left.
+    fn deleteNext(borrow mut this) -> bool {
+        if (this.absent || (this.incomplete && !this.options.ignoreErrors)) {
+            if (this.incomplete && !this.options.ignoreErrors) {
+                this.message(RSYNC_INFO, "IO error encountered -- skipping file deletion\n".bytes());
+            }
+            return false;
+        }
+        while (this.next < this.list.length()) {
+            let i = this.next;
+            this.next += 1;
+            let e = this.list.entries[i];
+            if (e.whole && !e.dropped && e.kind == RsyncKind.Folder) {
+                let path = this.pathOf(i);
+                match (this.files.status(path.view())) {
+                    Ok(s) => { if (s.kind is FileKind.Directory) { this.clear(i, path.view()); } }
+                    Err(_) => {}
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Reads the rules in the folders from the target to `path`, and forgets those of folders that have been left.
+    fn enterTo(borrow mut this, path: Slice<u8>) -> bool {
+        if (this.rulesFailed) {
+            return false;
+        }
+        if (!this.entered) {
+            this.entered = true;
+            // `dir-merge /name`: the folders above the target too.
+            var to: usize = 0;
+            let base = this.base.clone();
+            while (to < base.length && base.length > 1) {
+                if (!this.enterOne(base[..to.max(1)], true)) {
+                    return false;
+                }
+                to += 1;
+                while (to < base.length && base[to] != '/') { to += 1; }
+            }
+            if (!this.enterOne(base.view(), false)) {
+                return false;
+            }
+        }
+        loop {
+            let last = this.rules.folders[this.rules.folders.length - 1].folder.clone();
+            if (path == last.view()) {
+                return true;
+            }
+            if (!isInside(path, if (last.length == 1) last[..0] else last.view())) {
+                this.rules.leave();
+                continue;
+            }
+            var to = if (last.length == 1) 1usize else last.length + 1;
+            while (to < path.length && path[to] != '/') { to += 1; }
+            if (!this.enterOne(path[..to], false)) {
+                return false;
+            }
+        }
+    }
+
+    fn enterOne(borrow mut this, folder: Slice<u8>, above: bool) -> bool {
+        var texts = Vector<Vector<u8>?>.create();
+        for (name in this.rules.fileNames(above).view()) {
+            var text: Vector<u8>? = null;
+            match (name.asBorrow()) {
+                Some(n) => {
+                    let path = inFolder(folder, n.view());
+                    match (this.files.text(path.view(), 1024 * 1024)) {
+                        Ok(t) => { text = Some(t); }
+                        Err(IoError.NotFound) => {}
+                        Err(e) => {
+                            // It may protect something: nothing is deleted where it counts.
+                            this.rulesFailed = true;
+                            this.failure("read the filter rules in", path.view(), e);
+                            return false;
+                        }
+                    }
+                }
+                null => {}
+            }
+            texts.push(text);
+        }
+        match (this.rules.enter(folder, texts.view())) {
+            Ok => { return true; }
+            Err(why) => {
+                this.rulesFailed = true;
+                var m = String.create();
+                let name = this.shown(folder);
+                m.format($"nothing more is deleted, because of the folder \"{name}\": {why}");
+                this.complain(m.view());
+                return false;
+            }
+        }
+    }
+
+    /// Deletes what is in the folder `i` and not in the list.
+    fn clear(borrow mut this, i: usize, path: Slice<u8>) {
+        let names = match (this.files.names(path)) {
+            Ok(n) => n,
+            Err(e) => {
+                this.failure("read the folder", path, e);
+                return;
+            }
+        };
+        let within = this.list.name(i).length;
+        var extra = Vector<usize>.create();
+        for (k in 0..names.length) {
+            var name = copyOf(this.list.name(i));
+            if (within > 0) { name.push('/'); }
+            name.extend(names[k].name.view());
+            if (this.list.find(name.view(), true).isNull() && this.list.find(name.view(), false).isNull()) {
+                extra.push(k);
+            }
+        }
+        if (extra.length == 0 || !this.enterTo(path)) {
+            return;
+        }
+        // On a disk where `A` and `a` are one name, what is here under the one may be the client's under the other.
+        var known = HashMap<Vector<u8>, bool>.create();
+        for (n in names.view()) { known.put(n.name.clone(), true); }
+        var same = Vector<u64>.create();
+        var child = this.list.first[i];
+        while (child != NOBODY) {
+            let name = this.list.name(child);
+            let last = copyOf(name[if (within > 0) within + 1 else 0..]);
+            if (known.get(last).isNull()) {
+                match (this.files.status(inFolder(path, last.view()).view())) {
+                    Ok(s) => { same.push(s.inode); }
+                    Err(_) => {}
+                }
+            }
+            child = this.list.next[child];
+        }
+        for (k in extra.view()) {
+            let n = borrow names[k];
+            let at = inFolder(path, n.name.view());
+            if (this.rules.keeps(at.view(), this.base.length, n.folder, false)) {
+                continue;
+            }
+            if (same.length > 0) {
+                match (this.files.status(at.view())) {
+                    Ok(s) => {
+                        var one = false;
+                        for (inode in same.view()) { one = one || inode == s.inode; }
+                        if (one) {
+                            continue;
+                        }
+                    }
+                    Err(_) => { continue; }
+                }
+            }
+            if (n.folder) {
+                this.removeTree(at.view(), true);
+                // Out of it again: its own rules do not count here.
+                if (!this.enterTo(path)) {
+                    return;
+                }
+            } else {
+                this.removeOne(at.view(), false, true);
+            }
+        }
+    }
+
+    /// Deletes a folder with what is in it, but for what the rules keep; true when it is gone. `told`: the client hears
+    /// of the folder too, and not only of what was in it.
+    fn removeTree(borrow mut this, path: Slice<u8>, told: bool) -> bool {
+        if (this.options.delete && !this.enterTo(path)) {
+            return false;
+        }
+        // What goes with all that is in it need not keep its permissions either.
+        if (!this.options.dryRun && !this.files.isRoot()) {
+            match (this.files.status(path)) {
+                Ok(s) => {
+                    if ((s.permissions & 0o700) != 0o700 && this.files.setPermissions(
+                        path,
+                        s.permissions | 0o700,
+                    ).isOk()) {
+                        this.opened.push(RsyncOpened { path: copyOf(path), permissions: s.permissions });
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let names = match (this.files.names(path)) {
+            Ok(n) => n,
+            Err(e) => {
+                this.failure("read the folder", path, e);
+                return false;
+            }
+        };
+        var gone = true;
+        for (n in names.view()) {
+            let at = inFolder(path, n.name.view());
+            if (this.options.delete && this.rules.keeps(at.view(), this.base.length, n.folder, true)) {
+                gone = false;
+            } else if (n.folder) {
+                gone = this.removeTree(at.view(), true) && gone;
+            } else {
+                gone = this.removeOne(at.view(), false, true) && gone;
+            }
+            if (this.options.delete) {
+                // The folder inside has been left.
+                if (n.folder && !this.enterTo(path)) {
+                    return false;
+                }
+            }
+        }
+        if (gone) {
+            return this.removeOne(path, true, told);
+        }
+        if (told && this.spared == 0) {
+            var m = String.create();
+            let name = this.shown(path);
+            m.format($"cannot delete non-empty directory: {name}\n");
+            this.message(RSYNC_INFO, m.view().bytes());
+        }
+        return false;
+    }
+
+    fn removeOne(borrow mut this, path: Slice<u8>, folder: bool, told: bool) -> bool {
+        if (this.options.deleteDelay && this.work is RsyncWork.DeleteFirst) {
+            this.doomed.push(RsyncName { name: copyOf(path), folder: folder });
+            return true;
+        }
+        if (told) {
+            match (this.options.maxDelete) {
+                Some(most) => {
+                    if (this.deleted >= most) {
+                        this.spared += 1;
+                        return false;
+                    }
+                }
+                null => {}
+            }
+        }
+        if (!this.options.dryRun) {
+            let r = if (folder) this.files.removeFolder(path) else this.files.remove(path);
+            match (r) {
+                Ok => {}
+                Err(e) => {
+                    this.failure("delete", path, e);
+                    return false;
+                }
+            }
+        }
+        if (folder) {
+            // Its permissions are nobody's now, and must not go to what comes in its place.
+            var k = this.opened.length;
+            while (k > 0) {
+                k -= 1;
+                if (this.opened[k].path.view() == path) {
+                    let _ = this.opened.remove(k);
+                    break;
+                }
+            }
+        }
+        if (told) {
+            this.deleted += 1;
+            if (this.options.verbose > 0 || this.options.itemized) {
+                let cut = if (this.base.length == 1) 1usize else this.base.length + 1;
+                var name = copyOf(path[cut..]);
+                if (folder) { name.push(0); }
+                this.message(RSYNC_DELETED, name.view());
+            }
+        }
+        return true;
+    }
+
+    /// Deletes the next of what `--delete-delay` found; false when nothing is left.
+    fn deleteDoomed(borrow mut this) -> bool {
+        if (this.doomedAt == this.doomed.length) {
+            return false;
+        }
+        let path = this.doomed[this.doomedAt].name.clone();
+        let folder = this.doomed[this.doomedAt].folder;
+        this.doomedAt += 1;
+        this.removeOne(path.view(), folder, true);
+        return true;
+    }
+}
+
+/// The number here of a client's user or group: the same one, unless a name says otherwise.
+fn numberHere(known: borrow HashMap<u32, u32>, theirs: u32) -> u32 {
+    match (known.get(theirs)) {
+        Some(ours) => { return ours; }
+        null => { return theirs; }
+    }
+}
+
+fn inFolder(folder: Slice<u8>, name: Slice<u8>) -> Vector<u8> {
+    var out = copyOf(folder);
+    if (folder.length != 1 || folder[0] != '/') { out.push('/'); }
+    out.extend(name);
+    return out;
+}
+
+fn withoutSlashes(path: Slice<u8>) -> Slice<u8> {
+    var n = path.length;
+    while (n > 1 && path[n - 1] == '/') { n -= 1; }
+    return path[..n];
+}
+
+/// How much of a path is before its last slash; 0 without one, or for a name in the root folder.
+fn parentLength(path: Slice<u8>) -> usize {
+    var n = path.length;
+    while (n > 0 && path[n - 1] != '/') { n -= 1; }
+    while (n > 0 && path[n - 1] == '/') { n -= 1; }
+    return n;
+}
+
+/// `.name.XXXXXX` beside a file, as rsync names what is not whole yet.
+fn temporaryName(path: Slice<u8>) -> Vector<u8> {
+    let cut = parentLength(path);
+    var from = cut;
+    while (from < path.length && path[from] == '/') { from += 1; }
+    var out = copyOf(path[..from]);
+    out.push('.');
+    var name = path[from..];
+    // A name has at most 255 bytes, and does not end within a character.
+    if (name.length > 247) {
+        var n: usize = 247;
+        while (n > 0 && (name[n] & 0xC0) == 0x80) { n -= 1; }
+        name = name[..n];
+    }
+    out.extend(name);
+    out.push('.');
+    var noise = [0u8; 6];
+    let _ = Random.fill(mut noise[..]);
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEF".bytes();
+    for (b in noise[..]) { out.push(letters[(b & 31) as usize]); }
+    return out;
+}
+
+/// The length of a file's blocks: about the square root of its size, which makes the checksums and what a change costs
+/// alike.
+fn blockLength(size: u64) -> u32 {
+    if (size <= 700 * 700) {
+        return 700;
+    }
+    var n: u64 = 700;
+    while (n * n < size && n < 128 * 1024) { n = n * 2; }
+    // Between half of it and it.
+    var low = n / 2;
+    while (low < n) {
+        let middle = (low + n) / 2;
+        if (middle * middle < size) { low = middle + 1; } else { n = middle; }
+    }
+    return truncate<u32>(((n + 7) & ~7u64).min(128 * 1024));
+}
+
+/// How much of a block's strong checksum is sent: enough that a false match is unlikely in the whole file, since the
+/// digest of all of it finds one, and costs a second round.
+fn strongLength(size: u64, block: u32) -> u32 {
+    let bits = 10 + 2 * logarithm(size) - logarithm(block as u64);
+    let bytes = (bits + 1 - 32 + 7) / 8;
+    return truncate<u32>(truncate<u64>(bytes.max(2).min(16)));
+}
+
+fn logarithm(value: u64) -> i64 {
+    var n: i64 = 0;
+    var left = value;
+    while (left > 1) {
+        left = left >> 1;
+        n += 1;
+    }
+    return n;
+}
+
+/// rsync's rolling checksum, of bytes that count as signed.
+fn weakSum(block: Slice<u8>) -> u32 {
+    var a: u32 = 0;
+    var b: u32 = 0;
+    for (c in block) {
+        let value = c as u32;
+        a = a.wrappingAdd(if (value < 128) value else value.wrappingSub(256));
+        b = b.wrappingAdd(a);
+    }
+    return (a & 0xFFFF) | (b << 16);
+}

@@ -5,6 +5,8 @@ public struct Program {
     public command: String?;
     /// The SFTP server in this program (`internal-sftp`), not a command for the user's shell.
     public sftp: bool;
+    /// The client's own `rsync --server` for an upload, which this program answers itself (`internal-rsync`).
+    public rsync: bool;
     /// What the client asked for when something else runs, for `SSH_ORIGINAL_COMMAND`.
     public replaced: String?;
 }
@@ -13,13 +15,31 @@ public struct Program {
 public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?) -> Program {
     if (grant.newPassword) {
         let words = "echo 'Your password has expired: change it now, and then log in again.' >&2; exec passwd";
-        return Program { command: Some(String.from(words)), sftp: false, replaced: null };
+        return Program { command: Some(String.from(words)), sftp: false, rsync: false, replaced: null };
     }
     let forced = config.text("forcecommand") ?? grant.command.view();
     if (forced.length == 0) {
-        return programOf(asked, null);
+        var own = programOf(asked, null);
+        own.rsync = match (borrow own.command) {
+            Some(c) => !own.sftp && isRsyncUpload(c.view()) &&
+                (subsystemCommand(config, "rsync") ?? String.create()).view() == "internal-rsync",
+            null => false,
+        };
+        return own;
     }
     return programOf(Some(String.from(forced)), asked);
+}
+
+/// `rsync --server …` without `--sender`: the client uploads. A download is for the rsync that is installed.
+fn isRsyncUpload(command: StringView) -> bool {
+    var n = 0;
+    for (word in command.split(" ")) {
+        if ((n == 0 && word != "rsync") || (n == 1 && word != "--server") || word == "--sender") {
+            return false;
+        }
+        n += 1;
+    }
+    return n > 2;
 }
 
 fn programOf(command: String?, replaced: String?) -> Program {
@@ -35,11 +55,11 @@ fn programOf(command: String?, replaced: String?) -> Program {
                     Some(h) => String.from(h.right),
                     null => String.create(),
                 };
-                return Program { command: Some(options), sftp: true, replaced: replaced };
+                return Program { command: Some(options), sftp: true, rsync: false, replaced: replaced };
             }
-            return Program { command: Some(c), sftp: false, replaced: replaced };
+            return Program { command: Some(c), sftp: false, rsync: false, replaced: replaced };
         }
-        null => { return Program { command: null, sftp: false, replaced: replaced }; }
+        null => { return Program { command: null, sftp: false, rsync: false, replaced: replaced }; }
     }
 }
 

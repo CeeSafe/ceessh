@@ -1,0 +1,306 @@
+// What a client asks for with `rsync --server …`: the words of its command, which the user's shell would have read, and the
+// options in them. Whatever is not known here is refused with its name, since leaving one out could lose files.
+
+public struct RsyncOptions {
+    public recursive: bool;
+    public links: bool;
+    public times: bool;
+    public permissions: bool;
+    public owners: bool;
+    public groups: bool;
+    public devices: bool;
+    public specials: bool;
+    public compress: bool;
+    public checksum: bool;
+    public dryRun: bool;
+    public update: bool;
+    public ignoreTimes: bool;
+    public sizeOnly: bool;
+    public wholeFile: bool;
+    public numericIds: bool;
+    public omitDirectoryTimes: bool;
+    public omitLinkTimes: bool;
+    public partial: bool;
+    public inPlace: bool;
+    public makePath: bool;
+    /// Only files that are there already, or only those that are not.
+    public existing: bool;
+    public ignoreExisting: bool;
+    public delete: bool;
+    /// Look for what to delete once everything has arrived, and not before; or delete it only then.
+    public deleteAfter: bool;
+    public deleteDelay: bool;
+    public deleteExcluded: bool;
+    /// A folder makes way for a file of its name with all that is in it.
+    public force: bool;
+    public ignoreErrors: bool;
+    public oneFileSystem: bool;
+    public maxDelete: u64?;
+    /// Seconds by which two times may differ and be the same.
+    public window: u32;
+    /// The client shows names, or what is deleted.
+    public verbose: u32;
+    public itemized: bool;
+    /// After how many seconds without a word the client gives up; 0 for never.
+    public timeout: u64;
+    public target: Vector<u8>;
+
+    fn none() -> RsyncOptions => RsyncOptions {
+        recursive: false,
+        links: false,
+        times: false,
+        permissions: false,
+        owners: false,
+        groups: false,
+        devices: false,
+        specials: false,
+        compress: false,
+        checksum: false,
+        dryRun: false,
+        update: false,
+        ignoreTimes: false,
+        sizeOnly: false,
+        wholeFile: false,
+        numericIds: false,
+        omitDirectoryTimes: false,
+        omitLinkTimes: false,
+        partial: false,
+        inPlace: false,
+        makePath: false,
+        existing: false,
+        ignoreExisting: false,
+        delete: false,
+        deleteAfter: false,
+        deleteDelay: false,
+        deleteExcluded: false,
+        force: false,
+        ignoreErrors: false,
+        oneFileSystem: false,
+        maxDelete: null,
+        window: 0,
+        verbose: 0,
+        itemized: false,
+        timeout: 0,
+        target: Vector<u8>.create(),
+    };
+
+    /// The options of an upload, from the words after `rsync --server`; or what to tell the client.
+    public fn read(words: Slice<Vector<u8>>) -> Result<RsyncOptions, String> {
+        var o = RsyncOptions.none();
+        var i: usize = 0;
+        while (i < words.length && words[i].length > 1 && words[i][0] == '-') {
+            let word = StringView.fromUtf8(words[i].view()) ?? { return Err(String.from("an option is not UTF-8")); };
+            i += 1;
+            if (word.startsWith("--")) {
+                if (word.length == 2) {
+                    break;
+                }
+                o.long(word)?;
+            } else {
+                o.short(word)?;
+            }
+        }
+        // `.` stands for the client's files, then comes where they go.
+        if (i == words.length || words[i].view() != ".".bytes()) {
+            return Err(String.from("the client's command is not one that rsync sends"));
+        }
+        if (words.length - i > 2) {
+            return Err(String.from(
+                "more than one destination: put a backslash before each blank in the name, or quotes around it",
+            ));
+        }
+        o.target = if (i + 1 < words.length && words[i + 1].length > 0) words[i + 1].clone() else textBytes(".");
+        if (o.delete && !o.recursive) {
+            return Err(String.from("--delete needs -r"));
+        }
+        if (o.delete && o.oneFileSystem) {
+            // The client cannot say in this protocol that a folder is a file system it left out: all in it would go.
+            return Err(String.from(
+                "-x with --delete is not supported: folders that -x leaves out would be emptied here",
+            ));
+        }
+        return Ok(o);
+    }
+
+    fn short(borrow mut this, word: StringView) -> Result<void, String> {
+        for (c in word.bytes()[1..]) {
+            match (c) {
+                'r' => { this.recursive = true; }
+                'l' => { this.links = true; }
+                't' => { this.times = true; }
+                'p' => { this.permissions = true; }
+                'o' => { this.owners = true; }
+                'g' => { this.groups = true; }
+                'D' => {
+                    this.devices = true;
+                    this.specials = true;
+                }
+                'z' => { this.compress = true; }
+                'c' => { this.checksum = true; }
+                'n' => { this.dryRun = true; }
+                'u' => { this.update = true; }
+                'I' => { this.ignoreTimes = true; }
+                'W' => { this.wholeFile = true; }
+                'O' => { this.omitDirectoryTimes = true; }
+                'J' => { this.omitLinkTimes = true; }
+                'x' => { this.oneFileSystem = true; }
+                'v' => { this.verbose += 1; }
+                // What only the client's side does, or what only makes a transfer smaller.
+                'q' | 'h' | 'L' | 'k' | 'y' => {}
+                // The rest says what the client can do in later protocols.
+                'e' => { return Ok(); }
+                _ => {
+                    var name = String.from("-");
+                    name.appendChar(c as u32);
+                    return Err(unsupported(name.view()));
+                }
+            }
+        }
+        return Ok();
+    }
+
+    fn long(borrow mut this, word: StringView) -> Result<void, String> {
+        let halves = word.splitOnce("=");
+        let name = match (halves) { Some(h) => h.left, null => word };
+        let value = match (halves) { Some(h) => h.right, null => "" };
+        match (name) {
+            "--delete" | "--delete-before" | "--delete-during" => { this.delete = true; }
+            "--delete-after" => {
+                this.delete = true;
+                this.deleteAfter = true;
+            }
+            "--delete-delay" => {
+                this.delete = true;
+                this.deleteDelay = true;
+            }
+            "--delete-excluded" => {
+                this.delete = true;
+                this.deleteExcluded = true;
+            }
+            "--max-delete" => {
+                // A negative number is an old way to say none.
+                this.maxDelete = Some(
+                    if (value.startsWith("-")) 0 else value.parseInt<u64>() ?? { return Err(unsupported(word)); },
+                );
+            }
+            "--force" => { this.force = true; }
+            "--ignore-errors" => { this.ignoreErrors = true; }
+            "--partial" => { this.partial = true; }
+            "--inplace" => { this.inPlace = true; }
+            "--numeric-ids" => { this.numericIds = true; }
+            "--size-only" => { this.sizeOnly = true; }
+            "--ignore-times" => { this.ignoreTimes = true; }
+            "--existing" | "--ignore-non-existing" => { this.existing = true; }
+            "--ignore-existing" => { this.ignoreExisting = true; }
+            "--mkpath" => { this.makePath = true; }
+            "--modify-window" => {
+                this.window = value.parseInt<u32>() ?? { return Err(unsupported(word)); };
+            }
+            "--timeout" => { this.timeout = value.parseInt<u64>() ?? { return Err(unsupported(word)); }; }
+            "--specials" => { this.specials = true; }
+            "--no-specials" => { this.specials = false; }
+            "--devices" => { this.devices = true; }
+            "--no-devices" => { this.devices = false; }
+            "--log-format" => { this.itemized = value.indexOf("%i").isSome(); }
+            // `-d`, which macOS's client adds to `-r`; without that it is another way to list folders.
+            "--dirs" => {
+                if (!this.recursive) {
+                    return Err(unsupported("-d without -r"));
+                }
+            }
+            // What only the client's side does, or what only makes a transfer faster or shows more.
+            "--stats" | "--bwlimit" | "--compress-level" | "--info" | "--debug" | "--block-size" | "--fuzzy" | "--no-inc-recursive" => {}
+            _ => { return Err(unsupported(name)); }
+        }
+        return Ok();
+    }
+}
+
+fn unsupported(option: StringView) -> String {
+    var m = String.create();
+    m.format($"the option {option} is not supported");
+    return m;
+}
+
+fn textBytes(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.extend(text.bytes());
+    return out;
+}
+
+/// The words of a command, as a shell reads them: blanks between them, `'…'`, `"…"` and `\` around what is meant as it
+/// is, and `~` or `~user` in front. What only a shell can do is refused, and never run.
+public fn rsyncWords(
+    command: Slice<u8>,
+    home: borrow mut fn(StringView) -> Vector<u8>?,
+) -> Result<Vector<Vector<u8>>, String> {
+    var words = Vector<Vector<u8>>.create();
+    var at: usize = 0;
+    loop {
+        while (at < command.length && (command[at] == ' ' || command[at] == '\t')) { at += 1; }
+        if (at >= command.length) {
+            return Ok(words);
+        }
+        var word = Vector<u8>.create();
+        if (command[at] == '~') {
+            var end = at + 1;
+            while (end < command.length && isNameByte(command[end])) { end += 1; }
+            if (end == command.length || command[end] == '/' || command[end] == ' ') {
+                let name = StringView.fromUtf8(command[at + 1..end]) ?? "?";
+                word = home(name) ?? {
+                    var m = String.create();
+                    m.format($"~{name} has no home folder");
+                    return Err(m);
+                };
+                at = end;
+            }
+        }
+        var quote: u8 = 0;
+        while (at < command.length) {
+            let c = command[at];
+            at += 1;
+            if (c == 0) {
+                return Err(shellOnly(c));
+            }
+            if (quote == '\'') {
+                if (c == quote) { quote = 0; } else { word.push(c); }
+                continue;
+            }
+            if (c == '\\' && at < command.length) {
+                let next = command[at];
+                // Between double quotes a backslash is itself but for these.
+                if (quote == '"' && next != '"' && next != '\\' && next != '$' && next != '`') { word.push(c); }
+                word.push(next);
+                at += 1;
+                continue;
+            }
+            if (c == '$' || c == '`') {
+                return Err(shellOnly(c));
+            }
+            if (quote != 0) {
+                if (c == quote) { quote = 0; } else { word.push(c); }
+                continue;
+            }
+            match (c) {
+                '\'' | '"' => { quote = c; }
+                ' ' | '\t' => { break; }
+                '*' | '?' | '&' | '|' | ';' | '<' | '>' | '(' | ')' | '\n' | '\\' => { return Err(shellOnly(c)); }
+                _ => { word.push(c); }
+            }
+        }
+        if (quote != 0) {
+            return Err(String.from("a quote in the command is not closed"));
+        }
+        words.push(word);
+    }
+}
+
+fn isNameByte(c: u8) -> bool =>
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+
+fn shellOnly(c: u8) -> String {
+    var m = String.from("there is no shell here to read the ");
+    if (c < 32) { m.append("control character"); } else { m.appendChar(c as u32); }
+    m.append(" in the command: put a backslash before it if it belongs to a name");
+    return m;
+}
