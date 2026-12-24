@@ -1,0 +1,40 @@
+// Bytes that wait to go on, the first in the first out.
+
+/// A queue whose front moves on instead of its bytes moving down. They move only when at least as many have been taken as
+/// are left, so each byte moves about once, however small the pieces are that it is taken in.
+public struct Queue {
+    bytes: Vector<u8>;
+    /// How many bytes at the front have been taken.
+    gone: usize;
+
+    public fn create() -> Queue => Queue { bytes: Vector<u8>.create(), gone: 0 };
+
+    public fn length(borrow this) -> usize => this.bytes.length - this.gone;
+
+    public fn view(borrow this) -> Slice<u8> => this.bytes[this.gone..];
+
+    public fn add(borrow mut this, more: Slice<u8>) {
+        this.bytes.extend(more);
+    }
+
+    /// The first `count` bytes are done with.
+    public fn take(borrow mut this, count: usize) {
+        takeFront(mut this.bytes, mut this.gone, count);
+    }
+
+    public fn clear(borrow mut this) {
+        this.bytes.clear();
+        this.gone = 0;
+    }
+}
+
+/// Takes `count` more bytes off the front of `bytes`, of which `gone` are taken already.
+fn takeFront(bytes: borrow mut Vector<u8>, gone: borrow mut usize, count: usize) {
+    gone += count;
+    let left = bytes.length - gone;
+    if (gone >= left) {
+        bytes.copyWithin(gone, 0, left);
+        bytes.truncate(left);
+        gone = 0;
+    }
+}

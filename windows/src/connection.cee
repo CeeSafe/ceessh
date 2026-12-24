@@ -266,7 +266,7 @@ impl Connection {
         var i: usize = 0;
         while (i < this.leaving.length) {
             this.leaving[i].drain();
-            if (this.leaving[i].pending.length == 0) { this.leaving.swapRemove(i); } else { i += 1; }
+            if (this.leaving[i].pending.length() == 0) { this.leaving.swapRemove(i); } else { i += 1; }
         }
         return Ok();
     }
@@ -334,8 +334,8 @@ impl Connection {
             return Ok();
         }
         let used = f.drain();
-        if (used > 0) { this.server.consumed(id, used)?; }
-        if (f.inputDone && f.pending.length == 0 && !f.shut) {
+        if (used > 0) { this.server.consumed(id, used, preciseMillis())?; }
+        if (f.inputDone && f.pending.length() == 0 && !f.shut) {
             f.socket.finish();
             f.shut = true;
         }
@@ -407,20 +407,18 @@ impl Connection {
                 if (p.settle()) {
                     used = p.write(s.pending.view());
                     // What it has said must reach it before the pipe closes.
-                    gone = p.ended || (s.inputDone && s.pending.length == 0 && !p.busy && !s.isTerminal());
+                    gone = p.ended || (s.inputDone && s.pending.length() == 0 && !p.busy && !s.isTerminal());
                 }
             }
-            null => { used = s.pending.length; }
+            null => { used = s.pending.length(); }
         }
         if (gone) {
-            used = s.pending.length;
+            used = s.pending.length();
             s.input = null;
         }
         if (used > 0) {
-            let left = s.pending.length - used;
-            s.pending.copyWithin(used, 0, left);
-            s.pending.truncate(left);
-            this.server.consumed(id, used)?;
+            s.pending.take(used);
+            this.server.consumed(id, used, preciseMillis())?;
         }
         // The program's bytes, to the client.
         if (relay(mut this.server, id, mut s.output, false)?) {
@@ -518,16 +516,16 @@ impl Connection {
                 this.pace.touch(ticks(), id, null);
                 match (if (i < this.forwards.length) this.forwards[i].asBorrowMut() else null) {
                     Some(f) => {
-                        f.pending.extend(bytes.view());
+                        f.pending.add(bytes.view());
                         return Ok();
                     }
                     null => {}
                 }
                 let s = (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) ?? { return Ok(); };
                 if (s.inputDone) {
-                    return this.server.consumed(id, bytes.length);
+                    return this.server.consumed(id, bytes.length, preciseMillis());
                 }
-                s.pending.extend(bytes.view());
+                s.pending.add(bytes.view());
                 return Ok();
             }
             Event.Eof(id) => {
@@ -549,7 +547,7 @@ impl Connection {
                     match (this.forwards[i].take()) {
                         Some(f) => {
                             // What the client sent before it closed still goes where it was meant to.
-                            if (f.open && f.socket.isOpen() && f.pending.length > 0 && !f.shut) {
+                            if (f.open && f.socket.isOpen() && f.pending.length() > 0 && !f.shut) {
                                 this.leaving.push(f);
                             }
                         }

@@ -17,7 +17,7 @@ struct Forward {
     /// Whether the socket may have more to read, and may take more; until it says otherwise.
     readable: bool;
     writable: bool;
-    pending: Vector<u8>;
+    pending: Queue;
     /// The client sends no more; and we have said so to the other side.
     inputDone: bool;
     shut: bool;
@@ -29,7 +29,7 @@ struct Forward {
         open: open,
         readable: true,
         writable: true,
-        pending: Vector<u8>.create(),
+        pending: Queue.create(),
         inputDone: false,
         shut: false,
         outputDone: false,
@@ -38,17 +38,15 @@ struct Forward {
     /// Writes what the socket takes of the client's bytes; how many are done with.
     fn drain(borrow mut this) -> usize {
         var used: usize = 0;
-        while (used < this.pending.length && this.writable && !this.shut) {
-            match (this.socket.write(this.pending[used..])) {
+        while (used < this.pending.length() && this.writable && !this.shut) {
+            match (this.socket.write(this.pending.view()[used..])) {
                 Transfer.Moved(n) => { used += n; }
                 Transfer.Later => { this.writable = false; }
                 Transfer.Failed => { this.shut = true; } // it takes no more: what comes is dropped
             }
         }
-        if (this.shut) { used = this.pending.length; }
-        let left = this.pending.length - used;
-        this.pending.copyWithin(used, 0, left);
-        this.pending.truncate(left);
+        if (this.shut) { used = this.pending.length(); }
+        this.pending.take(used);
         return used;
     }
 }
