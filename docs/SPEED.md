@@ -144,7 +144,7 @@ When the program that reads a download goes away, as in `ssh host 'cat big' | he
 once. With ceessh 0.1.2 the client receives the rest for nothing, and an endless program never ends: one was still there
 after four minutes.
 
-**This is fixed after 0.1.2.** The client says that it has stopped reading (`eow@openssh.com`), and the server closes the
+**This is fixed in 0.1.3.** The client says that it has stopped reading (`eow@openssh.com`), and the server closes the
 program's pipes, so that the program ends. What the client still sends goes on to the program. A program at a terminal
 goes on until it is interrupted, and nothing more of it is sent.
 
