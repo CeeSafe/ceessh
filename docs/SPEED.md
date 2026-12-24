@@ -110,14 +110,14 @@ does SFTP, in the user's process and with the user's rights.
 
 - **What it gives:** differences only, many small files at once, resuming, deleting what is gone, on Windows and CosmoOS
   with nothing to install, and with people's own rsync as the client.
-- **How much:** protocol 27 first. OpenBSD's openrsync implements it and documents it in `rsync(5)`; gokrazy/rsync is another
-  implementation to compare with. Files, folders, links, times, permissions, `--delete`, `--partial` and `--checksum`;
-  not at first: ACLs, extended attributes, hard links, compression, or the rsync daemon.
+- **How much:** protocol 29. This report first said 27, without compression; [RSYNC.md](RSYNC.md) has the trials that
+  changed both, and the plan.
 - **The risk is security.** rsync 3.4.0 fixed a heap overflow in checksum lengths, and 3.5.0 (August 2026) fixed 33 problems,
   most of them about paths and symbolic links that lead out of the folder; two later ones let a client use up the CPU
   with crafted checksums. CeeSafe stops the first kind, not the others. So: open files relative to the target folder
   without following links, limit the work a checksum list can cause, and fuzz it like the SFTP server.
-- **Off unless asked for** at first, with a real `rsync` used where there is one.
+- **Off unless asked for.**
+- **Uploads are built** on Linux and macOS: [RSYNC.md](RSYNC.md).
 
 ### 4. A copying client of our own
 

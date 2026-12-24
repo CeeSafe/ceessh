@@ -17,6 +17,7 @@ tools/build.sh                         # unix/out/ceesshd
 ceesafec test                          # the library's tests; CEESSH_FUZZ=5000 for more damaged input
 python3 -I tools/interop.py            # against OpenSSH's, dropbear's and PuTTY's clients, and paramiko
 python3 -I tools/sftp_check.py         # the SFTP server's answers beside those of OpenSSH's
+python3 -I tools/rsync_check.py        # rsync uploads beside a real rsync, and clients that break its protocol (needs rsync)
 python3 -I tools/hostile.py            # against clients that break the protocol (needs paramiko)
 python3 -I tools/settings_check.py     # its settings, logins and forwarding, with OpenSSH's tools (as root, for a test user)
 python3 -I tools/timing.py             # whether the new cryptography's time depends on its secrets
@@ -30,6 +31,9 @@ unix/out/ceesshd -K /tmp/hostkey
 printf 'Port 2222\nHostKey /tmp/hostkey\nSubsystem sftp internal-sftp\n' > /tmp/ceesshd.conf
 unix/out/ceesshd -D -e -f /tmp/ceesshd.conf     # -D stays in the foreground, -e logs here and not to syslog
 ```
+
+With `Subsystem rsync internal-rsync` it takes uploads from `rsync` itself, with no rsync on this side:
+[docs/RSYNC.md](docs/RSYNC.md).
 
 `ceesshd -S` is the SFTP server alone, for another SSH server to run in place of OpenSSH's `sftp-server`.
 

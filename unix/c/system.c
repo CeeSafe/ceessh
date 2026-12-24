@@ -1,5 +1,7 @@
 /* The system's calls whose C types differ between Linux and macOS, with one set of types for CeeSafe, which takes one
  * declaration for a C name on every system; and what only macOS has: PAM, which checks passwords there. */
+#include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
 #include <stddef.h>
@@ -23,6 +25,7 @@ int32_t ceessh_check_account(const char *user, const char *host);
 void ceessh_confine_ready(void);
 int32_t ceessh_confine(void);
 void ceessh_time_text(int64_t seconds, char *into);
+int32_t ceessh_set_open(const char *path, uint64_t device, uint64_t inode, uint32_t user, uint32_t group, int32_t mode);
 
 /* link.cee and terminal.cee write these structs. */
 #if defined(__APPLE__)
@@ -50,6 +53,27 @@ int32_t ceessh_monotonic(int64_t *seconds, int64_t *nanoseconds) {
 void ceessh_time_text(int64_t seconds, char *into) {
     time_t when = (time_t)seconds;
     (void)ctime_r(&when, into);
+}
+
+/* Sets the owner (UINT32_MAX for as it is) and the permissions (-1 for as they are) of the file `path`, if that still is
+ * the one with these numbers, which the caller has open: whatever else has come to have the name stays as it is.
+ * 0, or 1 for a file that is another now, or 2 when it may not be done. */
+int32_t ceessh_set_open(const char *path, uint64_t device, uint64_t inode, uint32_t user, uint32_t group, int32_t mode) {
+    int how = O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+    int fd = open(path, O_RDONLY | how);
+    if (fd < 0 && errno == EACCES) fd = open(path, O_WRONLY | how);
+    if (fd < 0) return errno == EACCES || errno == EPERM ? 2 : 1;
+    struct stat s;
+    int32_t result = 0;
+    if (fstat(fd, &s) != 0 || (uint64_t)s.st_dev != device || (uint64_t)s.st_ino != inode) {
+        result = 1;
+    } else if ((user != UINT32_MAX || group != UINT32_MAX) && fchown(fd, (uid_t)user, (gid_t)group) != 0) {
+        result = 2;
+    } else if (mode >= 0 && fchmod(fd, (mode_t)mode) != 0) {
+        result = 2;
+    }
+    (void)close(fd);
+    return result;
 }
 
 uint32_t ceessh_umask(uint32_t mask) { return umask((mode_t)mask); }

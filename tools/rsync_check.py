@@ -1,0 +1,1123 @@
+#!/usr/bin/env python3
+"""
+rsync_check.py - uploads with real rsync clients to ceesshd (`Subsystem rsync internal-rsync`) and to a real rsync.
+
+    python3 -I tools/rsync_check.py [--server unix/out/ceesshd] [--client /usr/bin/rsync]... [--reference rsync]
+                                    [--rounds 60] [--seed 1] [--only TEXT]
+
+`random` makes folders, changes them, picks options, and sends the same to both servers: what is on disk afterwards, the
+names that the client lists and its exit status must be alike. The other checks are for single things, for files that
+`--delete` must leave, and for clients that break the protocol. Exit status 1 if one fails.
+"""
+
+import argparse
+import getpass
+import hashlib
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECKS = []
+
+
+def check(f):
+    CHECKS.append(f)
+    return f
+
+
+class Skip(Exception):
+    pass
+
+
+def run(command, ok=0, timeout=60, **kw):
+    r = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw)
+    if ok is not None and r.returncode != ok:
+        raise AssertionError(f"{' '.join(map(str, command))}\nstatus {r.returncode}, not {ok}\n{r.stdout[-800:]}\n{r.stderr[-1500:]}")
+    return r
+
+
+def same(got, want, what=""):
+    if got != want:
+        raise AssertionError(f"{what}: got {got!r}, not {want!r}")
+
+
+class Bed:
+    def __init__(self, server, clients, reference, folder):
+        self.dir, self.clients, self.reference = Path(folder), clients, reference
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.dir / "key")])
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.dir / "forced")])
+        run([server, "-K", str(self.dir / "host")])
+        (self.dir / "keys").write_text((self.dir / "key.pub").read_text() + 'command="echo forced: $SSH_ORIGINAL_COMMAND" '
+                                       + (self.dir / "forced.pub").read_text())
+        os.chmod(self.dir, 0o755)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        config = self.dir / "config"
+        config.write_text(f"Port {self.port}\nListenAddress 127.0.0.1\nHostKey {self.dir}/host\nAuthorizedKeysFile {self.dir}/keys\n"
+                          "StrictModes no\nPerSourcePenalties no\nMaxSessions 100\nMaxStartups 100\n"
+                          "Subsystem sftp internal-sftp\nSubsystem rsync internal-rsync\n")
+        self.log = open(self.dir / "log", "wb")
+        self.process = subprocess.Popen([server, "-De", "-f", str(config)], stderr=self.log, stdin=subprocess.DEVNULL)
+        end = time.time() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                break
+            except OSError:
+                if time.time() > end:
+                    sys.exit("the server does not listen:\n" + (self.dir / "log").read_text())
+                time.sleep(0.05)
+        # One connection for all, so that a run costs milliseconds. Its path has to be short.
+        self.mux = tempfile.mkdtemp(prefix="cs", dir="/tmp")
+        self.master = subprocess.Popen([*self.ssh(), "-o", f"ControlPath={self.mux}/m", "-MN", "x"], stdin=subprocess.DEVNULL)
+        while not os.path.exists(f"{self.mux}/m"):
+            time.sleep(0.02)
+        # The reference has no server: the client's command runs here.
+        fake = self.dir / "here"
+        fake.write_text('#!/bin/sh\nshift\nexec /bin/sh -c "$*"\n')
+        fake.chmod(0o755)
+        self.count = 0
+
+    def ssh(self, key="key"):
+        return ["ssh", "-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o",
+                "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "HostName=127.0.0.1", "-l", getpass.getuser(), "-p", str(self.port),
+                "-i", str(self.dir / key)]
+
+    def shell(self, key="key"):
+        return " ".join(self.ssh(key) + (["-o", f"ControlPath={self.mux}/m"] if key == "key" else []))
+
+    def stop(self):
+        self.master.terminate()
+        self.master.wait()
+        self.process.terminate()
+        self.process.wait()
+        shutil.rmtree(self.mux, ignore_errors=True)
+
+    def folder(self, name="d"):
+        self.count += 1
+        p = self.dir / f"{name}{self.count}"
+        p.mkdir()
+        return p
+
+    def send(self, client, options, sources, target, ok=0, reference=False, key="key", **kw):
+        there = ["-e", str(self.dir / "here"), f"--rsync-path={self.reference} --protocol=29"] if reference else ["-e", self.shell(key)]
+        return run([client, *options, *there, *map(str, sources), f"x:{target}"], ok=ok, **kw)
+
+
+def write(path, data=b"", mode=0o644, when=1_600_000_000):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(mode)
+    os.utime(path, (when, when))
+    return path
+
+
+def tree(folder, times=True, folder_times=True, modes=True):
+    """What is in a folder, for a comparison."""
+    out = {}
+    top = os.fsencode(folder)
+
+    def add(path, name):
+        s = os.lstat(path)
+        kind = stat.S_IFMT(s.st_mode)
+        mode = stat.S_IMODE(s.st_mode) if modes and not stat.S_ISLNK(s.st_mode) else None
+        when = int(s.st_mtime) if times and (folder_times or not stat.S_ISDIR(s.st_mode)) else None
+        if stat.S_ISDIR(s.st_mode) and s.st_mtime > time.time() - 3600:
+            when = "now"
+        if stat.S_ISREG(s.st_mode):
+            with open(path, "rb") as f:
+                data = hashlib.sha256(f.read()).hexdigest()[:12] + f" {s.st_size}"
+        else:
+            data = os.readlink(path) if stat.S_ISLNK(s.st_mode) else None
+        out[name] = (kind, mode, when, (s.st_uid, s.st_gid), data)
+        if stat.S_ISDIR(s.st_mode):
+            for n in sorted(os.listdir(path)):
+                add(path + b"/" + n, name + b"/" + n)
+    add(top, b"")
+    return out
+
+
+def differences(a, b):
+    lines = []
+    for n in sorted(set(a) | set(b)):
+        if a.get(n) != b.get(n):
+            lines.append(f"  {n!r}: ceessh {a.get(n)}, rsync {b.get(n)}")
+    return "\n".join(lines[:12])
+
+
+NAMES = ["a", "b", "c", "A b", "a.b", "a-b", "a0", "C2", ".x", "-n", "it's", 'q"q', "do$l", "[1]", "st*r", "ä", "日本", "x\\y", "keep", "z.o", "tab\tx",
+         "new\nline", "~", "#h", "x" * 200]
+if sys.platform == "linux":
+    # Names that are one on macOS, and one that is not text.
+    NAMES += ["B", "X\\Y", os.fsdecode(b"\xffodd")]
+
+
+def make_tree(r, folder, depth=0):
+    for name in r.sample(NAMES, r.randint(1, 7)):
+        make_one(r, folder / name, depth)
+
+
+def make_one(r, path, depth):
+    kind = r.random()
+    if kind < 0.3 and depth < 3:
+        path.mkdir()
+        make_tree(r, path, depth + 1)
+        path.chmod(r.choice([0o755, 0o755, 0o700, 0o750, 0o2755, 0o555]))
+        os.utime(path, (1_500_000_000, 1_500_000_000 + r.randint(0, 3)))
+    elif kind < 0.4:
+        os.symlink(r.choice(["a", "../b", "/etc/passwd", "nowhere", "keep"]), path)
+        os.utime(path, (1, 1_500_000_000 + r.randint(0, 2)), follow_symlinks=False)
+    else:
+        size = r.choice([0, 1, 5, 699, 700, 701, 1400, 5000, 40_000, 300_000, 600_000])
+        write(path, data_of(r, size), r.choice([0o644, 0o644, 0o600, 0o755, 0o444, 0o4755]), 1_500_000_000 + r.randint(0, 3))
+    if os.geteuid() == 0 and r.random() < 0.4:
+        # 4321 is nobody's number.
+        when = os.lstat(path)
+        os.chown(path, r.choice([0, 1, 4321]), r.choice([0, 2, 4321]), follow_symlinks=False)
+        if not path.is_symlink():
+            path.chmod(stat.S_IMODE(when.st_mode))
+
+
+def data_of(r, size):
+    # Half of it is easy to compress, and pieces of it come again.
+    piece = r.randbytes(min(size, 3000)) + b"the same words again " * 50
+    return (piece * (size // len(piece) + 1))[:size]
+
+
+def loosen(folder):
+    for at, folders, _ in os.walk(folder):
+        os.chmod(at, 0o755)
+        for f in folders:
+            if not os.path.islink(os.path.join(at, f)):
+                os.chmod(os.path.join(at, f), 0o755)
+
+
+def remove(path):
+    if path.is_dir() and not path.is_symlink():
+        loosen(path)
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def change_tree(r, folder):
+    """Makes an older state out of a copy of the source."""
+    folders = [Path(at) for at, _, _ in os.walk(folder)]
+    for at in folders:
+        if not at.is_dir() or os.path.realpath(at) != str(at):
+            continue
+        mode = stat.S_IMODE(at.stat().st_mode)
+        at.chmod(0o755)
+        for name in os.listdir(at):
+            p, what = at / name, r.random()
+            if what < 0.12:
+                remove(p)
+            elif what < 0.2:
+                remove(p)
+                make_one(r, p, 2 if r.random() < 0.5 else 3)
+            elif what < 0.45 and p.is_file() and not p.is_symlink():
+                data = bytearray(p.read_bytes())
+                p.chmod(0o644)
+                for _ in range(r.randint(1, 4)):
+                    k = r.randint(0, len(data))
+                    data[k:k + r.choice([0, 1, 10, 5000])] = r.randbytes(r.choice([0, 1, 9, 900]))
+                write(p, bytes(data), r.choice([0o644, 0o600]), 1_500_000_000 + r.choice([-50, 0, 0, 50]))
+            elif what < 0.55 and not p.is_symlink():
+                p.chmod(r.choice([0o700, 0o755]))
+        for name in r.sample(NAMES + ["extra", "more.o"], r.randint(0, 3)):
+            if not os.path.lexists(at / name):
+                make_one(r, at / name, 2)
+        os.utime(at, (1_500_000_000, 1_500_000_000 + r.randint(0, 9)))
+        at.chmod(mode if mode & 0o700 == 0o700 else 0o755)
+
+
+DELETES = ["--delete", "--delete-before", "--delete-after", "--delete-delay", "--delete-during"]
+RULES = ["--exclude=keep", "--exclude=*.o", "--exclude=/a", "--exclude=a/b", "--include=z.o", "--exclude=b/", "--filter=P extra", "--exclude=**/c",
+         "--exclude=[ab]", "--exclude=.x/***", "--filter=-p more.o", "--exclude=?", "--filter=R keep"]
+
+
+def pick_options(r, client):
+    o = [r.choice(["-a", "-a", "-a", "-rlt", "-r", "-rlpt", "-rt"])]
+    if r.random() < 0.7:
+        o.append("-i")
+    elif r.random() < 0.5:
+        o.append("-v")
+    for name, chance in (("-z", 0.4), ("-c", 0.15), ("-n", 0.1), ("-u", 0.1), ("-W", 0.1), ("-I", 0.1), ("-O", 0.1), ("--size-only", 0.07),
+                         ("--existing", 0.07), ("--ignore-existing", 0.07), ("--force", 0.1), ("--inplace", 0.15), ("--modify-window=1", 0.1),
+                         ("--numeric-ids", 0.1), ("--partial", 0.1)):
+        if r.random() < chance:
+            o.append(name)
+    if r.random() < 0.6:
+        o.append(r.choice(DELETES))
+        if r.random() < 0.5:
+            o += r.sample(RULES, r.randint(1, 3))
+        if r.random() < 0.15:
+            o.append("--delete-excluded")
+        if r.random() < 0.1:
+            # Not another number: which files go before the limit is not the same.
+            o.append("--max-delete=0")
+    return o
+
+
+def listing(output, options):
+    """The client's lines, but for those that say when and how much; a folder's order against its files' deletions is free."""
+    # Control characters in the server's own messages.
+    output = output.replace(b"new\nline", b"new?line").replace(rb"new\#012line", b"new?line")
+    output = re.sub(rb"(skipping non-regular file)(.*)", lambda m: m[1] + re.sub(rb"\\#\d{3}|[^ -~]", b"?", m[2]), output)
+    # A folder's time, which deletions in it change before or after rsync looks.
+    output = re.sub(rb"(?m)^\.d\.\.t", b".d...", output)
+    lines = output.decode("utf-8", "replace").split("\n")
+    # A folder that differs only in its time; and a file that --inplace had to be sent twice.
+    noise = re.compile(r"sent |total size|Transfer starting|sending incremental|building file|cannot delete non-empty|\.d\.+ |<f\.+ |(?!deleting).*/$")
+    return sorted({l for l in lines if l and not noise.match(l)})
+
+
+@check
+def random_folders(bed, args):
+    wrong = []
+    for client in bed.clients:
+        for seed in [args.at] if args.at else range(args.seed * 1000, args.seed * 1000 + args.rounds):
+            r = random.Random(seed)
+            top = bed.folder("r")
+            source, one, two = top / "source", top / "one", top / "two"
+            source.mkdir()
+            make_tree(r, source)
+            os.utime(source, (1, 1_500_000_005))
+            options = pick_options(r, client)
+            if r.random() < 0.85:
+                run(["cp", "-pPR", str(source), str(one)])
+                change_tree(r, one)
+                run(["cp", "-pPR", str(one), str(two)])
+                # `cp` does not keep a link's time everywhere.
+                for at, folders, files in os.walk(one):
+                    for p in (Path(at) / f for f in folders + files):
+                        if p.is_symlink():
+                            os.utime(two / p.relative_to(one), (1, os.lstat(p).st_mtime), follow_symlinks=False)
+            sources = [f"{source}/"] if r.random() < 0.8 else [source]
+            got = bed.send(client, options, sources, one, ok=None)
+            want = bed.send(client, options, sources, two, ok=None, reference=True)
+            times = any(o in options for o in ("-a", "-rlt", "-rlpt", "-rt"))
+            a, b = (tree(p, times=times, folder_times="-O" not in options) if p.exists() else {} for p in (one, two))
+            what = f"seed {seed}, {client} {' '.join(options)}"
+            partly = ("-n", "-u", "--existing", "--ignore-existing", "--size-only")
+            if got.returncode == 0 and ("-I" in options or "-c" in options) and not any(o in partly or "=" in o for o in options):
+                # Without a look at rsync: what is said to be done is done.
+                base = one if sources[0] != source else one / "source"
+                for at, _, files in os.walk(source):
+                    for p in (Path(at) / f for f in files):
+                        there = base / p.relative_to(source)
+                        if not p.is_symlink() and not (there.is_file() and there.read_bytes() == p.read_bytes()):
+                            wrong.append(f"{what}: {there} is not what was sent, in {top}")
+            if b"failed verification" in want.stderr and got.returncode == 0:
+                # macOS's client names blocks that --inplace has overwritten.
+                remove(top)
+                continue
+            if got.returncode == want.returncode and got.returncode in (23, 25):
+                # What could not go: rsync has made it writable by then.
+                for n in a:
+                    if n in b and a[n][0] == b[n][0] and a[n][4] == b[n][4]:
+                        b[n] = a[n]
+            if want.returncode == 23 and b"delete_file: unlink" in want.stderr and got.returncode == 0:
+                # rsync does not clear a read-only folder that is to make way for a file.
+                remove(top)
+                continue
+            if b"is not a folder here, and stays" in got.stderr:
+                # --ignore-existing, and a file where the client has a folder: rsync fails at each file in it.
+                remove(top)
+                continue
+            for n in a:
+                if n in b and a[n][0] == b[n][0] == stat.S_IFDIR and (a[n][2] == b[n][2] == "now" or (a[n][1] or 0) | 0o200 == b[n][1]):
+                    # A read-only folder that something had to stay in: it is read-only again here.
+                    b[n] = a[n]
+            for t in (a, b):
+                if b"" in t and sources[0] == source:
+                    # The target itself was not sent.
+                    t[b""] = t[b""][:2]
+            if "-a" not in options and "-p" not in options:
+                # A folder made in a set-group-ID one is one too on Linux; rsync loses that for those that are read-only.
+                for n in set(a) & set(b):
+                    if a[n][0] == b[n][0] == stat.S_IFDIR and a[n][1] == b[n][1] | 0o2000:
+                        b[n] = b[n][:1] + (a[n][1],) + b[n][2:]
+            if a != b or got.returncode != want.returncode:
+                wrong.append(f"{what}\n{differences(a, b)}\nceessh {got.returncode} {got.stderr.decode()}\nrsync {want.returncode} {want.stderr.decode()}\nin {top}")
+                continue
+            x, y = (listing(g.stdout.replace(os.fsencode(p), b"T"), options) for g, p in ((got, one), (want, two)))
+            if "--inplace" in options and client == "/usr/bin/rsync":
+                # Which files it has to send twice differs.
+                x, y = ([l for l in z if not l.startswith("<f")] for z in (x, y))
+            if x != y and not args.loose:
+                wrong.append(f"{what}: the listings differ\nceessh only: {[l for l in x if l not in y]}\nrsync only: {[l for l in y if l not in x]}\nin {top}")
+                continue
+            remove(top)
+    if wrong:
+        raise AssertionError(f"{len(wrong)} differ\n" + "\n\n".join(wrong[:8]))
+
+
+def random_pattern(r):
+    parts = []
+    for _ in range(r.choice([1, 1, 1, 2, 2, 3])):
+        parts.append("".join(r.choice(["a", "b", "c", "*", "**", "?", "[ab]", "[!a]", "[a-c]", "[[:alpha:]]", "\\a", "\\*", "x", "a*", "*c", "."])
+                             for _ in range(r.choice([1, 1, 1, 2, 2, 3]))))
+    return r.choice(["", "", "", "/", "**/"]) + "/".join(parts) + r.choice(["", "", "", "/", "/***", "/**", "/*"])
+
+
+@check
+def random_rules(bed, args):
+    """What `--delete` leaves of one folder, under rules of every form."""
+    client = bed.reference
+    wrong = []
+    for seed in [args.at] if args.at else range(args.seed * 1000, args.seed * 1000 + args.rounds * 2):
+        r = random.Random(seed)
+        top = bed.folder("p")
+        source, one, two = top / "source", top / "one", top / "two"
+        source.mkdir()
+        rules = []
+        for _ in range(r.randint(1, 4)):
+            kind = r.choice(["-", "-", "-", "+", "P", "R", "H", "S", "-!", "-r", "-s", "-p", "+p", "-/", "Pp"])
+            pattern = random_pattern(r)
+            rules.append(f"--filter={kind} {str(one) + '/' if '/' in kind else ''}{pattern}")
+        if r.random() < 0.3:
+            rules.append("--filter=" + r.choice([": .rules", ":- .rules", ":n .rules", ":e .rules", ":+ .rules", ":w- .rules"]))
+        if r.random() < 0.2:
+            rules.append("--delete-excluded")
+        lines = [r.choice(["", "- ", "P ", "+ "]) + random_pattern(r) for _ in range(3)]
+        plain = [w for w in rules if "+ ." in w or "- ." in w]
+        for at in (one, two):
+            r2 = random.Random(seed)
+            for a in ("a", "b", "ab", "c", "x.c", "*"):
+                for b in ("a", "bc", "c", "abc"):
+                    for c in ("a", "b", "cx"):
+                        if r2.random() < 0.7:
+                            write(at / a / b / c)
+                if r2.random() < 0.7:
+                    write(at / a / "x")
+                if r2.random() < 0.6:
+                    write(at / a / ".rules", "\n".join(l if plain else ("- " + l if l[1:2] != " " else l) for l in lines).encode())
+            for f in ("aa", "ba", "cc", "xa", "a.c"):
+                write(at / f)
+        source_rules = [w.replace(str(one), str(two)) for w in rules]
+        got = bed.send(client, ["-r", "--delete", *rules], [f"{source}/"], one, ok=None)
+        want = bed.send(client, ["-r", "--delete", *source_rules], [f"{source}/"], two, ok=None, reference=True)
+        a, b = (tree(p, times=False, modes=False) for p in (one, two))
+        ruled = {os.fsencode(p.name) for p in two.iterdir() if (p / ".rules").exists()}
+        if b"Unknown filter rule" in want.stderr and got.returncode and not any(p.split(b"/")[1] in ruled for p in set(b) - set(a)):
+            # rsync ends at such a rule in a file; here the deleting does, with that folder and all others that have one whole.
+            remove(top)
+            continue
+        if a != b or got.returncode != want.returncode:
+            wrong.append(f"seed {seed} {rules} {lines if any('.rules' in w for w in rules) else ''}\n  kept here only {sorted(set(a) - set(b))[:6]}\n"
+                         f"  kept by rsync only {sorted(set(b) - set(a))[:6]}\n  {got.returncode} {got.stderr.decode()[:300]} / {want.returncode} {want.stderr.decode()[:300]}")
+        remove(top)
+    if wrong:
+        raise AssertionError(f"{len(wrong)} differ\n" + "\n".join(wrong[:14]))
+
+
+class Raw:
+    """A client whose every byte is chosen here."""
+
+    def __init__(self, bed, options, target, version=29, own=False):
+        # `own`: a connection for this one alone, which then ends with it.
+        self.p = subprocess.Popen([*bed.ssh(), "-o", "ControlPath=" + ("none" if own else f"{bed.mux}/m"), "x", f"rsync --server {options} . {target}"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.data, self.messages = b"", []
+        self.send(struct.pack("<i", version))
+        head = self.p.stdout.read(8 if version >= 29 else 4)
+        self.version = struct.unpack("<i", head[:4])[0]
+        self.seed = head[4:8]
+
+    def send(self, *parts):
+        for b in parts:
+            self.p.stdin.write(struct.pack("<i", b) if isinstance(b, int) else b)
+        self.p.stdin.flush()
+
+    @staticmethod
+    def entry(name, data=b"", mode=0o100644, when=1_600_000_000, link=None, flags=0):
+        name = os.fsencode(name)
+        out = struct.pack("<H", 0x44 | flags) + struct.pack("<i", len(name)) + name + struct.pack("<iIi", len(data), when, mode)
+        return out + (struct.pack("<i", len(link)) + link if link is not None else b"")
+
+    def frame(self):
+        head = self.p.stdout.read(4)
+        if len(head) < 4:
+            return False
+        n = struct.unpack("<I", head)[0]
+        body = self.p.stdout.read(n & 0xFFFFFF)
+        if n >> 24 == 7:
+            self.data += body
+        else:
+            self.messages.append(((n >> 24) - 7, body))
+        return True
+
+    def take(self, n):
+        while len(self.data) < n:
+            if not self.frame():
+                raise AssertionError(f"the server ended: {self.messages} {self.p.stderr.read()}")
+        got, self.data = self.data[:n], self.data[n:]
+        return got
+
+    def asked(self):
+        """The next file that is asked for: its number, and its blocks' head. Changed folders and links go by."""
+        while True:
+            i = struct.unpack("<i", self.take(4))[0]
+            if i == -1:
+                return -1, None
+            flags = struct.unpack("<H", self.take(2))[0]
+            if flags & 0x8000:
+                head = struct.unpack("<4i", self.take(16))
+                self.take(head[0] * (4 + head[2]))
+                return i, head
+
+    def answer(self, i, head, tokens, whole):
+        self.send(struct.pack("<iH4i", i, 0x8000, *head), tokens, hashlib.new("md4", self.seed + whole).digest() if whole is not None else b"\0" * 16)
+
+    def end(self, cut=False):
+        """What it ends with, and all it said."""
+        try:
+            if cut:
+                self.p.stdin.close()
+            while self.frame():
+                pass
+            if not cut:
+                self.p.stdin.close()
+        except OSError:
+            pass
+        self.p.wait(20)
+        return self.p.returncode, b"".join(m for _, m in self.messages) + self.p.stderr.read()
+
+
+def md4_works():
+    try:
+        hashlib.new("md4", b"")
+    except ValueError:
+        # OpenSSL 3 has put it away: do without it.
+        table = [(0, 0, [3, 7, 11, 19]), (0x5A827999, 1, [3, 5, 9, 13]), (0x6ED9EBA1, 2, [3, 9, 11, 15])]
+
+        class Md4:
+            def __init__(self, data):
+                self.data = data
+
+            def digest(self):
+                m, s = self.data + b"\x80", [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
+                m += b"\0" * ((56 - len(m)) % 64) + struct.pack("<Q", len(self.data) * 8)
+                for at in range(0, len(m), 64):
+                    x, (a, b, c, d) = struct.unpack("<16I", m[at:at + 64]), s
+                    for add, kind, turns in table:
+                        order = [range(16), [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15], [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]][kind]
+                        for n, k in enumerate(order):
+                            f = [(b & c) | (~b & d), (b & c) | (b & d) | (c & d), b ^ c ^ d][kind]
+                            t, r = (a + (f & 0xFFFFFFFF) + x[k] + add) & 0xFFFFFFFF, turns[n % 4]
+                            a, d, c, b = d, c, b, ((t << r) | (t >> (32 - r))) & 0xFFFFFFFF
+                    s = [(p + q) & 0xFFFFFFFF for p, q in zip(s, (a, b, c, d))]
+                return struct.pack("<4I", *s)
+
+        old = hashlib.new
+        hashlib.new = lambda name, data=b"": Md4(data) if name == "md4" else old(name, data)
+
+
+def names_in(folder):
+    return sorted(str(p.relative_to(folder)) for p in Path(folder).rglob("*"))
+
+
+FOLDER = Raw.entry(".", mode=0o040755, flags=1)
+END = struct.pack("<Bi", 0, 0)
+
+
+@check
+def plain_raw_client(bed, args):
+    """The hostile clients are only worth something if a good one like them gets through."""
+    t = bed.folder("t")
+    c = Raw(bed, "-rtp", t)
+    same(c.version, 29)
+    data = b"hello" * 1000
+    c.send(FOLDER, Raw.entry("b", data), Raw.entry("a/c", b"xyz"), Raw.entry("a", mode=0o040700), END)
+    i, head = c.asked()
+    same((i, head), (1, (0, 0, 0, 0)))
+    c.answer(i, head, struct.pack("<i", 5000) + data + b"\0\0\0\0", data)
+    i, head = c.asked()
+    same(i, 3)
+    c.answer(i, head, struct.pack("<i", 1) + b"x" + struct.pack("<i", 2) + b"yz\0\0\0\0", b"xyz")
+    for _ in range(3):
+        same(c.asked()[0], -1)
+        c.send(-1)
+    same(c.asked()[0], -1)
+    same(c.end(), (0, b""))
+    same(names_in(t), ["a", "a/c", "b"])
+    same(((t / "b").read_bytes(), int((t / "b").stat().st_mtime), stat.S_IMODE((t / "a").stat().st_mode)), (data, 1_600_000_000, 0o700))
+
+
+@check
+def names_that_lead_out(bed, args):
+    for name in ("../out", "/tmp/out", "a/../../out", "..", "a/..", "a\0b", "", "x" * 5000, "a/" * 2047 + "../x"):
+        t = bed.folder("t") / "in"
+        t.mkdir()
+        c = Raw(bed, "-rtl", t)
+        try:
+            c.send(FOLDER, Raw.entry(name, b"x"), END)
+        except OSError:
+            pass
+        status, said = c.end()
+        same((status, names_in(t.parent)), (12, ["in"]), repr(name[:20]) + repr(said))
+    # The name begins as the one before it.
+    t = bed.folder("t")
+    c = Raw(bed, "-r", t)
+    c.send(Raw.entry(".x", b""), struct.pack("<BBB", 0x20, 1, 2) + b"./" + struct.pack("<iIi", 1, 1, 0o100644), END)
+    same((c.end()[0], names_in(t)), (12, []))
+
+
+@check
+def links_that_lead_out(bed, args):
+    # One the client sends, one that is there, and one that comes while the file does.
+    for way in ("sent", "there", "swapped"):
+        top = bed.folder("t")
+        t, out = top / "in", top / "out"
+        t.mkdir()
+        out.mkdir()
+        write(out / "f", b"old")
+        c = Raw(bed, "-rtl", t)
+        link = os.fsencode(out)
+        if way == "sent":
+            c.send(FOLDER, Raw.entry("d", link, 0o120777, link=link), Raw.entry("d/f", b"new"), Raw.entry("d/g", b"new"), END)
+        else:
+            if way == "there":
+                (t / "d").symlink_to(out)
+            else:
+                (t / "d").mkdir()
+            c.send(FOLDER, Raw.entry("d/f", b"new"), Raw.entry("d/g", b"new"), END)
+        rounds = 0
+        while rounds < 4:
+            i, head = c.asked()
+            if i == -1:
+                rounds += 1
+                if rounds < 4:
+                    c.send(-1)
+                continue
+            if way == "swapped" and not (t / "d").is_symlink():
+                (t / "d").rmdir()
+                (t / "d").symlink_to(out)
+            c.answer(i, head, struct.pack("<i", 3) + b"new\0\0\0\0", b"new")
+        status, said = c.end()
+        same((status, names_in(out), (out / "f").read_bytes()), (23, ["f"], b"old"), way + repr(said))
+        assert not [n for n in names_in(t) if "." in n], names_in(t)
+
+
+@check
+def wrong_answers(bed, args):
+    """Numbers that are not in the list, blocks that are not there, files that were not asked for."""
+    old = b"0123456789" * 200
+    for name, make in {
+        "a number past the end": lambda c, i, h: c.send(struct.pack("<iH", 9, 0x8000) + bytes(16)),
+        "a negative number": lambda c, i, h: c.send(struct.pack("<iH", -5, 0x8000) + bytes(16)),
+        "another file": lambda c, i, h: c.send(struct.pack("<iH", 0, 0x8000) + bytes(16)),
+        "other blocks": lambda c, i, h: c.send(struct.pack("<iH4i", i, 0x8000, h[0] + 5, *h[1:])),
+        "a block too far": lambda c, i, h: c.send(struct.pack("<iH4i", i, 0x8000, *h), -4),
+        "the last block of all": lambda c, i, h: c.send(struct.pack("<iH4i", i, 0x8000, *h), -0x80000000),
+        "a basis": lambda c, i, h: c.send(struct.pack("<iHB", i, 0x8800, 1) + bytes(16)),
+        "a round too many": lambda c, i, h: c.send(-1, -1, -1, -1, -1),
+        "the file twice": lambda c, i, h: [c.answer(i, h, b"\0\0\0\0", b"") for _ in range(2)],
+    }.items():
+        t = bed.folder("t")
+        write(t / "f", old, when=5)
+        c = Raw(bed, "-rt", t)
+        c.send(FOLDER, Raw.entry("f", b"x" * 1500), END)
+        i, head = c.asked()
+        same((i, head[0]), (1, 3))
+        try:
+            make(c, i, head)
+        except OSError:
+            pass
+        status, said = c.end()
+        same((status, names_in(t)), (12, ["f"]), name + repr(said))
+        if name != "the file twice":
+            same((t / "f").read_bytes(), old, name)
+
+
+@check
+def wrong_digests(bed, args):
+    for option in ("-rt", "-rtW", "-rt --inplace"):
+        for times in (1, 2):
+            t = bed.folder("t")
+            write(t / "f", b"old" * 700, when=5)
+            c = Raw(bed, option, t)
+            c.send(FOLDER, Raw.entry("e", b"g"), Raw.entry("f", b"new"), END)
+            # The wrong one is the last: what comes after must wait for all of it.
+            answers = []
+            rounds = 0
+            while rounds < 4:
+                i, head = c.asked()
+                if i == -1:
+                    rounds += 1
+                    if rounds < 4:
+                        c.send(-1)
+                    continue
+                answers.append(i)
+                good = i == 1 or answers.count(2) > times
+                if i == 2 and answers.count(2) == 2:
+                    same(head[2], 16 if option == "-rt" else 0, "the second time with whole checksums")
+                # Slowly, so that the server has long decided what comes next.
+                data = b"new" if i == 2 else b"g"
+                c.send(struct.pack("<iH4i", i, 0x8000, *head))
+                time.sleep(0.05)
+                c.send(len(data), data, 0, hashlib.new("md4", c.seed + data).digest() if good else bytes(16))
+            status, said = c.end()
+            same(answers.count(2), 2, option)
+            same((status, (t / "e").read_bytes(), names_in(t)), (0 if times == 1 else 23, b"g", ["e", "f"]), option + repr(said))
+            if times == 1:
+                same((t / "f").read_bytes(), b"new")
+            elif "inplace" not in option:
+                same((t / "f").read_bytes(), b"old" * 700)
+                assert b"wrong" in said, said
+
+
+@check
+def a_file_that_does_not_come(bed, args):
+    """The client could not open it: it ends the round without it, and nothing here changes."""
+    t = bed.folder("t")
+    write(t / "f", b"old", when=5)
+    c = Raw(bed, "-rt", t)
+    c.send(FOLDER, Raw.entry("f", b"new!"), END)
+    c.asked()
+    for _ in range(3):
+        same(c.asked()[0], -1)
+        c.send(-1)
+    same((c.end()[0], (t / "f").read_bytes()), (0, b"old"))
+
+
+@check
+def broken_connections(bed, args):
+    piece = b"n" * 40_000
+    for option, old, left in (("", None, None), ("", b"old", b"old"), ("--partial", None, piece), ("--partial", b"old", piece),
+                              ("--partial", b"o" * 50_000, b"o" * 50_000)):
+        t = bed.folder("t")
+        (t / "d").mkdir()
+        if old is not None:
+            write(t / "d/f", old, when=5)
+        c = Raw(bed, f"-rtpW {option}", t)
+        c.send(FOLDER, Raw.entry("d", mode=0o040555), Raw.entry("d/f", bytes(60_000)), END)
+        i, head = c.asked()
+        c.send(struct.pack("<iH4i", i, 0x8000, *head), 60_000, piece)
+        time.sleep(0.1)
+        same(c.end(cut=True)[0], 12)
+        f = t / "d/f"
+        same((names_in(t), f.read_bytes() if f.exists() else None), (["d", "d/f"] if left else ["d"], left), option)
+        same(stat.S_IMODE((t / "d").stat().st_mode), 0o555, "the folder's permissions")
+        if left == piece:
+            same(int(f.stat().st_mtime), 0, "a time that no next run takes for the whole file")
+        (t / "d").chmod(0o755)
+
+
+@check
+def lists_without_end(bed, args):
+    """Rules, users and files that would fill the memory."""
+    same_name = struct.pack("<BBBiIi", 0x20, 1, 0, 0, 1, 0o100644)
+    for what, options, data in (
+        ("too many filter rules", "-r --delete", (struct.pack("<i", 8002) + b"- " + b"x" * 8000) * 200),
+        ("too many users", "-ro", Raw.entry(".", mode=0o040755, flags=1) + bytes(5) + struct.pack("<iB", 5, 4) * 1 + b"none" + (struct.pack("<iB", 7, 4) + b"root") * 200_001),
+        ("too many files", "-r", Raw.entry("x") + same_name * 10_000_001),
+    ):
+        t = bed.folder("t")
+        c = Raw(bed, options, t)
+        try:
+            c.send(data)
+        except OSError:
+            pass
+        status, said = c.end()
+        assert status and what.encode() in said and not names_in(t), (what, status, said)
+
+
+def settled(t, wanted, seconds=8):
+    """The server has a moment to put things in order once nobody listens."""
+    end = time.time() + seconds
+    while names_in(t) != wanted and time.time() < end:
+        time.sleep(0.05)
+    time.sleep(0.2)
+    return names_in(t)
+
+
+@check
+def lost_connections(bed, args):
+    """The whole connection goes, and not only the client's input."""
+    piece = b"n" * 40_000
+    for how in (signal.SIGKILL, signal.SIGTERM):
+        for option, old, left in (("", None, None), ("", b"old", b"old"), ("--partial", None, piece), ("--partial", b"old", piece)):
+            t = bed.folder("t")
+            (t / "d").mkdir()
+            if old:
+                write(t / "d/f", old, when=5)
+            c = Raw(bed, f"-rtpW {option}", t, own=True)
+            c.send(FOLDER, Raw.entry("d", mode=0o040555), Raw.entry("d/f", bytes(60_000)), END)
+            i, head = c.asked()
+            c.send(struct.pack("<iH4i", i, 0x8000, *head), 60_000, piece)
+            time.sleep(0.2)
+            c.p.send_signal(how)
+            c.p.wait()
+            same(settled(t, ["d", "d/f"] if left else ["d"]), ["d", "d/f"] if left else ["d"], f"{how.name} {option}")
+            if left:
+                same((t / "d/f").read_bytes() == left, True, f"{how.name} {option}: what is left")
+            same(stat.S_IMODE((t / "d").stat().st_mode), 0o555, "the folder's permissions")
+            (t / "d").chmod(0o755)
+
+
+@check
+def the_run_after_a_broken_one(bed, args):
+    """What a broken upload leaves, the next one puts right: the bytes and the permissions."""
+    data = data_of(random.Random(9), 300_000)
+    for when in (1_600_000_000, 0):
+        s = bed.folder("s")
+        write(s / "f", data, mode=0o755, when=when)
+        for option in ("--partial", "--inplace", "--partial -u", "--inplace -u"):
+            for client in bed.clients:
+                t = bed.folder("t")
+                write(t / "f", b"o" * 300_000 if "inplace" in option else b"old", mode=0o755, when=-10 if when == 0 else 5)
+                c = Raw(bed, f"-rtW {option}", t)
+                c.send(FOLDER, Raw.entry("f", data, mode=0o100755, when=when), END)
+                i, head = c.asked()
+                c.send(struct.pack("<iH4i", i, 0x8000, *head), 300_000, data[:100_000])
+                time.sleep(0.1)
+                c.end(cut=True)
+                what = f"{client} {option} {when}"
+                assert (t / "f").read_bytes() != data
+                bed.send(client, ["-rt", *option.split()], [f"{s}/"], t)
+                same((t / "f").read_bytes() == data, True, what)
+                same((oct(stat.S_IMODE((t / "f").stat().st_mode)), int((t / "f").stat().st_mtime)), ("0o755", when), what)
+
+
+@check
+def files_put_in_the_way(bed, args):
+    """Someone else who may write in the target changes files there while they are sent."""
+    for option in ("-rt", "-rtp"):
+        t, secret = bed.folder("t"), write(bed.folder("v") / "secret", b"secret", mode=0o600)
+        c = Raw(bed, option, t)
+        c.send(FOLDER, Raw.entry("f", b"hello", mode=0o100666), END)
+        i, head = c.asked()
+        c.send(struct.pack("<iH4i", i, 0x8000, *head))
+        end = time.time() + 5
+        while not names_in(t) and time.time() < end:
+            time.sleep(0.02)
+        (coming,) = t.iterdir()
+        coming.unlink()
+        os.link(secret, coming)
+        c.send(5, b"hello", 0, hashlib.new("md4", c.seed + b"hello").digest())
+        for _ in range(3):
+            same(c.asked()[0], -1)
+            c.send(-1)
+        status, said = c.end()
+        same((oct(stat.S_IMODE(secret.stat().st_mode)), int(secret.stat().st_mtime), secret.read_bytes()), ("0o600", 1_600_000_000, b"secret"))
+        same(status, 23, repr(said))
+    # A pipe, which nobody writes to.
+    for option in ("-rt", "-rtc", "-rt --inplace"):
+        t = bed.folder("t")
+        write(t / "f", b"o" * 5000, when=5)
+        c = Raw(bed, option, t)
+        extra = hashlib.new("md4", b"hello").digest() if "c" in option.split()[0] else b""
+        c.send(FOLDER, Raw.entry("f", b"hello") + extra, END)
+        i, head = c.asked()
+        (t / "f").unlink()
+        os.mkfifo(t / "f")
+        c.send(struct.pack("<iH4i", i, 0x8000, *head), 5, b"he")
+        time.sleep(0.2)
+        try:
+            same(c.end(cut=True)[0], 12, option)
+        except subprocess.TimeoutExpired:
+            c.p.kill()
+            raise AssertionError(f"{option}: it waits for a pipe") from None
+
+
+@check
+def folders_with_one_name(bed, args):
+    t = bed.folder("t")
+    c = Raw(bed, "-r", t)
+    begun = time.time()
+    c.send(FOLDER, Raw.entry("d", mode=0o040755), struct.pack("<BBi", 0x80 | 0x02 | 0x01, 1, 0).replace(b"\x01\0\0\0\0", b"\x01d\0\0\0\0") * 400_000, END)
+    while c.asked()[0] != -1:
+        pass
+    c.end(cut=True)
+    same(names_in(t), ["d"])
+    assert time.time() - begun < 20, f"{time.time() - begun:.0f} s"
+
+
+@check
+def versions(bed, args):
+    t = bed.folder("t")
+    c = Raw(bed, "-r", t, version=28)
+    same(c.version, 29)
+    status, said = c.end()
+    assert status == 2 and b"too old" in said, (status, said)
+    c = Raw(bed, "-r", t, version=0x20485353)
+    status, said = c.end()
+    assert status == 2 and b"does not speak" in said, (status, said)
+    c = Raw(bed, "-r", t, version=32)
+    c.send(FOLDER, Raw.entry("f", b""), END)
+    same(c.asked()[0], 1)
+    c.end(cut=True)
+
+
+@check
+def damaged_streams(bed, args):
+    """A good client's bytes with changes: the server ends in some way it has chosen, and only touches its target."""
+    r = random.Random(args.seed)
+    big = data_of(r, 30_000)
+    for n in range(args.rounds * 5):
+        top = bed.folder("t")
+        t = top / "in"
+        t.mkdir()
+        write(t / "old", big[:20_000], when=5)
+        write(t / "keep/x", b"x")
+        options = r.choice(["-rtpl --delete", "-rtl", "-rtlz --delete-after", "-rtlc", "-logDtpr --inplace", "-rn --delete"])
+        c = Raw(bed, options, t)
+        rules = b"".join(struct.pack("<i", len(x)) + x for x in (b"- keep", b"P *.o", b": .rules")) + bytes(4) if "delete" in options else b""
+        extra = b"\1\0\0\0\2\0\0\0" if "o" in options.split()[0] else b""
+        digest = (lambda d: hashlib.new("md4", d).digest()) if "c" in options.split()[0] else (lambda d: b"")
+        ids = bytes(8) if extra else b""
+        body = (FOLDER + extra + Raw.entry("old", big) + extra + digest(big) + Raw.entry("l", b"abc", 0o120777) + extra + b"\3\0\0\0abc"
+                + Raw.entry("d", mode=0o040755) + extra + Raw.entry("d/new", b"new") + extra + digest(b"new"))
+        stream = bytearray(rules + body + b"\0" + ids + bytes(4))
+        for i, head, tokens in ((2, (29, 700, 2, 400), struct.pack("<i", -1) * 3 + struct.pack("<i", 4000) + big[:4000]), (4, (0, 0, 0, 0), b"\3\0\0\0new")):
+            stream += struct.pack("<iH4i", i, 0x8000, *head) + tokens + bytes(4) + bytes(16)
+        stream += b"\xff" * 12
+        for _ in range(r.randint(0, 4)):
+            k = r.randrange(len(stream) if r.random() < 0.3 else min(400, len(stream)))
+            what = r.random()
+            if what < 0.5:
+                stream[k] = r.choice([0, 1, 0xFF, 0x7F, 0x80, r.randrange(256)])
+            elif what < 0.7:
+                stream[k:k + 4] = r.choice([b"\xff\xff\xff\x7f", b"\xff\xff\xff\xff", b"\0\0\0\x80", bytes(4)])
+            elif what < 0.85:
+                del stream[k:k + r.randint(1, 30)]
+            else:
+                stream[k:k] = r.randbytes(r.randint(1, 30))
+        try:
+            c.send(bytes(stream))
+        except OSError:
+            pass
+        status, said = c.end(cut=True)
+        if status not in (0, 1, 3, 11, 12, 23) or b"panic" in said or names_in(top)[0] != "in" or [p for p in os.listdir(top) if p != "in"]:
+            raise AssertionError(f"round {n}: {options}, status {status}, {said!r}, in {top}")
+        remove(top)
+
+
+@check
+def targets(bed, args):
+    """Every way to say where the files go, beside a real rsync."""
+    for client in bed.clients:
+        for options, sources, target in (
+            ("-a", ["s/"], "new"), ("-a", ["s"], "new"), ("-a", ["s/"], "new/"), ("-a", ["f"], "new"), ("-a", ["f"], "new/"), ("-a", ["f", "g"], "new"),
+            ("-a", ["f"], "there"), ("-a", ["f"], "file"), ("-a", ["f", "g"], "file"), ("-a", ["s/"], "file"), ("-a", ["f"], "file/"), ("-a", ["s/"], "link"),
+            ("-a", ["f"], "filelink"), ("-a", ["f"], "a/b/new"), ("-a", ["s/"], "a/b/new"), ("-a", ["empty"], "new"), ("-a", ["empty/"], "new"), ("-a", ["empty"], "new/"), ("-a", ["empty"], "file"),
+            ("-a --delete-after", ["empty"], "new"), ("-a", ["empty"], "there"),
+            ("-ai", ["s/"], "new"), ("-an", ["s/"], "new"), ("-an", ["f"], "new"), ("-a", ["f"], "dangling"), ("-a", ["s/"], "there/../there/x"),
+            ("-a", ["gone", "f"], "there"), ("-ai --delete", ["s/", "gone"], "there"), ("-ai --delete --ignore-errors", ["s/", "gone"], "there"),
+            ("-a --mkpath", ["f"], "a/b/new"), ("-a --mkpath", ["s/"], "a/b/new"), ("-a --mkpath", ["f"], "a/b/new/"),
+        ):
+            if "--mkpath" in options and client == "/usr/bin/rsync":
+                continue
+            top = bed.folder("t")
+            for n in ("f", "g", "s/x", "s/y/z"):
+                write(top / n, n.encode())
+            (top / "empty").mkdir()
+            ends = []
+            for side in ("one", "two"):
+                at = top / side
+                for n in ("there/old", "file"):
+                    write(at / n, b"old")
+                (at / "link").symlink_to("there")
+                (at / "filelink").symlink_to("file")
+                (at / "dangling").symlink_to("nothing")
+                for n in ("link", "filelink", "dangling"):
+                    os.utime(at / n, (1, 1), follow_symlinks=False)
+                r = bed.send(client, options.split(), [str(top / s) for s in sources], f"{at}/{target}", ok=None, reference=side == "two")
+                ends.append((r, tree(at, folder_times=False)))
+            (a, x), (b, y) = ends
+            what = f"{client} {options} {sources} {target}"
+            if x != y or (a.returncode == 0) != (b.returncode == 0):
+                raise AssertionError(f"{what}\n{differences(x, y)}\n{a.returncode} {a.stderr.decode()}\n{b.returncode} {b.stderr.decode()}")
+            assert a.returncode in (0, 3, 11, 12, 23), (what, a.returncode, a.stderr, b.returncode, b.stderr)
+    home = Path.home()
+    name = f"rsync_check_{os.getpid()}"
+    try:
+        for target in (name, f"./{name}", f"~/{name}", f"~{getpass.getuser()}/{name}"):
+            write(bed.dir / "one file", target.encode())
+            bed.send(bed.clients[0], ["-a"], [bed.dir / "one file"], target)
+            same((home / name).read_bytes(), target.encode())
+            (home / name).unlink()
+    finally:
+        (home / name).unlink(missing_ok=True)
+
+
+@check
+def errors_while_files_come(bed, args):
+    """What goes wrong is told, and the rest arrives, also with a client that stops to listen."""
+    if sys.platform != "darwin":
+        raise Skip("needs macOS's chflags")
+    s, t = bed.folder("s"), bed.folder("t")
+    r = random.Random(3)
+    for n in range(40):
+        write(s / f"f{n:02}", r.randbytes(300_000))
+    locked = [t / f"f{n:02}" for n in (0, 20, 39)]
+    for client in bed.clients:
+        for p in t.iterdir():
+            remove(p) if p not in locked else run(["chflags", "nouchg", str(p)])
+        for p in locked:
+            write(p, b"old")
+            run(["chflags", "uchg", str(p)])
+        try:
+            got = bed.send(client, ["-a"], [f"{s}/"], t, ok=None)
+        finally:
+            for p in locked:
+                run(["chflags", "nouchg", str(p)])
+        same(got.returncode, 23, client)
+        same(got.stderr.count(b"ceessh: cannot replace"), 3, got.stderr)
+        same(sorted(p.name for p in t.iterdir() if p.read_bytes() == (s / p.name).read_bytes()),
+             sorted(p.name for p in s.iterdir() if t / p.name not in locked))
+
+
+@check
+def names_with_blanks(bed, args):
+    write(bed.dir / "src/x", b"x")
+    for client in bed.clients:
+        for name in ("a b", "it's", 'q"q', "do$l", "b\\c", "st*r", "a;b", "[x]", "~t", "(p)", "ä"):
+            t = bed.folder("t")
+            r = bed.send(client, ["-a"], [f"{bed.dir}/src/"], f"{t}/{name}", ok=None)
+            if client != "/usr/bin/rsync" and name != "st*r":
+                same((r.returncode, names_in(t)), (0, sorted([name, f"{name}/x"])), client + repr(r.stderr))
+            else:
+                # macOS's client does not quote; whatever comes of it, no other name is made up from what a shell would have done.
+                if r.returncode == 0:
+                    same(len(os.listdir(t)), 1, name)
+                else:
+                    assert b"ceessh: " in r.stderr and not os.listdir(t), (name, r.stderr, os.listdir(t))
+
+
+@check
+def refused_options(bed, args):
+    client = bed.reference
+    write(bed.dir / "src/x", b"x")
+    for option in ("-H", "-A", "-X", "-S", "-R", "-b", "-m", "-K", "--append", "--partial-dir=.p", "--temp-dir=/tmp", "--delay-updates", "--safe-links",
+                   "--max-size=3", "--link-dest=/tmp", "--compare-dest=/tmp", "--chown=1:1", "-x --delete", "--fake-super", "-d"):
+        t = bed.folder("t")
+        write(t / "old", b"old")
+        r = bed.send(client, ["-d" if option == "-d" else "-r", *option.split()], [f"{bed.dir}/src/"], t, ok=None)
+        # Some are the client's to do alone; the rest the server names, and changes nothing.
+        if r.returncode:
+            assert names_in(t) == ["old"], (option, names_in(t))
+            assert b"not supported" in r.stderr or b"protocol" in r.stderr, (option, r.stderr)
+        elif option in ("-H", "-S", "-R", "-b", "-x --delete", "--append", "--delay-updates", "--link-dest=/tmp"):
+            raise AssertionError(f"{option} was taken")
+
+
+@check
+def what_is_not_caught(bed, args):
+    """A forced command stays what it is, and a download, a terminal or another rsync are the shell's."""
+    r = bed.send(bed.clients[0], ["-a"], [bed.dir / "key.pub"], bed.dir / "never", ok=None, key="forced")
+    assert not (bed.dir / "never").exists() and r.returncode, r
+    r = run([*bed.ssh(), "x", "rsync --server --daemon --nothing"], ok=None)
+    assert b"ceessh" not in r.stderr, r.stderr
+    r = run([*bed.ssh("forced"), "x", "rsync --server -r . /nowhere"])
+    same(r.stdout, b"forced: rsync --server -r . /nowhere\n")
+    t = bed.folder("t")
+    write(bed.dir / "src/x", b"x")
+    run([bed.clients[0], "-a", "-e", bed.shell(), f"--rsync-path={bed.reference}", f"x:{bed.dir}/src/", str(t)])
+    same(names_in(t), ["x"])
+    run([bed.clients[0], "-a", "-e", bed.shell(), f"--rsync-path={bed.reference}", f"{bed.dir}/src/", f"x:{t}/y"])
+    same(names_in(t), ["x", "y", "y/x"])
+
+
+@check
+def names_that_differ_in_case(bed, args):
+    t = bed.folder("t")
+    write(t / "probe", b"")
+    if not (t / "PROBE").exists():
+        raise Skip("this disk tells them apart")
+    (t / "probe").unlink()
+    s = bed.folder("s")
+    write(s / "readme", b"new")
+    write(s / "Folder/x", b"x")
+    for option in ("--delete-before", "--delete-after", "--delete-delay"):
+        for client in bed.clients:
+            t = bed.folder("t")
+            write(t / "README", b"old", when=5)
+            write(t / "folder/x", b"x", when=5)
+            write(t / "gone", b"")
+            bed.send(client, ["-a", option], [f"{s}/"], t)
+            same((sorted(n.lower() for n in names_in(t)), (t / "readme").read_bytes()), (["folder", "folder/x", "readme"], b"new"), option)
+
+
+@check
+def a_small_change_in_a_big_file(bed, args):
+    r = random.Random(5)
+    s, t = bed.folder("s"), bed.folder("t")
+    data = bytearray(r.randbytes(200_000_000))
+    write(t / "f", bytes(data), when=5)
+    data[100_000_000:100_000_010] = b"different."
+    del data[150_000_000:150_000_100]
+    write(s / "f", bytes(data))
+    for client in bed.clients:
+        for z in ([], ["-z"]):
+            u = bed.folder("t")
+            os.link(t / "f", u / "f")
+            begun = time.time()
+            o = bed.send(client, ["-a", "--stats", *z], [f"{s}/"], u).stdout.decode()
+            sent = int(re.search(r"(?:Total bytes sent|Unmatched data): ([\d,]+)", o)[1].replace(",", ""))
+            assert sent < 400_000, o
+            same((u / "f").read_bytes() == data, True)
+            same((t / "f").stat().st_size, 200_000_000, "the other name of the old file")
+            print(f"         {client} {' '.join(z)} 200 MB: {sent} bytes sent, {time.time() - begun:.1f} s")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--server", default=str(ROOT / "unix/out/ceesshd"))
+    p.add_argument("--client", action="append", help="an rsync to upload with; again for another (all that are found)")
+    p.add_argument("--reference", default=None, help="the rsync to compare with (the first that is found and not Apple's)")
+    p.add_argument("--rounds", type=int, default=60)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--at", type=int, help="only the random round with this seed")
+    p.add_argument("--only", default="")
+    p.add_argument("--loose", action="store_true", help="do not compare what the client prints")
+    args = p.parse_args()
+    found = [c for c in ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "/usr/bin/rsync") if os.path.exists(c)]
+    clients = args.client or found
+    if not clients:
+        sys.exit("no rsync to test with")
+    reference = args.reference or next((c for c in found if b"openrsync" not in run([c, "--version"], ok=None).stdout), clients[0])
+    md4_works()
+    os.umask(0o022)
+    folder = tempfile.mkdtemp(prefix="rsync_check")
+    bed = Bed(os.path.abspath(args.server), clients, reference, os.path.realpath(folder))
+    failed = 0
+    try:
+        for c in CHECKS:
+            if args.only not in c.__name__:
+                continue
+            name, begun = c.__name__.replace("_", " "), time.time()
+            try:
+                c(bed, args)
+                print(f"ok       {name} ({time.time() - begun:.1f} s)", flush=True)
+            except Skip as e:
+                print(f"skipped  {name}: {e}", flush=True)
+            except (AssertionError, subprocess.SubprocessError, OSError, struct.error) as e:
+                failed += 1
+                print(f"FAILED   {name}: {e}", flush=True)
+    finally:
+        bed.stop()
+    if failed:
+        print(f"{failed} failed; the files are in {folder}")
+        sys.exit(1)
+    loosen(folder)
+    shutil.rmtree(folder)
+
+
+if __name__ == "__main__":
+    main()

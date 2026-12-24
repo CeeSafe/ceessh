@@ -530,7 +530,9 @@ fn startProgram(
     let closed = if (account.user != 0) readText("/etc/nologin") else null;
     let own = under(account.home.view(), ".ssh/rc");
     var rc: StringView = "";
-    if (!subsystem && !program.sftp) {
+    // On a terminal rsync cannot work, whoever answers.
+    let rsync = program.rsync && place.terminal.isNull();
+    if (!subsystem && !program.sftp && !rsync) {
         if (config.flag("permituserrc") && grant.userRc && File.status(own.view()).isOk()) {
             rc = own.view();
         } else if (File.status("/etc/ssh/sshrc").isOk()) {
@@ -598,7 +600,7 @@ fn startProgram(
     if (pid == 0) {
         unsafe {
             setsid();
-            if (program.sftp) { keepLog(); }
+            if (program.sftp || rsync) { keepLog(); }
             if (tty >= 0) {
                 control(tty, TIOCSCTTY, 0 as *mut void);
                 for (n in 0i32..3) { dup2(tty, n); }
@@ -628,6 +630,10 @@ fn startProgram(
             // In this process: there may be no file of this program's in the cage. It keeps nothing of the connection.
             closeOthers();
             serveSftpWith(program.command.asBorrow()!.view(), true);
+        }
+        if (rsync) {
+            closeOthers();
+            serveRsync(program.command.asBorrow()!.view());
         }
         unsafe {
             if (rc.length > 0 || told.length > 0) {

@@ -1,0 +1,216 @@
+# rsync built into ceessh
+
+Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **Step 1 is
+built: uploads, on Linux and macOS.** The next section says what it does; the rest is the plan, corrected where the
+work showed it wrong.
+
+## What works now
+
+With this line in the configuration, off by default, `rsync -a folder/ host:folder` needs no rsync on the server:
+
+    Subsystem rsync internal-rsync
+
+- **Options:** `-r -l -t -p -o -g -n -v -i -c -z -u -I -W -O`, `--delete` with all its timings, `--delete-excluded`,
+  `--max-delete`, `--force`, `--exclude`, `--include`, `--filter` with rules in files (`-F`), `--partial`, `--inplace`,
+  `--numeric-ids`, `--size-only`, `--existing`, `--ignore-existing`, `--modify-window`, `--mkpath`, `--timeout`.
+  Any other that reaches the server is refused by name, and nothing changes.
+- **Downloads** still need a real rsync on the server; so does an upload in a terminal (`ssh -t`). They go to the
+  user's shell as before.
+- **Speed:** as with a real rsync over the same connection: 1 GB in 5.4 s, 10,000 files of 4 KB in 3.5 s (rsync: 5.4
+  and 3.3 s), on one Mac.
+
+- **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
+  `git-shell` as its shell, and a key or password to log in with, can upload once this line is there. A `Match` block
+  with `ForceCommand` prevents it.
+- **If the connection breaks,** the old file stays as it was. `--partial` keeps what has come under the file's name,
+  dated 1970 or before, so that the next run finishes it; `--inplace` leaves a damaged file dated the same way.
+
+Where it differs from rsync on purpose:
+
+| | rsync | ceessh |
+|---|---|---|
+| `-x` with `--delete` | with protocol 29, can empty a folder of the target where the source has another disk mounted | refused |
+| A file of rules (`-F`) that cannot be understood | ends the transfer | copies everything, stops deleting at that point, exit 23 |
+| Devices, sockets and pipes | made, for root | left out with a message |
+| `--inplace` when the first try fails | sends differences again | asks for the whole file, because macOS's client refers to parts already overwritten: a real rsync then leaves a damaged file, with exit 23 |
+
+`tools/rsync_check.py` compares it with a real rsync.
+
+## In short
+
+- **What:** when a client runs `rsync --server …`, ceessh answers itself, as it does for SFTP. People keep their own
+  rsync as the client; the server needs none.
+- **For whom:** Windows and CosmoOS, which have no rsync. Where both sides have rsync, it already works through
+  ceessh, and this adds nothing.
+- **Protocol 29**, not 27 as SPEED.md first said: with 27, macOS's own client can delete files it was told to protect.
+- **The largest danger is lost files, not break-ins:** a mistake in `--delete` erases what it should keep.
+- **Off unless one line of the configuration turns it on.**
+- **Order:** uploads on Unix, downloads on Unix, Windows, CosmoOS, then accounts limited to one folder. Each step is
+  of use by itself, and is a place to stop.
+
+## What was tried
+
+rsync 3.5.1 (Homebrew) and macOS's own `/usr/bin/rsync` (openrsync, protocol 29) as clients, against rsync 3.5.1 made
+to speak an older protocol with `--protocol`.
+
+**An old protocol costs no speed.** Through ceessh 0.1.3 with 100 ms there and back, the login taken off, the middle
+of 3 runs, up / down in seconds:
+
+| | 27 | 29 | 31 | 32 |
+|---|---|---|---|---|
+| 100 files of 4 KB | 0.43 / 0.53 | 0.48 / 0.52 | 0.72 / 0.76 | 0.65 / 0.82 |
+| 2000 files of 4 KB | 1.30 / 1.66 | 1.34 / 1.46 | 1.31 / 1.75 | 1.72 / 1.58 |
+| 64 MB, 4 KB of it changed | 0.89 / 1.05 | 0.88 / 0.88 | 0.71 / 0.93 | 0.89 / 1.17 |
+
+`scp -r` took 46.9 s for the same 100 files.
+
+**Below 29, filter rules are lost.** `--delete --filter='P keep'` asks to keep the file `keep`:
+
+| Client | Server speaks 27 or 28 | Server speaks 29 or later |
+|---|---|---|
+| macOS's | **deletes `keep`, says nothing, exit 0** | keeps it |
+| rsync 3.5.1 | keeps it | keeps it |
+
+rsync 3.5.1 also refuses `-F` (rules in files) below 29: "filter rules are too modern for remote rsync".
+
+**What 29 cannot do:** ACLs (`-A`) and extended attributes (`-X`). rsync 3.5.1 says so and stops. Times are whole
+seconds, from 1970 to 2106.
+
+**The rest works with 29 from both clients**, where the client has the option: `-a`, `-z`, `-c`, `-H`, `-S`,
+`--delete` and `--delete-after`, `--exclude`, `--inplace` with `--partial`, `--append`, `--backup`, `--numeric-ids`,
+`--link-dest`. These trials show that the protocol allows it, not that ceessh will do all of it.
+
+## What to build
+
+### Turning it on
+
+    Subsystem rsync internal-rsync
+
+This is a line OpenSSH's `sshd` can read too, so a shared configuration keeps working. With it, a command whose first
+two words are `rsync --server` is answered inside ceessh, in the user's own process and with the user's rights.
+Without it, everything is as today.
+
+- **A real rsync stays within reach:** `--rsync-path=/usr/bin/rsync` on the client, since only the bare name is
+  caught. SPEED.md suggested using a real rsync by itself where there is one. An explicit line is better: the same
+  command then always reaches the same program.
+- **`ForceCommand` and a key's `command=` come first**, as for SFTP. An account limited to `internal-sftp` gets no
+  rsync.
+
+### Options
+
+| | |
+|---|---|
+| **First** | done, for uploads: see [What works now](#what-works-now) |
+| **Later, if missed** | `-H`, `-S`, `-R`, `--append`, `--backup`, `--link-dest`, `--files-from`, `-s` |
+| **Not** | `-A`, `-X`, protocol 30 and later, the rsync daemon, `--fake-super`, writing devices |
+
+- **An option that is not known stops the transfer** before anything changes, with its name in the message. Ignoring
+  one could lose files. rsync shows such a message from the server, followed by its own "connection unexpectedly
+  closed".
+- **`-z` moves from "not at first" to "first"**, since `rsync -avz` is what most people type. `lib/std` has the
+  compression; the old form of it, where unchanged blocks also enter the dictionary, has to be tried early.
+- **`-a` asks for devices (`-D`).** They are skipped with a message, and the rest is copied.
+- **Owners** are set only when root logs in, as rsync does.
+
+### Without a shell
+
+Today the user's shell reads the command. ceessh would have to do that part itself, on Windows too:
+
+- the quoting that rsync adds: a file `zz y` arrives as `zz\ y`;
+- `~` and `~/`;
+- the wildcards of a download, `host:dir/*.txt`, which arrive as typed.
+
+Nothing else: no variables, no `$(…)`, no `;`. Text that needs them is refused, not run.
+
+### In the code
+
+- `src/`: the protocol without I/O, as `sftp.cee` is: options, rules, the file list, matching, and MD4, which protocol
+  29 needs and `lib/std` does not have. It works on a trait for files, as SFTP does.
+- `unix/` and `windows/`: that trait, and the loop that moves the bytes. One process, which must never wait to write
+  while the client waits to write too.
+- An estimate: 3000 to 4000 lines with the tests, against 1000 for SFTP's protocol.
+
+**Sources.** Apple's openrsync implements 29, and the older openrsync documents 27 in `rsync(5)`; both have the ISC
+licence. gokrazy/rsync (BSD) is a second one to compare with. rsync itself is under the GPL: use its manual, its
+release notes and its behaviour, not its code.
+
+## Keeping files safe
+
+Someone who logs in can already change everything that this could change, with SFTP or a shell. So the first question
+is not what an attacker gains but what a mistake destroys.
+
+**`--delete`:**
+
+1. Nothing is deleted until the whole file list and every rule have arrived and been understood.
+2. Nothing is deleted if the client reports that it could not read some of its own files, as rsync does.
+3. Deleting stays in folders that the list names, never above the target, and never goes through a link.
+4. On disks where `Photo` and `photo` are one file (Windows, macOS), names are compared as the disk does. Otherwise a
+   new spelling could delete the file that was just copied.
+
+**Copying:** a new file is written beside the old one, checked against the client's checksum, and only then takes its
+name. With `--inplace` that is impossible, as in rsync.
+
+## Keeping attackers out
+
+rsync's own release notes list what went wrong there: 3.4.0, 3.4.3, 3.5.0 (33 problems) and 3.5.2. What of it applies:
+
+| What went wrong in rsync | What ceessh does |
+|---|---|
+| Another user of the computer swaps a folder for a link during a transfer, and files are read or written elsewhere. Matters most when root copies. | The target that the client names may be reached through links. Below it none is followed: CeeSafe's file calls take `noSymbolicLinks` (Linux, macOS). |
+| Names that lead out of the target: `../x`, `/x` | The list is refused as a whole. On Windows also names with `\` or `:`, and those of devices such as `CON`. |
+| Lengths and counts from the client that overflow | Every one has a limit. CeeSafe stops the program where C would write past the end. |
+| Checksums made to collide, so that each byte costs a long search | A limit on the blocks compared at each position |
+| Compressed data that grows without end | Unpacked in pieces, straight to the disk: it can fill the user's disk, as any upload can, not the memory |
+| Lists that fill the memory | Limits: 10 million files, 1 GB of names, 1 MB of rules, 200,000 users and groups |
+| Rules that name a file to read (`merge`), and errors that repeat its text | Read only below the target; errors give file and line, not the text |
+| Control characters in names, shown in logs | Escaped, as for SFTP |
+
+**Windows is the open question.** CeeSafe's calls that refuse links do not exist there yet. Windows can open a file
+relative to an open folder without following links (`NtCreateFile`), but that has to be tried on the PC first. If it
+does not work, Windows gets ordinary accounts only, with this said in the documents, and no accounts limited to a
+folder.
+
+MD4 and rsync's short block checksums are weak. They detect damage; SSH is what protects the data on its way.
+
+## Order of work
+
+| Step | What | Done when |
+|---|---|---|
+| 1 | **Uploads, Linux and macOS**, with `--delete`, rules and `-z`. **Done.** | both clients give the same result as with a real rsync |
+| 2 | **Downloads, Linux and macOS**, with wildcards | the same, the other way |
+| 3 | **Windows**, both ways, beginning with the trial of `NtCreateFile` | the same tests pass on the PC |
+| 4 | **CosmoOS** and a release | its boot test copies a folder both ways, changes it, copies again |
+| 5 | **Accounts limited to one folder**: `internal-rsync -d DIR`, and `-R` for reading only | tests that try to get out fail to |
+
+Unix comes first although it needs this least, because there a real rsync can do the same job beside it for
+comparison.
+
+**Tests**, from step 1 on:
+
+- **Beside a real rsync:** random folders, changes and options, sent to ceessh and to rsync; both must leave the same
+  files.
+- **Files that must survive:** every way of asking `--delete` to keep something, from both clients.
+- **Damage:** lists, rules, checksums and data changed at random, as for SFTP (`CEESSH_FUZZ`).
+- **Hostile clients:** one test for each row of the table above, and links swapped during a transfer.
+- **Broken connections** at every stage: the old file is still whole.
+
+Nobody outside has reviewed ceessh, and this would add much code that handles files. That is why it stays off by
+default.
+
+## What else could be done
+
+- **Nothing:** `scp` and SFTP work on Windows and CosmoOS, slowly with many small files.
+- **CosmoOS alone:** packaging the real rsync, if it builds there, is probably less work than steps 1, 2 and 4. It
+  would not help Windows. Not tried.
+- **Windows alone:** the rsync builds I know of need Cygwin or MSYS2 beside them, and have to be installed on each PC.
+
+So this is worth building if Windows matters. If only CosmoOS does, try the package first.
+
+## Sources
+
+- rsync's [release notes](https://github.com/RsyncProject/rsync/blob/master/NEWS.md), [security
+  policy](https://github.com/RsyncProject/rsync/blob/master/SECURITY.md) and
+  [manual](https://download.samba.org/pub/rsync/rsync.1), read on 2026-12-24
+- [Apple's openrsync](https://github.com/apple-oss-distributions/rsync), protocol 29
+- [openrsync's rsync(5)](https://github.com/kristapsdz/openrsync/blob/master/rsync.5), protocol 27
+- [gokrazy/rsync](https://github.com/gokrazy/rsync), protocol 27

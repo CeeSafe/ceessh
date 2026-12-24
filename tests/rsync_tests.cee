@@ -1,0 +1,192 @@
+// rsync's parts that need no files: MD4, the client's command, its rules, and the order of the list.
+// tools/rsync_check.py has the rest, with real clients.
+
+@test
+fn md4IsTheRfcs() -> Result<void, TestFailure> {
+    for (pair in [
+        "|31d6cfe0d16ae931b73c59d7e0c089c0", "a|bde52cb31de33e46245e05fbdbd6fb24", "abc|a448017aaf21d8525fc10ae87aa6729d",
+        "message digest|d9130a8164549fe818874806e1c7014b", "abcdefghijklmnopqrstuvwxyz|d79e1c308aa5bbcdeea8ed63df412da9",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789|043f8582f241db351ce627e153e7f0e4",
+        "12345678901234567890123456789012345678901234567890123456789012345678901234567890|e33b4ddc9c38f2199c3e7b164fcc0536",
+    ]) {
+        let h = pair.splitOnce("|")!;
+        let digest = Md4.of(h.left.bytes());
+        Check.equalBytes(hexBytes(h.right).view(), digest[..])?;
+        // In pieces of every length.
+        for (n in 1usize..70) {
+            var m = Md4.create();
+            var at: usize = 0;
+            while (at < h.left.length) {
+                let to = (at + n).min(h.left.length);
+                m.update(h.left.bytes()[at..to]);
+                at = to;
+            }
+            let again = m.finish();
+            Check.equalBytes(digest[..], again[..])?;
+        }
+    }
+    return Ok();
+}
+
+fn homeFor(name: StringView) -> Vector<u8>? {
+    if (name == "nobody") {
+        return null;
+    }
+    var out = Vector<u8>.create();
+    out.extend((if (name.length == 0) "/home/me" else "/home/other").bytes());
+    return Some(out);
+}
+
+/// The words with `|` between them, or `!`.
+fn shellWords(command: StringView) -> String {
+    var out = String.create();
+    match (rsyncWords(command.bytes(), (n) => homeFor(n))) {
+        Ok(words) => {
+            for (w in words.view()) {
+                if (out.length > 0) { out.append("|"); }
+                out.append(StringView.fromUtf8(w.view()) ?? "?");
+            }
+        }
+        Err(_) => { out.append("!"); }
+    }
+    return out;
+}
+
+@test
+fn commandsAreReadAsAShellDoes() -> Result<void, TestFailure> {
+    for (pair in [
+        "rsync --server . a=rsync|--server|.|a", "a  b\t c =a|b|c", "a\\ b=a b", "'a b'\"c d\"=a bc d", "it\\'s=it's", "'a\\b'=a\\b", "\"a\\b\\\"\"=a\\b\"",
+        "x\\$y=x$y", "'$x;`'=$x;`", "~/x=/home/me/x", "~=/home/me", "~other/x=/home/other/x", "a~=a~", "\\~=~", "'~'/x=~/x", "[a]=[a]", "~nobody/x=!",
+        "a;b=!", "a|b=!", "$x=!", "\"$x\"=!", "`x`=!", "a>b=!", "a&=!", "(a)=!", "a*=!", "a?=!", "'a=!", "\"a=!", "a\nb=!", "a\\*=a*", "''=",
+    ]) {
+        let h = pair.splitOnce("=")!;
+        let got = shellWords(h.left);
+        Check.equalText(h.right, got.view())?;
+    }
+    return Ok();
+}
+
+fn optionsOf(command: StringView) -> Result<RsyncOptions, String> {
+    let words = rsyncWords(command.bytes(), (n) => homeFor(n))?;
+    return RsyncOptions.read(words.view());
+}
+
+@test
+fn optionsOfBothClients() -> Result<void, TestFailure> {
+    // rsync 3.5.1's words, and those of macOS.
+    let Ok(new) = optionsOf("-vlogDtprze.iLsfxCIvu --delete-delay --log-format=%i --partial --max-delete=5 . a/b") else {
+        return Check.fail("3.5.1");
+    };
+    Check.isTrue(
+        new.recursive && new.links && new.times && new.permissions && new.owners && new.groups && new.devices && new.specials && new.compress,
+        "-az",
+    )?;
+    Check.isTrue(new.delete && new.deleteDelay && !new.deleteAfter && new.itemized && new.partial && new.maxDelete == Some(5), "long")?;
+    // The letters after `e` are not options.
+    Check.isTrue(!new.ignoreTimes && !new.checksum && !new.update && !new.oneFileSystem, "after e")?;
+    Check.equalBytes("a/b".bytes(), new.target.view())?;
+    let Ok(old) = optionsOf("-g -l -o -p -D -r -t -v -z --dirs --delete-before --ignore-non-existing . x") else {
+        return Check.fail("macOS");
+    };
+    Check.isTrue(old.recursive && old.compress && old.delete && old.existing && old.verbose == 1, "macOS")?;
+    let Ok(plain) = optionsOf("-r .") else { return Check.fail("no target"); };
+    Check.equalBytes(".".bytes(), plain.target.view())?;
+    // What could lose files if it were left out, or is not known.
+    for (bad in [
+        "-r --backup . a", "-rH . a", "-rA . a", "-rX . a", "-rS . a", "-rR . a", "-rb . a", "-rx --delete . a", "--delete . a", "-r --append . a",
+        "-r --partial-dir .p . a", "-r --link-dest=/x . a", "-r --delay-updates . a", "-d . a", "--dirs . a", "-r --nonsense . a", "-r . a b", "-r a",
+        "-r", "", "-r --max-delete=x . a", "-r --files-from=x . a", "-r --compress-choice=zstd . a", "-r --sender . a",
+    ]) { Check.isTrue(optionsOf(bad).isErr(), bad)?; }
+    Check.isTrue(optionsOf("-rx . a").isOk(), "-x alone")?;
+    return Ok();
+}
+
+@test
+fn wildcards() -> Result<void, TestFailure> {
+    for (good in [
+        "*|", "*|abc", "a*c|abc", "a?c|abc", "*.o|x.o", "**|a/b", "a/**/z|a/b/c/z", "a/**|a/b", "**/c|a/b/c", "[ab]|a", "[!ab]|c", "[^ab]|c", "[a-c]x|bx",
+        "[]]|]", "[]a]|a", "\\*|*", "a\\?|a?", "[[:digit:]]|5", "[[:alpha:][:digit:]_]|_", "[\\]]|]", "[a\\-z]|-", "*a*b*|xaxbx", "*/b|a/b", "a**c|a/b/c",
+        "**a*b|x/ay/ab",
+    ]) {
+        let h = good.splitOnce("|")!;
+        Check.isTrue(wildMatches(h.left.bytes(), h.right.bytes()), good)?;
+    }
+    for (bad in [
+        "*|a/b", "?|/", "a?c|a/c", "[!a]|/", "a*|b", "[ab]|c", "[!ab]|a", "[a-c]|d", "[ab|a", "\\*|a", "a/*/z|a/b/c/z", "[[:digit:]]|a", "|a", "a|", "**/c|a/b",
+    ]) {
+        let h = bad.splitOnce("|")!;
+        Check.isTrue(!wildMatches(h.left.bytes(), h.right.bytes()), bad)?;
+    }
+    // Work that would never end if every star were tried with every other.
+    var long = Vector<u8>.create();
+    long.resize(4000, 'a');
+    var many = String.create();
+    for (i in 0..200) { many.append("a*"); }
+    many.append("b");
+    Check.isTrue(!wildMatches(many.view().bytes(), long.view()), "many stars")?;
+    return Ok();
+}
+
+/// `rules|path`, the rules with `,` between them; a folder's path ends in a slash.
+fn stays(text: StringView, excluded: bool) -> bool {
+    let h = text.splitOnce("|")!;
+    var rules = RsyncRules.create(excluded);
+    for (r in h.left.split(",")) { rules.add(r.bytes()) !; }
+    var path = String.from("/t/");
+    let folder = h.right.endsWith("/");
+    path.append(if (folder) h.right[..h.right.length - 1] else h.right);
+    return rules.keeps(path.view().bytes(), 2, folder, false);
+}
+
+@test
+fn rules() -> Result<void, TestFailure> {
+    for (kept in [
+        "- keep|keep", "- keep|a/b/keep", "- /keep|keep", "- a/b|x/a/b", "- b/|x/b/", "- *.o|a/x.o", "-r keep|keep", "P keep|keep", "protect keep|keep",
+        "exclude keep|keep", "- a/***|a/", "- a/***|a/b/c", "- **/x|a/b/x", "+ b,- *|c", "- foo/*/bar|x/foo/y/bar", "-! *.o|a.c", "-_keep|keep", "-/ /t/a|a",
+        "H x,- x|x", "- **/x|x", "- a**b|x/ab",
+    ]) { Check.isTrue(stays(kept, false), kept)?; }
+    for (gone in [
+        "- keep|other", "- /keep|a/keep", "- b/|b", "+ keep,- *|keep", "S keep|keep", "H keep|keep", "-s keep|keep", "R keep,- *|keep", "risk keep,- keep|keep",
+        "- a/***|b/a2", "- keep,!|keep", "- a/b|a", "- /**/x|x", "-! *.o|a.o",
+    ]) { Check.isTrue(!stays(gone, false), gone)?; }
+    // With --delete-excluded only those that name this side.
+    Check.isTrue(!stays("- keep|keep", true), "excluded goes")?;
+    Check.isTrue(stays("P keep|keep", true) && stays("-r keep|keep", true), "protected stays")?;
+    for (bad in ["", "keep", "x keep", "-", "- ", "-z a", "-C", ": a/b", ". file", "merge file", "hidex a", ":- "]) {
+        var r = RsyncRules.create(false);
+        Check.isTrue(r.add(bad.bytes()).isErr(), bad)?;
+    }
+    return Ok();
+}
+
+@test
+fn listOrder() -> Result<void, TestFailure> {
+    // As protocol 29 numbers them; a folder ends in a slash here.
+    let order = ["/", "a", "a.c", "b", "z", "A/", "A/x", "A/B/", "A/B/c", "a-b/", "a-b/z", "a.b/", "a.b/a", "a/", "a/b", "a/c/", "a/c/d", "ab/", "ä/"];
+    for (i in 0..order.length) {
+        for (k in 0..order.length) {
+            let a = order[i];
+            let b = order[k];
+            let x = a.endsWith("/");
+            let y = b.endsWith("/");
+            let c = rsyncOrder(
+                (if (x) a[..a.length - 1] else a).bytes(),
+                x,
+                (if (y) b[..b.length - 1] else b).bytes(),
+                y,
+            );
+            Check.isTrue(if (i < k) c < 0 else if (i > k) c > 0 else c == 0, a)?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn namesForATerminal() -> Result<void, TestFailure> {
+    let safe = shownBytes("a\nb\u{1b}[1mä".bytes());
+    Check.equalText("a?b?[1mä", safe.view())?;
+    let odd = [0x61u8, 0xFF, 0xC2, 0x9B];
+    let shown = shownBytes(odd[..]);
+    Check.equalText("a???", shown.view())?;
+    return Ok();
+}

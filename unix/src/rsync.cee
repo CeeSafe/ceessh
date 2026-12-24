@@ -1,0 +1,318 @@
+// `rsync --server` on standard input and output, for uploads: `internal-rsync`. It runs in the session's own process, as
+// the user, and does what the user may do.
+
+import ceessh;
+
+/// Paths are the engine's: absolute, and no link in them is followed. One that has come to be a link is an error.
+struct RsyncDisk {
+    /// The groups of this process.
+    groups: Vector<u32>;
+    root: bool;
+    umask: u32;
+}
+
+fn noLinks() -> PathOptions => PathOptions.of().noSymbolicLinks();
+
+impl RsyncDisk {
+    /// Safety: `getgroups` writes at most as many numbers as there is room for; `umask` takes and gives numbers.
+    fn create() -> RsyncDisk {
+        var groups = Vector<u32>.create();
+        let n = unsafe { getgroups(0, groups.viewMut().ptr) };
+        if (n > 0) {
+            groups.resize(truncate<usize>(truncate<u32>(n)), 0);
+            let m = unsafe { getgroups(n, groups.viewMut().ptr) };
+            groups.truncate(if (m < 0) 0 else truncate<usize>(truncate<u32>(m)));
+        }
+        groups.push(unsafe { getegid() });
+        let mask = unsafe { ceessh_umask(0o077) };
+        unsafe { ceessh_umask(mask); }
+        return RsyncDisk { groups: groups, root: effectiveUser() == 0, umask: mask };
+    }
+}
+
+impl RsyncFiles for RsyncDisk {
+    type Open = File;
+
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> => Ok(nameBytes(realPath(at(path))?));
+
+    fn follow(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> =>
+        File.statusWith(at(path), PathOptions.of());
+
+    fn status(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> => File.linkStatusWith(at(path), noLinks());
+
+    fn names(borrow this, path: Slice<u8>) -> Result<Vector<RsyncName>, IoError> {
+        var out = Vector<RsyncName>.create();
+        for (e in Directory.entriesWith(at(path), noLinks())?.view()) {
+            let name = nameBytes(e.name.clone());
+            var folder = e.kind is FileKind.Directory;
+            if (e.kind is FileKind.Other) {
+                // A disk that does not say.
+                var whole = Vector<u8>.create();
+                whole.extend(path);
+                whole.push('/');
+                whole.extend(name.view());
+                folder = this.status(whole.view())?.kind is FileKind.Directory;
+            }
+            out.push(RsyncName { name: name, folder: folder });
+        }
+        return Ok(out);
+    }
+
+    fn text(borrow this, path: Slice<u8>, limit: usize) -> Result<Vector<u8>, IoError> {
+        if (!(this.status(path)?.kind is FileKind.File)) {
+            return Err(IoError.InvalidInput);
+        }
+        var file = this.open(path)?;
+        var out = Vector<u8>.create();
+        out.resize(limit + 1, 0);
+        var have: usize = 0;
+        while (have < out.length) {
+            let n = file.readAt(mut out[have..], have as u64)?;
+            if (n == 0) {
+                break;
+            }
+            have += n;
+        }
+        if (have > limit) {
+            return Err(IoError.InvalidInput);
+        }
+        out.truncate(have);
+        return Ok(out);
+    }
+
+    /// `openRegular` does not wait for a pipe's other end, but follows links: so what it opened has to be what the path
+    /// is without them.
+    fn open(borrow this, path: Slice<u8>) -> Result<File, IoError> {
+        let file = File.openRegular(at(path))?;
+        let here = this.status(path)?;
+        let there = this.statusOf(file)?;
+        return if (here.inode == there.inode && here.device == there.device) Ok(file) else Err(IoError.SymbolicLink);
+    }
+
+    fn write(borrow this, path: Slice<u8>, fresh: bool, permissions: u32) -> Result<File, IoError> {
+        let how = OpenOptions.of().write().noSymbolicLinks();
+        let file = File.openWith(at(path), if (fresh) how.create(permissions).exclusive() else how)?;
+        return if (this.statusOf(file)?.kind is FileKind.File) Ok(file) else Err(IoError.InvalidInput);
+    }
+
+    fn readAt(borrow this, file: borrow mut File, at: u64, into: SliceMut<u8>) -> Result<usize, IoError> =>
+        file.readAt(into, at);
+
+    fn writeAt(borrow this, file: borrow mut File, at: u64, bytes: Slice<u8>) -> Result<void, IoError> =>
+        file.writeAt(bytes, at);
+
+    fn setLength(borrow this, file: borrow mut File, length: u64) -> Result<void, IoError> => file.setLength(length);
+
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, IoError> => File.removeWith(at(path), noLinks());
+
+    fn removeFolder(borrow this, path: Slice<u8>) -> Result<void, IoError> => Directory.removeWith(at(path), noLinks());
+
+    fn makeFolder(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        Directory.createWithOptions(at(path), permissions, noLinks());
+
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, IoError> =>
+        File.renameWith(at(from), at(to), noLinks());
+
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> =>
+        Ok(nameBytes(File.readSymbolicLinkWith(at(path), noLinks())?));
+
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, IoError> =>
+        File.createSymbolicLinkWith(at(target), at(path), noLinks());
+
+    fn setOwner(borrow this, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
+        File.setOwnerWith(at(path), user, group, noLinks());
+
+    fn setPermissions(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        File.setLinkPermissionsWith(at(path), permissions, noLinks());
+
+    fn setModified(borrow this, path: Slice<u8>, seconds: i64) -> Result<void, IoError> => File.setTimesWith(
+        at(path),
+        FileTime.Keep,
+        FileTime.At(UnixTime { seconds: seconds, nanoseconds: 0 }),
+        noLinks(),
+    );
+
+    fn statusOf(borrow this, file: borrow File) -> Result<FileStatus, IoError> => file.status();
+
+    fn setOwnerOf(borrow this, file: borrow File, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
+        setOpen(file, path, user ?? 0xFFFFFFFF, group ?? 0xFFFFFFFF, -1);
+
+    fn setPermissionsOf(borrow this, file: borrow File, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        setOpen(file, path, 0xFFFFFFFF, 0xFFFFFFFF, truncate<i32>(permissions & 0o7777));
+
+    fn setModifiedOf(borrow this, file: borrow File, seconds: i64) -> Result<void, IoError> =>
+        file.setTimes(FileTime.Keep, FileTime.At(UnixTime { seconds: seconds, nanoseconds: 0 }));
+
+    fn userNumber(borrow this, name: Slice<u8>) -> u32? => match (Account.named(StringView.fromUtf8(name)?)) {
+        Some(a) => Some(a.user),
+        null => null,
+    };
+
+    /// Safety: the name lives through the call, and the record is read at once.
+    fn groupNumber(borrow this, name: Slice<u8>) -> u32? {
+        let c = CText.of(StringView.fromUtf8(name)?);
+        let g = unsafe { getgrnam(c.ptr()) };
+        return if (g.isNull()) null else Some(unsafe { Ptr.toBorrow(g).gr_gid });
+    }
+
+    fn isRoot(borrow this) -> bool => this.root;
+
+    fn hasGroup(borrow this, group: u32) -> bool {
+        for (g in this.groups.view()) {
+            if (g == group) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn mask(borrow this) -> u32 => this.umask;
+}
+
+/// Safety: the path lives through the call, which reads it only.
+fn setOpen(file: borrow File, path: Slice<u8>, user: u32, group: u32, mode: i32) -> Result<void, IoError> {
+    let s = file.status()?;
+    var name = Vector<u8>.create();
+    name.extend(path);
+    name.push(0);
+    let done = unsafe { ceessh_set_open(name.view().ptr as *CChar, s.device, s.inode, user, group, mode) };
+    return match (done) {
+        0 => Ok(),
+        1 => Err(IoError.NotFound),
+        _ => Err(IoError.PermissionDenied),
+    };
+}
+
+/// The connection has ended, or the server is to stop.
+static mut HUNG_UP: i32 = 0;
+
+/// How long the upload may take to put things in order after that.
+const LAST_SECONDS: u32 = 15;
+
+/// Safety: `alarm` may be called in a signal handler, and the number is one that only the loop reads.
+@callback
+fn hungUp(number: i32) {
+    unsafe {
+        HUNG_UP = 1;
+        alarm(LAST_SECONDS);
+    }
+}
+
+/// Runs the client's `rsync --server …`, which `isRsyncUpload` has recognised.
+/// Safety: `signal` takes plain values, and `HUNG_UP` is a number that is only ever set.
+fn serveRsync(command: StringView) -> never {
+    unsafe {
+        signal(SIGPIPE, ignoreSignal());
+        signal(SIGALRM, 0 as extern "C" fn(i32));
+        for (s in [SIGHUP, SIGTERM, SIGINT]) { signal(s, hungUp); }
+    }
+    var refusal = String.create();
+    var options: RsyncOptions? = null;
+    match (rsyncWords(command.bytes(), (name) => homeBytes(name))) {
+        Ok(words) => {
+            match (RsyncOptions.read(words[2..])) {
+                Ok(o) => { options = Some(o); }
+                Err(why) => { refusal = why; }
+            }
+        }
+        Err(why) => { refusal = why; }
+    }
+    let o = options.take() ?? {
+        // The protocol has not begun: the client shows what comes here, and then the status.
+        var line = String.create();
+        line.format($"ceessh: {refusal}\n");
+        writeAll(Fd { n: 2 }, line.view().bytes());
+        Process.exit(1);
+    };
+    var line = String.create();
+    let target = shownBytes(o.target.view());
+    let me = UnixFiles {}.userName(effectiveUser());
+    line.format($"rsync upload to \"{target}\" by local user {me}");
+    logLine(line.view());
+    var seed = [0u8; 4];
+    let _ = Random.fill(mut seed[..]);
+    // Often enough for a client that waits only so long.
+    let quiet = if (o.timeout == 0) 10u64 else (o.timeout / 3).max(1).min(10);
+    var receiver = RsyncReceiver.create(RsyncDisk.create(), o, seed[..].readLE<u32>(0));
+    // Both without waiting: the client may be sending while it is sent to, and neither may hold up the other.
+    let input = Fd.own(0);
+    let output = Fd.own(1);
+    var chunk = Vector<u8>.create();
+    chunk.resize(256 * 1024, 0);
+    var heard = monotonicMillis() / 1000;
+    var status: i32? = null;
+    loop {
+        var moved = false;
+        if (unsafe { HUNG_UP } != 0) {
+            receiver.abandon();
+            Process.exit(status ?? 12);
+        }
+        if (status.isNull()) {
+            match (receiver.turn()) {
+                RsyncTurn.Busy => { moved = true; }
+                RsyncTurn.Waiting => {}
+                RsyncTurn.Done(s) => { status = Some(s); }
+            }
+        }
+        let now = monotonicMillis() / 1000;
+        if (now - heard >= quiet) {
+            receiver.keepAlive();
+            heard = now;
+        }
+        if (receiver.replies().length > 0) {
+            match (output.write(receiver.replies())) {
+                Transfer.Moved(n) => {
+                    receiver.sent(n);
+                    heard = now;
+                    moved = true;
+                }
+                Transfer.Later => {}
+                Transfer.Failed => {
+                    receiver.abandon();
+                    Process.exit(12);
+                }
+            }
+        } else {
+            match (status) {
+                Some(s) => {
+                    writeAll(Fd { n: 2 }, receiver.complained().bytes());
+                    Process.exit(s);
+                }
+                null => {}
+            }
+        }
+        if (status.isSome() || receiver.hasRoom()) {
+            match (input.read(mut chunk[..])) {
+                Transfer.Moved(0) => {
+                    // It is gone, whatever there still is to say to it.
+                    receiver.abandon();
+                    Process.exit(status ?? 12);
+                }
+                Transfer.Moved(n) => {
+                    // After the end only so that the client is not stuck before it reads why.
+                    if (status.isNull()) { receiver.receive(chunk[..n]); }
+                    moved = true;
+                }
+                Transfer.Later => {}
+                Transfer.Failed => {
+                    receiver.abandon();
+                    Process.exit(12);
+                }
+            }
+        }
+        if (moved) {
+            continue;
+        }
+        var two = Vector<PollEntry>.create();
+        two.push(PollEntry { fd: 0, events: truncate<i16>(POLLIN), ready: 0 });
+        if (receiver.replies().length > 0) {
+            two.push(PollEntry { fd: 1, events: truncate<i16>(POLLOUT), ready: 0 });
+        }
+        waitFor(mut two, truncate<i32>(quiet * 1000));
+    }
+}
+
+fn homeBytes(name: StringView) -> Vector<u8>? {
+    let home = homeOf(name) ?? { return null; };
+    return Some(nameBytes(OsString.fromString(home)));
+}

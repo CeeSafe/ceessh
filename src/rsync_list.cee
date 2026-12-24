@@ -1,0 +1,378 @@
+// The list of files that an rsync client sends first (protocol 29), and the order in which both sides number them.
+
+/// Reads numbers and names in order from what has arrived so far. A read past the end sets `short` and gives zeros: the
+/// caller drops what it read, and starts again once there is more.
+struct RsyncReader<region r> {
+    data: Slice<r, u8>;
+    at: usize;
+    short: bool;
+}
+
+impl<region r> RsyncReader<r> {
+    fn of(data: Slice<r, u8>) -> RsyncReader<r> => RsyncReader { data: data, at: 0, short: false };
+
+    fn take(borrow mut this, n: usize) -> Slice<r, u8> {
+        if (this.short || n > this.data.length - this.at) {
+            this.short = true;
+            return this.data[..0];
+        }
+        let from = this.at;
+        this.at += n;
+        return this.data[from..from + n];
+    }
+
+    fn byte(borrow mut this) -> u8 {
+        let b = this.take(1);
+        return if (b.length == 0) 0 else b[0];
+    }
+
+    fn u16(borrow mut this) -> u32 {
+        let b = this.take(2);
+        return if (b.length == 0) 0 else b.readLE<u16>(0) as u32;
+    }
+
+    fn u32(borrow mut this) -> u32 {
+        let b = this.take(4);
+        return if (b.length == 0) 0 else b.readLE<u32>(0);
+    }
+
+    /// A size: four bytes, or all ones and then eight.
+    fn long(borrow mut this) -> u64 {
+        let n = this.u32();
+        if (n != 0xFFFFFFFF) {
+            return n as u64;
+        }
+        let b = this.take(8);
+        return if (b.length == 0) 0 else b.readLE<u64>(0);
+    }
+}
+
+public enum RsyncKind {
+    File,
+    Folder,
+    Link,
+    Device,
+    Special,
+}
+
+public struct RsyncEntry {
+    /// Its name in the list's text, without a slash at either end; empty for the target itself.
+    at: usize;
+    length: usize;
+    /// A link's target, or a file's digest with `-c`.
+    moreAt: usize;
+    moreLength: usize;
+    public kind: RsyncKind;
+    public permissions: u32;
+    public size: u64;
+    public modified: i64;
+    public user: u32;
+    public group: u32;
+    /// A folder the client was told to send, all of it: what is not in the list may be deleted.
+    top: bool;
+    whole: bool;
+    /// Another entry has its name. It keeps its number.
+    dropped: bool;
+}
+
+const NOBODY: usize = 0xFFFFFFFFFFFFFFFF;
+
+public struct RsyncList {
+    entries: Vector<RsyncEntry>;
+    text: Vector<u8>;
+    /// The files in each folder: the first, and the next after each. The last of `first` is for those in no folder of
+    /// the list.
+    first: Vector<usize>;
+    next: Vector<usize>;
+    /// What an entry may leave out because it is as in the one before.
+    lastName: Vector<u8>;
+    lastMode: u32;
+    lastTime: u32;
+    lastUser: u32;
+    lastGroup: u32;
+}
+
+/// What a read of the list came to.
+enum RsyncRead {
+    /// So many bytes, with an entry; or with the end.
+    Entry(usize),
+    End(usize),
+    More,
+    /// The list is longer than this server takes.
+    Full,
+    Wrong(String),
+}
+
+/// The longest name that is taken; no system here has a longer path.
+const LONGEST_NAME: usize = 4096;
+
+/// The most files of one transfer, and the most bytes of their names, so that a client cannot fill the memory.
+const MOST_FILES: usize = 10000000;
+const MOST_NAMES: usize = 1024 * 1024 * 1024;
+
+impl RsyncList {
+    public fn create() -> RsyncList => RsyncList {
+        entries: Vector<RsyncEntry>.create(),
+        text: Vector<u8>.create(),
+        first: Vector<usize>.create(),
+        next: Vector<usize>.create(),
+        lastName: Vector<u8>.create(),
+        lastMode: 0,
+        lastTime: 0,
+        lastUser: 0,
+        lastGroup: 0,
+    };
+
+    public fn length(borrow this) -> usize => this.entries.length;
+
+    public fn entry(borrow this, i: usize) -> borrow(this) RsyncEntry => borrow this.entries[i];
+
+    public fn name(borrow this, i: usize) -> Slice<u8> {
+        let e = borrow this.entries[i];
+        return this.text[e.at..e.at + e.length];
+    }
+
+    fn more(borrow this, i: usize) -> Slice<u8> {
+        let e = borrow this.entries[i];
+        return this.text[e.moreAt..e.moreAt + e.moreLength];
+    }
+
+    /// One entry from the start of `data`. Nothing changes unless all of it is there.
+    fn read(borrow mut this, data: Slice<u8>, o: borrow RsyncOptions) -> RsyncRead {
+        var r = RsyncReader.of(data);
+        var flags = r.byte() as u32;
+        if (r.short) {
+            return RsyncRead.More;
+        }
+        if (flags == 0) {
+            return RsyncRead.End(1);
+        }
+        if (this.entries.length >= MOST_FILES || this.text.length >= MOST_NAMES) {
+            return RsyncRead.Full;
+        }
+        if ((flags & 0x04) != 0) { flags = flags | ((r.byte() as u32) << 8); }
+        let shared: usize = if ((flags & 0x20) != 0) r.byte() as usize else 0;
+        let own = if ((flags & 0x40) != 0) r.u32() as usize else r.byte() as usize;
+        if (own > LONGEST_NAME || shared + own > LONGEST_NAME || shared > this.lastName.length) {
+            return RsyncRead.Wrong(String.from("a name in the list is too long"));
+        }
+        let rest = r.take(own);
+        let size = r.long();
+        let time = if ((flags & 0x80) != 0) this.lastTime else r.u32();
+        let mode = if ((flags & 0x02) != 0) this.lastMode else r.u32();
+        let user = if (!o.owners) 0 else if ((flags & 0x08) != 0) this.lastUser else r.u32();
+        let group = if (!o.groups) 0 else if ((flags & 0x10) != 0) this.lastGroup else r.u32();
+        let kind = match (mode & 0o170000) {
+            0o100000u32 => RsyncKind.File,
+            0o040000 => RsyncKind.Folder,
+            0o120000 => RsyncKind.Link,
+            0o020000 | 0o060000 => RsyncKind.Device,
+            0o010000 | 0o140000 => RsyncKind.Special,
+            _ => {
+                return if (r.short) RsyncRead.More else RsyncRead.Wrong(
+                    String.from("a file in the list is of no known kind"),
+                );
+            }
+        };
+        if ((flags & 0x200) != 0) {
+            return RsyncRead.Wrong(String.from("the list has hard links, which were not asked for"));
+        }
+        let numbered = match (kind) {
+            RsyncKind.Device => o.devices,
+            RsyncKind.Special => o.specials,
+            _ => false,
+        };
+        if (numbered) {
+            // The device's number, which is not used: devices are not made here.
+            if ((flags & 0x100) == 0) { r.u32(); }
+            if ((flags & 0x800) != 0) { r.byte(); } else { r.u32(); }
+        }
+        var more = data[..0];
+        if (kind == RsyncKind.Link && o.links) {
+            let n = r.u32() as usize;
+            if (n > LONGEST_NAME || (n == 0 && !r.short)) {
+                return RsyncRead.Wrong(String.from("a link's target in the list is too long, or empty"));
+            }
+            more = r.take(n);
+        } else if (kind == RsyncKind.File && o.checksum) {
+            more = r.take(16);
+        }
+        if (r.short) {
+            return RsyncRead.More;
+        }
+        if (rest.indexOfByte(0).isSome() || (kind == RsyncKind.Link && more.indexOfByte(0).isSome())) {
+            return RsyncRead.Wrong(String.from("a name in the list has a zero byte"));
+        }
+        this.lastName.truncate(shared);
+        this.lastName.extend(rest);
+        this.lastTime = time;
+        this.lastMode = mode;
+        if (o.owners) { this.lastUser = user; }
+        if (o.groups) { this.lastGroup = group; }
+
+        // The name goes to a path here: nothing in it may lead out of the target.
+        let at = this.text.length;
+        let name = this.lastName.view();
+        if (name.length == 0 || name[0] == '/') {
+            return RsyncRead.Wrong(String.from("a name in the list is not relative"));
+        }
+        var from: usize = 0;
+        while (from < name.length) {
+            var to = from;
+            while (to < name.length && name[to] != '/') { to += 1; }
+            let part = name[from..to];
+            from = to + 1;
+            if (part == "..".bytes()) {
+                return RsyncRead.Wrong(String.from("a name in the list has `..` in it"));
+            }
+            if (part.length > 0 && part != ".".bytes()) {
+                if (this.text.length > at) { this.text.push('/'); }
+                this.text.extend(part);
+            }
+        }
+        let length = this.text.length - at;
+        if (length == 0 && kind != RsyncKind.Folder) {
+            return RsyncRead.Wrong(String.from("a file in the list has no name"));
+        }
+        let moreAt = this.text.length;
+        this.text.extend(more);
+        this.entries.push(RsyncEntry {
+            at: at,
+            length: length,
+            moreAt: moreAt,
+            moreLength: more.length,
+            kind: kind,
+            permissions: mode & 0o7777,
+            size: size,
+            modified: time as i64,
+            user: user,
+            group: group,
+            top: kind == RsyncKind.Folder && (flags & 0x01) != 0,
+            whole: false,
+            dropped: false,
+        });
+        return RsyncRead.Entry(r.at);
+    }
+
+    /// Puts the list in the order that its numbers stand for, and drops all but one of each name.
+    public fn arrange(borrow mut this) {
+        let n = this.entries.length;
+        var order = Vector<usize>.create();
+        for (i in 0..n) { order.push(i); }
+        {
+            let text = this.text.view();
+            let all = this.entries.view();
+            order.viewMut().sortBy((a, b) => {
+                let x = borrow all[a];
+                let y = borrow all[b];
+                let c = rsyncOrder(
+                    text[x.at..x.at + x.length],
+                    x.kind == RsyncKind.Folder,
+                    text[y.at..y.at + y.length],
+                    y.kind == RsyncKind.Folder,
+                );
+                // Those with one name stay as they came: it decides which number is dropped.
+                return if (c != 0) c else if (a < b) -1 else if (a > b) 1 else 0;
+            });
+        }
+        var sorted = Vector<RsyncEntry>.create();
+        for (i in order.view()) { sorted.push(this.entries[i]); }
+        this.entries = sorted;
+        // The first of the folders with one name.
+        var head: usize = 0;
+        for (i in 1..n.max(1)) {
+            if (this.entries[i].kind != RsyncKind.Folder || this.entries[i - 1].kind != RsyncKind.Folder) {
+                if (this.entries[i].kind != RsyncKind.Folder && this.entries[i - 1].kind != RsyncKind.Folder &&
+                    this.name(i) == this.name(i - 1)) { this.entries[i].dropped = true; }
+                head = i;
+                continue;
+            }
+            if (this.name(i) == this.name(i - 1)) {
+                this.entries[i].dropped = true;
+                // The number that stays is the first of them all.
+                this.entries[head].top = this.entries[head].top || this.entries[i].top;
+            } else {
+                head = i;
+            }
+        }
+        // A folder and a file with one name: the folder stays, since the list may have what is in it.
+        for (i in 0..n) {
+            if (this.entries[i].kind != RsyncKind.Folder && !this.entries[i].dropped &&
+                this.find(this.name(i), true).isSome()) { this.entries[i].dropped = true; }
+        }
+        this.link();
+    }
+
+    /// Finds each folder's files, and which folders are the client's as a whole.
+    fn link(borrow mut this) {
+        let n = this.entries.length;
+        this.first.resize(n + 1, NOBODY);
+        this.next.resize(n, NOBODY);
+        var last = Vector<usize>.create();
+        last.resize(n + 1, NOBODY);
+        // The folders around the entry at hand: in this order all that is in one comes right after it.
+        var around = Vector<usize>.create();
+        for (i in 0..n) {
+            if (this.entries[i].dropped) {
+                continue;
+            }
+            while (around.length > 0 && !isInside(this.name(i), this.name(around[around.length - 1]))) {
+                let _ = around.pop();
+            }
+            let parent = if (around.length > 0) around[around.length - 1] else n;
+            if (last[parent] == NOBODY) { this.first[parent] = i; } else { this.next[last[parent]] = i; }
+            last[parent] = i;
+            if (this.entries[i].kind == RsyncKind.Folder) {
+                this.entries[i].whole = this.entries[i].top || (parent < n && this.entries[parent].whole);
+                around.push(i);
+            }
+        }
+    }
+
+    /// The number of a folder, or of anything else, by name.
+    public fn find(borrow this, name: Slice<u8>, folder: bool) -> usize? {
+        var low: usize = 0;
+        var high = this.entries.length;
+        while (low < high) {
+            let middle = low + (high - low) / 2;
+            let c = rsyncOrder(this.name(middle), this.entries[middle].kind == RsyncKind.Folder, name, folder);
+            if (c < 0) { low = middle + 1; } else { high = middle; }
+        }
+        if (low == this.entries.length || (this.entries[low].kind == RsyncKind.Folder) != folder ||
+            this.name(low) != name) {
+            return null;
+        }
+        return Some(low);
+    }
+}
+
+/// Whether `name` is somewhere in `folder`; everything is in the target itself, which has no name.
+fn isInside(name: Slice<u8>, folder: Slice<u8>) -> bool =>
+    folder.length == 0 || (name.length > folder.length && name[folder.length] == '/' && name.startsWith(folder));
+
+/// The order of protocol 29: in each folder the files come before the folders, and a folder's name compares as if a slash
+/// ended it.
+public fn rsyncOrder(a: Slice<u8>, aFolder: bool, b: Slice<u8>, bFolder: bool) -> i32 {
+    let shorter = a.length.min(b.length);
+    var i: usize = 0;
+    while (i < shorter && a[i] == b[i]) { i += 1; }
+    if (i == a.length && i == b.length) {
+        return if (aFolder == bFolder) 0 else if (bFolder) -1 else 1;
+    }
+    // One is the target itself, or a folder around the other.
+    if (i == a.length && (i == 0 || b[i] == '/')) {
+        return -1;
+    }
+    if (i == b.length && (i == 0 || a[i] == '/')) {
+        return 1;
+    }
+    let aIn = aFolder || a[i..].indexOfByte('/').isSome();
+    let bIn = bFolder || b[i..].indexOfByte('/').isSome();
+    if (aIn != bIn) {
+        return if (bIn) -1 else 1;
+    }
+    let end: i32 = if (aIn) '/' as i32 else -1;
+    let x = if (i < a.length) a[i] as i32 else end;
+    let y = if (i < b.length) b[i] as i32 else end;
+    return x - y;
+}
