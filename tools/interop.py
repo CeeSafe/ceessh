@@ -260,6 +260,82 @@ def unread_input(bed):
 
 
 @check
+def client_stops_reading(bed):
+    # `ssh host 'cat big' | head`: the client says that it reads no more, OpenSSH's only to a server named OpenSSH.
+    p = subprocess.Popen(["ssh", *bed.options(), "-p", str(bed.port), f"{me()}@127.0.0.1", "cat /dev/zero"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    try:
+        assert p.stdout.read(1000)
+        p.stdout.close()
+        assert p.wait(10) != 0
+    finally:
+        p.kill()
+        p.wait()
+    try:
+        import paramiko
+    except ImportError:
+        raise Skip("no paramiko")
+
+    def stop(c):
+        m = paramiko.Message()
+        m.add_byte(b"\x62")  # SSH_MSG_CHANNEL_REQUEST
+        m.add_int(c.remote_chanid)
+        m.add_string("eow@openssh.com")
+        m.add_boolean(False)
+        c.transport._send_user_message(m)
+
+    def ended(c, seconds=10):
+        assert c.status_event.wait(seconds), "the program still runs"
+        return c.recv_exit_status()
+
+    t = paramiko.Transport(socket.create_connection(("127.0.0.1", bed.port), 5))
+    try:
+        t.connect(username=me(), pkey=paramiko.Ed25519Key.from_private_key_file(str(bed.dir / "ed25519")))
+        # The program ends, whether the client's window is full or not, and the channel with it.
+        for wait in (0, 1):
+            c = t.open_session()
+            c.exec_command("cat /dev/zero; echo $? > " + str(bed.dir / f"cat{wait}"))
+            assert c.recv(1000)
+            time.sleep(wait)
+            stop(c)
+            ended(c)
+            assert int((bed.dir / f"cat{wait}").read_text()) > 0
+        # What the client sends still arrives.
+        c = t.open_session()
+        c.exec_command(f"cat > {bed.dir}/kept")
+        stop(c)
+        data = os.urandom(3_000_000)
+        c.sendall(data)
+        c.shutdown_write()
+        same(ended(c), 0)
+        assert (bed.dir / "kept").read_bytes() == data
+        # A program at a terminal goes on, and can be interrupted.
+        c = t.open_session()
+        c.get_pty()
+        c.exec_command("cat /dev/zero")
+        assert c.recv(1000)
+        stop(c)
+        time.sleep(1)
+        assert not c.exit_status_ready()
+        c.sendall(b"\x03")
+        ended(c)
+        # A forwarded connection still takes what the client sends, and ends with it.
+        with socket.create_server(("127.0.0.1", 0)) as there:
+            there.settimeout(10)
+            c = t.open_channel("direct-tcpip", there.getsockname(), ("127.0.0.1", 1))
+            far, _ = there.accept()
+            with far:
+                far.settimeout(10)
+                stop(c)
+                c.sendall(b"hello")
+                same(far.recv(100), b"hello")
+                c.shutdown_write()
+                same(far.recv(100), b"")
+    finally:
+        t.close()
+
+
+@check
 def rekeying(bed):
     data = os.urandom(12_000_000)
     for c in ("chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-ctr"):

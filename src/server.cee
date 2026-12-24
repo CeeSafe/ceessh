@@ -179,6 +179,9 @@ public enum Event {
     Data(u32, Vector<u8>),
     /// The client sends no more data on this channel.
     Eof(u32),
+    /// The client drops what it is sent on this channel from now on, though it may still send: stop reading from the
+    /// program or the place, so that it learns of it. What is sent all the same goes nowhere.
+    Unread(u32),
     /// The channel is over on both sides.
     Closed(u32),
 }
@@ -204,6 +207,8 @@ struct Channel {
     closeSent: bool;
     eofSeen: bool;
     closeSeen: bool;
+    /// The client reads no more of it.
+    unread: bool;
 }
 
 /// Where the user is in logging in.
@@ -242,7 +247,7 @@ public struct Server {
 }
 
 impl Server {
-    /// A new connection. `software` names the server in its identification line (`ceessh_0.1`).
+    /// A new connection. `software` names the server in its identification line (`SHOWN_NAME`).
     public fn create(algorithms: Algorithms, software: StringView, limits: Limits) -> Result<Server, SshError> =>
         Ok(Server {
             transport: Transport.create(algorithms, software)?,
@@ -791,6 +796,7 @@ impl Server {
             closeSent: false,
             eofSeen: false,
             closeSeen: false,
+            unread: false,
         };
         if (free == this.channels.length) {
             this.channels.push(Some(channel));
@@ -1030,6 +1036,14 @@ impl Server {
         let id = this.named(mut r)?;
         let name = r.text()?;
         let wanted = r.boolean()?;
+        if (name == "eow@openssh.com") {
+            // "End of write" (OpenSSH's PROTOCOL, 2.1), on any channel.
+            r.end()?;
+            this.channel(id)?.unread = true;
+            this.replyWanted = wanted;
+            this.answerRequest(id, true)?;
+            return Ok(Some(Event.Unread(id)));
+        }
         let what = match (name) {
             "pty-req" => {
                 let term = String.from(r.text()?);
@@ -1082,7 +1096,7 @@ impl Server {
         };
         r.end()?;
         if (!this.channel(id)?.session) {
-            // Only sessions have requests; `eow@openssh.com` on another channel wants no answer.
+            // Only sessions have other requests.
             return if (wanted) Err(SshError.Unexpected) else Ok(null);
         }
         this.replyWanted = wanted;
@@ -1104,12 +1118,15 @@ impl Server {
 
     /// How many bytes a channel can send now; 0 for one that is gone.
     public fn room(borrow mut this, id: u32) -> usize => match (this.channel(id)) {
-        Ok(c) => if (c.eofSent || c.closeSent) 0 else c.window as usize,
+        Ok(c) => if (c.eofSent || c.closeSent) 0 else if (c.unread) MAX_DATA as usize else c.window as usize,
         Err(_) => 0,
     };
 
     /// Sends data on a channel, at most `room` bytes; on the standard error stream when `error`.
     public fn send(borrow mut this, id: u32, data: Slice<u8>, error: bool) -> Result<void, SshError> {
+        if (this.channel(id)?.unread) {
+            return Ok();
+        }
         var at: usize = 0;
         while (at < data.length) {
             let c = this.channel(id)?;

@@ -15,7 +15,7 @@ checklist of features and what is left out are in [docs/PLAN.md](docs/PLAN.md).
 ```sh
 tools/build.sh                         # unix/out/ceesshd
 ceesafec test                          # the library's tests; CEESSH_FUZZ=5000 for more damaged input
-python3 -I tools/interop.py            # against OpenSSH's, dropbear's and PuTTY's clients
+python3 -I tools/interop.py            # against OpenSSH's, dropbear's and PuTTY's clients, and paramiko
 python3 -I tools/sftp_check.py         # the SFTP server's answers beside those of OpenSSH's
 python3 -I tools/hostile.py            # against clients that break the protocol (needs paramiko)
 python3 -I tools/settings_check.py     # its settings, logins and forwarding, with OpenSSH's tools (as root, for a test user)

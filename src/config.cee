@@ -327,8 +327,12 @@ impl ConfigLine {
     }
 }
 
-/// This server's name and version, in its identification line.
+/// This server's name and version, for `-V` and `Match version`.
 public const SOFTWARE: StringView = "ceessh_0.1";
+
+/// The same in the identification line. OpenSSH's client says that it has stopped reading a channel (`eow@openssh.com`)
+/// only to a server whose name begins with `OpenSSH`. Not with `OpenSSH_`: clients look for OpenSSH's version after that.
+public const SHOWN_NAME: StringView = "OpenSSH.compatible_ceessh_0.1";
 
 /// A pattern with `!` that matches one group outweighs the others' matches.
 fn inGroups(peer: borrow Peer, list: StringView) -> bool {

@@ -199,6 +199,22 @@ def hang_up_ends_it(bed):
 
 
 @check
+def client_stops_reading(bed):
+    """The program ends when the client's reader goes away."""
+    big = bed.dir / "big"
+    big.write_bytes(bytes(100_000_000))
+    p = subprocess.Popen(["ssh", *bed.options(), "-p", str(bed.port), f"{bed.user}@127.0.0.1", f"type {bed.win(big)}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    try:
+        assert p.stdout.read(1000)
+        p.stdout.close()
+        assert p.wait(20) != 0  # `type` could not write all of it
+    finally:
+        p.kill()
+        p.wait()
+
+
+@check
 def files(bed):
     d = bed.dir / "files.d"
     d.mkdir()

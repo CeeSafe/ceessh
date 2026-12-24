@@ -196,7 +196,7 @@ fn connectionOf(
     let ciphers = takeTexts(mut r)?;
     let macs = takeTexts(mut r)?;
     let compression = r.boolean()?;
-    var software = String.from(SOFTWARE);
+    var software = String.from(SHOWN_NAME);
     let addendum = r.text()?;
     if (addendum.length > 0) {
         software.append(" ");
@@ -867,6 +867,30 @@ impl Connection {
                 }
                 match (this.sessions[id as usize].asBorrowMut()) {
                     Some(s) => { s.inputDone = true; }
+                    null => {}
+                }
+                return Ok();
+            }
+            Event.Unread(id) => {
+                let i = id as usize;
+                match (if (i < this.forwards.length) this.forwards[i].asBorrowMut() else null) {
+                    Some(f) => {
+                        // A tunnel's packets are only dropped.
+                        if (f.tunnel != 0) { return Ok(); }
+                        f.outputDone = true;
+                        return this.server.eof(id);
+                    }
+                    null => {}
+                }
+                match (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) {
+                    Some(s) => {
+                        // The program finds its pipes closed, and most end at that. A terminal is read on: a program that
+                        // waits for it could not be interrupted.
+                        if (!s.terminal) {
+                            s.output.shut();
+                            s.errors.shut();
+                        }
+                    }
                     null => {}
                 }
                 return Ok();

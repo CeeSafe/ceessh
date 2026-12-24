@@ -42,7 +42,7 @@ struct Connection {
 fn serve(source: ConfigSource, config: Config, keys: HostKeys, socket: Socket, passed: Owned) -> i32 {
     var algorithms = config.algorithms();
     algorithms.hostKeys = keys.algorithms(config.words("hostkeyalgorithms"));
-    var software = String.from(SOFTWARE);
+    var software = String.from(SHOWN_NAME);
     match (config.text("versionaddendum")) {
         Some(more) => { if (more != "none") { software.format($" {more}"); } }
         null => {}
@@ -536,6 +536,28 @@ impl Connection {
                 }
                 match (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) {
                     Some(s) => { s.inputDone = true; }
+                    null => {}
+                }
+                return Ok();
+            }
+            Event.Unread(id) => {
+                let i = id as usize;
+                match (if (i < this.forwards.length) this.forwards[i].asBorrowMut() else null) {
+                    Some(f) => {
+                        f.outputDone = true;
+                        return this.server.eof(id);
+                    }
+                    null => {}
+                }
+                match (if (i < this.sessions.length) this.sessions[i].asBorrowMut() else null) {
+                    Some(s) => {
+                        // The program finds its pipes closed, and most end at that. A terminal is read on: a program that
+                        // waits for it could not be interrupted.
+                        if (!s.isTerminal()) {
+                            s.output = null;
+                            s.errors = null;
+                        }
+                    }
                     null => {}
                 }
                 return Ok();
