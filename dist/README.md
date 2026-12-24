@@ -1,14 +1,15 @@
 # ceessh, as generated C
 
-`ceessh-0.1.1.tar.gz` builds `ceesshd` with a C compiler alone, for systems without this `ceesafec`. CosmoOS's port
+`ceessh-0.1.2.tar.gz` builds `ceesshd` with a C compiler alone, for systems without this `ceesafec`. CosmoOS's port
 fetches it from here, by commit and SHA-256. `VERSION` in it names the commit it was made from.
 
 | Archive | Made from | SHA-256 |
 |---|---|---|
+| `ceessh-0.1.2.tar.gz` | 11602ac2298d3f0f51aa628a1109b3ac5d8243bb | `c68fdbe2687ab12ad3e7dd34d6d6a5a2c8d59cf99125a38fe9aba49e5dffb733` |
 | `ceessh-0.1.1.tar.gz` | 3dfff0178c28db51d80899d67dfc4cb7d6db975e | `180bc85b61edd530bc15dfe9d5601b4a3995db816ab13e8116cf56b7be50abed` |
 | `ceessh-0.1.0.tar.gz` | d36940d88cd077c17366e8d835b6864fa5ad4d86 | `b813fa0563ae0d143141ebaa6793ad2b2d91f97199f3a84c7080df133168f601` |
 
-In 0.1.0, a file that was open when the server was started could be read by everyone who logged in: use 0.1.1.
+In 0.1.0, a file that was open when the server was started could be read by everyone who logged in: use a later one.
 
 `tools/dist.sh dist/ceessh-VERSION.tar.gz` makes one. The other files here are what it packs beside the generated C: the
 `Makefile`, `include/`, and the license of CeeSafe's runtime and core library (`COPYING`, `COPYING.RUNTIME`).
