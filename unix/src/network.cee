@@ -196,7 +196,7 @@ fn connectionOf(
     let ciphers = takeTexts(mut r)?;
     let macs = takeTexts(mut r)?;
     let compression = r.boolean()?;
-    var software = String.from(SOFTWARE);
+    var software = String.from(SHOWN_NAME);
     let addendum = r.text()?;
     if (addendum.length > 0) {
         software.append(" ");

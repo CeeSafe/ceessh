@@ -144,36 +144,31 @@ When the program that reads a download goes away, as in `ssh host 'cat big' | he
 once. With ceessh 0.1.2 the client receives the rest for nothing, and an endless program never ends: one was still there
 after four minutes.
 
-**ceessh's part is built.** The client says that it has stopped reading (`eow@openssh.com`), and the server closes the
+**This is fixed after 0.1.2.** The client says that it has stopped reading (`eow@openssh.com`), and the server closes the
 program's pipes, so that the program ends. What the client still sends goes on to the program. A program at a terminal
 goes on until it is interrupted, and nothing more of it is sent.
 
-**OpenSSH's client does not say it to ceessh yet.** It does so only to a server whose name begins with `OpenSSH`, because
-some old servers broke on the message, and ceessh is `ceessh_0.1`. Tried with a build that calls itself
-`OpenSSH.compatible_ceessh_0.1` (on Windows, with a hyphen for the dot): on macOS `cat /dev/zero` into `head -c 1000` ended
-after 0.1 s, and on Windows a `type` of 500 MB after 0.1 to 0.3 s. Nothing was left running. As `ceessh_0.1` both were still
-open when the trial gave up after 10 and 12 s.
+OpenSSH's client says so only to a server whose name begins with `OpenSSH`, because some old servers broke on the message.
+ceessh therefore calls itself `OpenSSH.compatible_ceessh_0.1` to clients, no longer `ceessh_0.1`. With that,
+`cat /dev/zero` into `head -c 1000` ended after 0.1 s on macOS and Linux, and a `type` of 500 MB on Windows after 0.1 to
+0.3 s. Nothing was left running. Under the old name both were still open when the trial gave up after 10 and 12 s.
 
-What else the name would do, from the clients' sources of 2026-12-24:
+What else the name does, from the clients' sources of 2026-12-24:
 
-- OpenSSH's client changes one more thing: it says that it wants no further sessions, which ceessh already obeys.
+- OpenSSH's client changes one more thing: it says that it wants no further sessions, which ceessh already obeyed.
 - WinSCP sends a symbolic link's two paths in OpenSSH's order, the reverse of the draft's, only to a server of this name.
-  ceessh reads them in OpenSSH's order, so by WinSCP's source its links are now made the wrong way round (not tried).
+  ceessh reads them in OpenSSH's order, so by WinSCP's source its links were made the wrong way round before (not tried).
 - PuTTY, libssh, libssh2, Go's `x/crypto`, JSch and ssh2 (Node) look for a version after `OpenSSH_` and find none. The name
   must therefore not be `OpenSSH_` with something else after it: Go would take that for a version before 6.
 - Scanners may count the server as OpenSSH.
 
-The other way is to ask OpenSSH to add ceessh to the names its client knows, as its `PROTOCOL` file offers. That would help
-only with clients released after that.
-
-Two cases stay as they are with any name. OpenSSH's client says nothing for `ssh -W`. On Windows, a program that ignores
-that its output is closed, such as an endless loop in PowerShell, runs on until the connection ends.
+Two cases stay as they were. OpenSSH's client says nothing for `ssh -W`. On Windows, a program that ignores that its output
+is closed, such as an endless loop in PowerShell, runs on until the connection ends.
 
 ## Order
 
-1. The window and the queues, on Unix and Windows: done. 2. Abandoned downloads: the server's part done, the name to be
-decided. 3. The ChaCha20 functions, asked of CeeSafe. 4. rsync's receiver, then its sender. 5. A client, only if fast
-downloads over long links matter.
+1. The window and the queues, on Unix and Windows: done. 2. Abandoned downloads: done. 3. The ChaCha20 functions, asked of
+CeeSafe. 4. rsync's receiver, then its sender. 5. A client, only if fast downloads over long links matter.
 
 ## Sources
 

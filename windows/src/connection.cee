@@ -42,7 +42,7 @@ struct Connection {
 fn serve(source: ConfigSource, config: Config, keys: HostKeys, socket: Socket, passed: Owned) -> i32 {
     var algorithms = config.algorithms();
     algorithms.hostKeys = keys.algorithms(config.words("hostkeyalgorithms"));
-    var software = String.from(SOFTWARE);
+    var software = String.from(SHOWN_NAME);
     match (config.text("versionaddendum")) {
         Some(more) => { if (more != "none") { software.format($" {more}"); } }
         null => {}

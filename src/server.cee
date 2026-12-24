@@ -247,7 +247,7 @@ public struct Server {
 }
 
 impl Server {
-    /// A new connection. `software` names the server in its identification line (`ceessh_0.1`).
+    /// A new connection. `software` names the server in its identification line (`SHOWN_NAME`).
     public fn create(algorithms: Algorithms, software: StringView, limits: Limits) -> Result<Server, SshError> =>
         Ok(Server {
             transport: Transport.create(algorithms, software)?,

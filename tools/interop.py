@@ -261,7 +261,16 @@ def unread_input(bed):
 
 @check
 def client_stops_reading(bed):
-    # `ssh host 'cat big' | head`: the client says that it reads no more. OpenSSH's says so only to servers named OpenSSH.
+    # `ssh host 'cat big' | head`: the client says that it reads no more, OpenSSH's only to a server named OpenSSH.
+    p = subprocess.Popen(["ssh", *bed.options(), "-p", str(bed.port), f"{me()}@127.0.0.1", "cat /dev/zero"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    try:
+        assert p.stdout.read(1000)
+        p.stdout.close()
+        assert p.wait(10) != 0
+    finally:
+        p.kill()
+        p.wait()
     try:
         import paramiko
     except ImportError:
