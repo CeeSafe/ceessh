@@ -117,7 +117,7 @@ does SFTP, in the user's process and with the user's rights.
   with crafted checksums. CeeSafe stops the first kind, not the others. So: open files relative to the target folder
   without following links, limit the work a checksum list can cause, and fuzz it like the SFTP server.
 - **Off unless asked for.**
-- **Uploads are built** on Linux and macOS: [RSYNC.md](RSYNC.md).
+- **Both directions are built** on Linux and macOS: [RSYNC.md](RSYNC.md).
 
 ### 4. A copying client of our own
 

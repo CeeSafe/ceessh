@@ -1,21 +1,23 @@
-// `rsync --server` on standard input and output, for uploads: `internal-rsync`. It runs in the session's own process, as
-// the user, and does what the user may do.
+// `rsync --server` on standard input and output: `internal-rsync`. It runs in the session's own process, as the user, and
+// does what the user may do.
 
 import ceessh;
 
-/// Paths are the engine's: absolute, and no link in them is followed. One that has come to be a link is an error.
+/// Paths are the engine's: absolute, and no link in them is followed. One that has come to be a link is an error, unless
+/// the disk is `loose`, for a download of what links lead to.
 struct RsyncDisk {
     /// The groups of this process.
     groups: Vector<u32>;
     root: bool;
     umask: u32;
+    loose: bool;
 }
 
 fn noLinks() -> PathOptions => PathOptions.of().noSymbolicLinks();
 
 impl RsyncDisk {
     /// Safety: `getgroups` writes at most as many numbers as there is room for; `umask` takes and gives numbers.
-    fn create() -> RsyncDisk {
+    fn create(loose: bool) -> RsyncDisk {
         var groups = Vector<u32>.create();
         let n = unsafe { getgroups(0, groups.viewMut().ptr) };
         if (n > 0) {
@@ -26,8 +28,10 @@ impl RsyncDisk {
         groups.push(unsafe { getegid() });
         let mask = unsafe { ceessh_umask(0o077) };
         unsafe { ceessh_umask(mask); }
-        return RsyncDisk { groups: groups, root: effectiveUser() == 0, umask: mask };
+        return RsyncDisk { groups: groups, root: effectiveUser() == 0, umask: mask, loose: loose };
     }
+
+    fn way(borrow this) -> PathOptions => if (this.loose) PathOptions.of() else noLinks();
 }
 
 impl RsyncFiles for RsyncDisk {
@@ -38,11 +42,11 @@ impl RsyncFiles for RsyncDisk {
     fn follow(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> =>
         File.statusWith(at(path), PathOptions.of());
 
-    fn status(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> => File.linkStatusWith(at(path), noLinks());
+    fn status(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> => File.linkStatusWith(at(path), this.way());
 
     fn names(borrow this, path: Slice<u8>) -> Result<Vector<RsyncName>, IoError> {
         var out = Vector<RsyncName>.create();
-        for (e in Directory.entriesWith(at(path), noLinks())?.view()) {
+        for (e in Directory.entriesWith(at(path), this.way())?.view()) {
             let name = nameBytes(e.name.clone());
             var folder = e.kind is FileKind.Directory;
             if (e.kind is FileKind.Other) {
@@ -51,7 +55,10 @@ impl RsyncFiles for RsyncDisk {
                 whole.extend(path);
                 whole.push('/');
                 whole.extend(name.view());
-                folder = this.status(whole.view())?.kind is FileKind.Directory;
+                folder = match (this.status(whole.view())) {
+                    Ok(s) => s.kind is FileKind.Directory,
+                    Err(_) => false,
+                };
             }
             out.push(RsyncName { name: name, folder: folder });
         }
@@ -84,6 +91,9 @@ impl RsyncFiles for RsyncDisk {
     /// is without them.
     fn open(borrow this, path: Slice<u8>) -> Result<File, IoError> {
         let file = File.openRegular(at(path))?;
+        if (this.loose) {
+            return Ok(file);
+        }
         let here = this.status(path)?;
         let there = this.statusOf(file)?;
         return if (here.inode == there.inode && here.device == there.device) Ok(file) else Err(IoError.SymbolicLink);
@@ -114,7 +124,7 @@ impl RsyncFiles for RsyncDisk {
         File.renameWith(at(from), at(to), noLinks());
 
     fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> =>
-        Ok(nameBytes(File.readSymbolicLinkWith(at(path), noLinks())?));
+        Ok(nameBytes(File.readSymbolicLinkWith(at(path), this.way())?));
 
     fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, IoError> =>
         File.createSymbolicLinkWith(at(target), at(path), noLinks());
@@ -155,6 +165,15 @@ impl RsyncFiles for RsyncDisk {
         return if (g.isNull()) null else Some(unsafe { Ptr.toBorrow(g).gr_gid });
     }
 
+    fn userName(borrow this, id: u32) -> Vector<u8> => nameBytes(OsString.fromString(UnixFiles {}.userName(id)));
+
+    fn groupName(borrow this, id: u32) -> Vector<u8> => nameBytes(OsString.fromString(UnixFiles {}.groupName(id)));
+
+    /// Safety: both take and give numbers.
+    fn deviceNumber(borrow this, number: u64) -> (u32, u32) {
+        return (unsafe { ceessh_major(number) }, unsafe { ceessh_minor(number) });
+    }
+
     fn isRoot(borrow this) -> bool => this.root;
 
     fn hasGroup(borrow this, group: u32) -> bool {
@@ -186,7 +205,7 @@ fn setOpen(file: borrow File, path: Slice<u8>, user: u32, group: u32, mode: i32)
 /// The connection has ended, or the server is to stop.
 static mut HUNG_UP: i32 = 0;
 
-/// How long the upload may take to put things in order after that.
+/// How long an upload may take to put things in order after that.
 const LAST_SECONDS: u32 = 15;
 
 /// Safety: `alarm` may be called in a signal handler, and the number is one that only the loop reads.
@@ -198,7 +217,14 @@ fn hungUp(number: i32) {
     }
 }
 
-/// Runs the client's `rsync --server …`, which `isRsyncUpload` has recognised.
+/// The options of the client's command, with the files that its wildcards stand for; or what to tell it.
+fn rsyncOptions(command: StringView) -> Result<RsyncOptions, String> {
+    let words = rsyncWords(command.bytes(), (name) => homeBytes(name))?;
+    let all = rsyncExpand(RsyncDisk.create(true), words[2..])?;
+    return RsyncOptions.read(all.view());
+}
+
+/// Runs the client's `rsync --server …`, which `isRsync` has recognised.
 /// Safety: `signal` takes plain values, and `HUNG_UP` is a number that is only ever set.
 fn serveRsync(command: StringView) -> never {
     unsafe {
@@ -206,49 +232,85 @@ fn serveRsync(command: StringView) -> never {
         signal(SIGALRM, 0 as extern "C" fn(i32));
         for (s in [SIGHUP, SIGTERM, SIGINT]) { signal(s, hungUp); }
     }
-    var refusal = String.create();
-    var options: RsyncOptions? = null;
-    match (rsyncWords(command.bytes(), (name) => homeBytes(name))) {
-        Ok(words) => {
-            match (RsyncOptions.read(words[2..])) {
-                Ok(o) => { options = Some(o); }
-                Err(why) => { refusal = why; }
-            }
+    match (rsyncOptions(command)) {
+        Err(refusal) => {
+            // The protocol has not begun: the client shows what comes here, and then the status.
+            var line = String.create();
+            line.format($"ceessh: {refusal}\n");
+            writeAll(Fd { n: 2 }, line.view().bytes());
+            Process.exit(1);
         }
-        Err(why) => { refusal = why; }
+        Ok(o) => {
+            var line = String.create();
+            let me = UnixFiles {}.userName(effectiveUser());
+            if (o.download) {
+                let first = shownBytes(o.sources[0].view());
+                line.format($"rsync download of \"{first}\" by local user {me}");
+                let more = o.sources.length - 1;
+                if (more > 0) { line.format($", and {more} more"); }
+            } else {
+                let target = shownBytes(o.target.view());
+                line.format($"rsync upload to \"{target}\" by local user {me}");
+            }
+            logLine(line.view());
+            var seed = [0u8; 4];
+            let _ = Random.fill(mut seed[..]);
+            let number = o.seed ?? seed[..].readLE<u32>(0);
+            // Often enough for a client that waits only so long. (macOS's does not say how long.)
+            let quiet = if (o.timeout == 0) 5u64 else (o.timeout / 3).max(1).min(5);
+            if (o.download) {
+                let rate = o.rate;
+                let disk = RsyncDisk.create(o.copyLinks || o.copyFolderLinks);
+                converse(RsyncSender.create(disk, o, number), quiet, rate);
+            }
+            converse(RsyncReceiver.create(RsyncDisk.create(false), o, number), quiet, 0);
+        }
     }
-    let o = options.take() ?? {
-        // The protocol has not begun: the client shows what comes here, and then the status.
-        var line = String.create();
-        line.format($"ceessh: {refusal}\n");
-        writeAll(Fd { n: 2 }, line.view().bytes());
-        Process.exit(1);
-    };
-    var line = String.create();
-    let target = shownBytes(o.target.view());
-    let me = UnixFiles {}.userName(effectiveUser());
-    line.format($"rsync upload to \"{target}\" by local user {me}");
-    logLine(line.view());
-    var seed = [0u8; 4];
-    let _ = Random.fill(mut seed[..]);
-    // Often enough for a client that waits only so long.
-    let quiet = if (o.timeout == 0) 10u64 else (o.timeout / 3).max(1).min(10);
-    var receiver = RsyncReceiver.create(RsyncDisk.create(), o, seed[..].readLE<u32>(0));
+}
+
+/// What `--bwlimit` leaves to send now.
+struct Allowance {
+    /// KiB in a second; 0 for no limit.
+    rate: u64;
+    left: u64;
+    at: u64;
+}
+
+impl Allowance {
+    /// A quarter of a second's worth at most, so that a pause is not made up for all at once.
+    fn most(borrow this) -> u64 => (this.rate.min(1 << 40) * 256).max(1024);
+
+    fn renew(borrow mut this) {
+        let now = monotonicMillis();
+        let passed = (now - this.at).min(1000);
+        this.left = (this.left + passed * this.rate.min(1 << 40) * 1024 / 1000).min(this.most());
+        this.at = now;
+    }
+
+    /// Whether it is worth sending something.
+    fn isSome(borrow this) -> bool => this.rate == 0 || this.left >= this.most() / 4;
+}
+
+/// Moves the bytes between the client and `side`, to the end.
+/// Safety: `HUNG_UP` is a number that is only ever set.
+fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
+    var side = one;
     // Both without waiting: the client may be sending while it is sent to, and neither may hold up the other.
     let input = Fd.own(0);
     let output = Fd.own(1);
     var chunk = Vector<u8>.create();
     chunk.resize(256 * 1024, 0);
     var heard = monotonicMillis() / 1000;
+    var allowance = Allowance { rate: rate, left: 0, at: monotonicMillis() };
     var status: i32? = null;
     loop {
         var moved = false;
         if (unsafe { HUNG_UP } != 0) {
-            receiver.abandon();
+            side.abandon();
             Process.exit(status ?? 12);
         }
         if (status.isNull()) {
-            match (receiver.turn()) {
+            match (side.turn()) {
                 RsyncTurn.Busy => { moved = true; }
                 RsyncTurn.Waiting => {}
                 RsyncTurn.Done(s) => { status = Some(s); }
@@ -256,46 +318,50 @@ fn serveRsync(command: StringView) -> never {
         }
         let now = monotonicMillis() / 1000;
         if (now - heard >= quiet) {
-            receiver.keepAlive();
+            side.keepAlive();
             heard = now;
         }
-        if (receiver.replies().length > 0) {
-            match (output.write(receiver.replies())) {
+        if (rate > 0) { allowance.renew(); }
+        let waiting = side.replies().length;
+        if (waiting > 0 && allowance.isSome()) {
+            let most = if (rate > 0) waiting.min(truncate<usize>(allowance.left)) else waiting;
+            match (output.write(side.replies()[..most])) {
                 Transfer.Moved(n) => {
-                    receiver.sent(n);
+                    side.sent(n);
+                    if (rate > 0) { allowance.left -= n as u64; }
                     heard = now;
                     moved = true;
                 }
                 Transfer.Later => {}
                 Transfer.Failed => {
-                    receiver.abandon();
+                    side.abandon();
                     Process.exit(12);
                 }
             }
-        } else {
+        } else if (waiting == 0) {
             match (status) {
                 Some(s) => {
-                    writeAll(Fd { n: 2 }, receiver.complained().bytes());
+                    writeAll(Fd { n: 2 }, side.complained().bytes());
                     Process.exit(s);
                 }
                 null => {}
             }
         }
-        if (status.isSome() || receiver.hasRoom()) {
+        if (status.isSome() || side.hasRoom()) {
             match (input.read(mut chunk[..])) {
                 Transfer.Moved(0) => {
                     // It is gone, whatever there still is to say to it.
-                    receiver.abandon();
+                    side.abandon();
                     Process.exit(status ?? 12);
                 }
                 Transfer.Moved(n) => {
                     // After the end only so that the client is not stuck before it reads why.
-                    if (status.isNull()) { receiver.receive(chunk[..n]); }
+                    if (status.isNull()) { side.receive(chunk[..n]); }
                     moved = true;
                 }
                 Transfer.Later => {}
                 Transfer.Failed => {
-                    receiver.abandon();
+                    side.abandon();
                     Process.exit(12);
                 }
             }
@@ -304,11 +370,15 @@ fn serveRsync(command: StringView) -> never {
             continue;
         }
         var two = Vector<PollEntry>.create();
-        two.push(PollEntry { fd: 0, events: truncate<i16>(POLLIN), ready: 0 });
-        if (receiver.replies().length > 0) {
+        // What cannot be taken now must not wake it either.
+        if (status.isSome() || side.hasRoom()) {
+            two.push(PollEntry { fd: 0, events: truncate<i16>(POLLIN), ready: 0 });
+        }
+        let held = side.replies().length > 0 && !allowance.isSome();
+        if (side.replies().length > 0 && !held) {
             two.push(PollEntry { fd: 1, events: truncate<i16>(POLLOUT), ready: 0 });
         }
-        waitFor(mut two, truncate<i32>(quiet * 1000));
+        waitFor(mut two, if (held) 20 else truncate<i32>(quiet * 1000));
     }
 }
 

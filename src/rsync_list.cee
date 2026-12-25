@@ -1,4 +1,4 @@
-// The list of files that an rsync client sends first (protocol 29), and the order in which both sides number them.
+// The list of files that the sending side of rsync sends first (protocol 29), and the order in which both sides number them.
 
 /// Reads numbers and names in order from what has arrived so far. A read past the end sets `short` and gives zeros: the
 /// caller drops what it read, and starts again once there is more.
@@ -73,6 +73,22 @@ public struct RsyncEntry {
     whole: bool;
     /// Another entry has its name. It keeps its number.
     dropped: bool;
+    /// For the sending side, where it is here; and whether a device is one of blocks, or a special file a socket.
+    place: usize;
+    block: bool;
+}
+
+/// What the sending side knows of a file besides.
+struct RsyncPlace {
+    /// Which of the folders that names begin after.
+    root: usize;
+    /// The number of a device file.
+    major: u32;
+    minor: u32;
+    /// With `-H`, what says that two names are one file.
+    linked: bool;
+    device: u64;
+    inode: u64;
 }
 
 const NOBODY: usize = 0xFFFFFFFFFFFFFFFF;
@@ -250,8 +266,104 @@ impl RsyncList {
             top: kind == RsyncKind.Folder && (flags & 0x01) != 0,
             whole: false,
             dropped: false,
+            place: 0,
+            block: false,
         });
         return RsyncRead.Entry(r.at);
+    }
+
+    /// Adds a file for the sending side: `name` is without slashes at its ends, and empty for the folder that is sent.
+    fn put(borrow mut this, name: Slice<u8>, more: Slice<u8>, entry: RsyncEntry) {
+        var e = entry;
+        e.at = this.text.length;
+        e.length = name.length;
+        this.text.extend(name);
+        this.setMore(mut e, more);
+        this.entries.push(e);
+    }
+
+    fn setMore(borrow mut this, e: borrow mut RsyncEntry, more: Slice<u8>) {
+        e.moreAt = this.text.length;
+        e.moreLength = more.length;
+        this.text.extend(more);
+    }
+
+    /// Takes out the entries whose name another has.
+    fn dropSame(borrow mut this) {
+        var left = Vector<RsyncEntry>.create();
+        for (e in this.entries.view()) { if (!e.dropped) { left.push(e); } }
+        this.entries = left;
+    }
+
+    /// Writes an entry as `read` takes it.
+    fn write(borrow mut this, i: usize, o: borrow RsyncOptions, place: borrow RsyncPlace, out: borrow mut Vector<u8>) {
+        let e = this.entries[i];
+        let own = this.text[e.at..e.at + e.length];
+        let name = if (own.length == 0) ".".bytes() else own;
+        let mode = e.permissions | (match (e.kind) {
+            RsyncKind.File => 0o100000u32,
+            RsyncKind.Folder => 0o040000,
+            RsyncKind.Link => 0o120000,
+            RsyncKind.Device => if (e.block) 0o060000 else 0o020000,
+            RsyncKind.Special => if (e.block) 0o140000 else 0o010000,
+        });
+        // Whole seconds from 1970 to 2106 is all that this protocol has.
+        let time = truncate<u32>(truncate<u64>(e.modified.max(0).min(0xFFFFFFFF)));
+        var shared: usize = 0;
+        let most = name.length.min(this.lastName.length).min(255);
+        while (shared < most && name[shared] == this.lastName[shared]) { shared += 1; }
+        let rest = name[shared..];
+        var flags: u32 = if (e.top) 0x01 else 0;
+        if (shared > 0) { flags = flags | 0x20; }
+        if (rest.length > 255) { flags = flags | 0x40; }
+        if (mode == this.lastMode) { flags = flags | 0x02; }
+        if (time == this.lastTime) { flags = flags | 0x80; }
+        if (o.owners && e.user == this.lastUser) { flags = flags | 0x08; }
+        if (o.groups && e.group == this.lastGroup) { flags = flags | 0x10; }
+        let numbered = match (e.kind) {
+            RsyncKind.Device => o.devices,
+            RsyncKind.Special => o.specials,
+            _ => false,
+        };
+        if (numbered && place.minor < 256) { flags = flags | 0x800; }
+        if (place.linked) { flags = flags | 0x200; }
+        // A zero would end the list.
+        if (flags == 0 && e.kind != RsyncKind.Folder) { flags = 0x01; }
+        if (flags == 0 || flags > 0xFF) { flags = flags | 0x04; }
+        out.push(truncate<u8>(flags));
+        if ((flags & 0x04) != 0) { out.push(truncate<u8>(flags >> 8)); }
+        if (shared > 0) { out.push(truncate<u8>(shared)); }
+        if (rest.length > 255) {
+            little(mut out, truncate<u32>(rest.length));
+        } else {
+            out.push(truncate<u8>(rest.length));
+        }
+        out.extend(rest);
+        longer(mut out, e.size);
+        if ((flags & 0x80) == 0) { little(mut out, time); }
+        if ((flags & 0x02) == 0) { little(mut out, mode); }
+        if (o.owners && (flags & 0x08) == 0) { little(mut out, e.user); }
+        if (o.groups && (flags & 0x10) == 0) { little(mut out, e.group); }
+        if (numbered) {
+            little(mut out, place.major);
+            if (place.minor < 256) { out.push(truncate<u8>(place.minor)); } else { little(mut out, place.minor); }
+        }
+        let more = this.text[e.moreAt..e.moreAt + e.moreLength];
+        if (e.kind == RsyncKind.Link && o.links) {
+            little(mut out, truncate<u32>(more.length));
+            out.extend(more);
+        }
+        if (place.linked) {
+            longer(mut out, place.device);
+            longer(mut out, place.inode);
+        }
+        if (e.kind == RsyncKind.File && o.checksum) { out.extend(more); }
+        this.lastName.truncate(shared);
+        this.lastName.extend(rest);
+        this.lastTime = time;
+        this.lastMode = mode;
+        this.lastUser = e.user;
+        this.lastGroup = e.group;
     }
 
     /// Puts the list in the order that its numbers stand for, and drops all but one of each name.
@@ -375,4 +487,15 @@ public fn rsyncOrder(a: Slice<u8>, aFolder: bool, b: Slice<u8>, bFolder: bool) -
     let x = if (i < a.length) a[i] as i32 else end;
     let y = if (i < b.length) b[i] as i32 else end;
     return x - y;
+}
+
+/// A number of any size: four bytes, or all ones and then eight.
+fn longer(out: borrow mut Vector<u8>, value: u64) {
+    if (value <= 0x7FFFFFFF) {
+        little(mut out, truncate<u32>(value));
+        return;
+    }
+    little(mut out, 0xFFFFFFFF);
+    little(mut out, truncate<u32>(value));
+    little(mut out, truncate<u32>(value >> 32));
 }

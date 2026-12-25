@@ -589,6 +589,8 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                         match (this.files.open(path.view())) {
                             Ok(file) => {
                                 a.block = blockLength(s.size);
+                                // Longer ones are shown to the decoder in another way than they are.
+                                if (this.options.compress) { a.block = a.block.min(0xFFF8); }
                                 a.strong = if (again) 16 else strongLength(s.size, a.block);
                                 a.rest = truncate<u32>(s.size % a.block as u64);
                                 let count = s.size / a.block as u64 + (if (a.rest > 0) 1u64 else 0);
@@ -614,7 +616,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             }
         }
         if (a.count == 0) { a = RsyncAsked { index: i, again: again, count: 0, block: 0, strong: 0, rest: 0 }; }
-        for (n in [a.count, a.block, a.strong, a.rest]) { little(mut this.plain, n); }
+        for (n in [a.count, a.block, a.strong, a.rest]) { little(mut this.wire.plain, n); }
         this.asked.push(a);
     }
 
@@ -646,11 +648,11 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             while (from < wanted) {
                 let to = (from + r.block as usize).min(wanted);
                 let block = bytes[from..to];
-                little(mut this.plain, weakSum(block));
+                little(mut this.wire.plain, weakSum(block));
                 var strong = Md4.create();
                 strong.update(block);
                 strong.update(seed[..]);
-                this.plain.extend(strong.finish()[..r.strong as usize]);
+                this.wire.plain.extend(strong.finish()[..r.strong as usize]);
                 from = to;
             }
         }

@@ -21,7 +21,7 @@ public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?)
     if (forced.length == 0) {
         var own = programOf(asked, null);
         own.rsync = match (borrow own.command) {
-            Some(c) => !own.sftp && isRsyncUpload(c.view()) &&
+            Some(c) => !own.sftp && isRsync(c.view()) &&
                 (subsystemCommand(config, "rsync") ?? String.create()).view() == "internal-rsync",
             null => false,
         };
@@ -30,13 +30,11 @@ public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?)
     return programOf(Some(String.from(forced)), asked);
 }
 
-/// `rsync --server …` without `--sender`: the client uploads. A download is for the rsync that is installed, and so is
-/// its daemon's protocol, `--daemon`.
-fn isRsyncUpload(command: StringView) -> bool {
+/// `rsync --server …`, as a client asks for it. Its daemon's protocol, `--daemon`, is for the rsync that is installed.
+fn isRsync(command: StringView) -> bool {
     var n = 0;
     for (word in command.split(" ")) {
-        if ((n == 0 && word != "rsync") || (n == 1 && word != "--server") || word == "--sender" ||
-            word == "--daemon") {
+        if ((n == 0 && word != "rsync") || (n == 1 && word != "--server") || word == "--daemon") {
             return false;
         }
         n += 1;

@@ -6,7 +6,8 @@
 public const RSYNC_PROTOCOL: u32 = 29;
 
 /// The files here, as this program's user may reach them. Every path is absolute and without links: none in it is
-/// followed, so that one put there meanwhile leads nowhere, and the last name is acted on itself.
+/// followed, so that one put there meanwhile leads nowhere, and the last name is acted on itself. Only a download that asks
+/// for what links lead to (`-L`, `-k`) opens the files with links on the way.
 public interface RsyncFiles {
     type Open;
 
@@ -55,6 +56,11 @@ public interface RsyncFiles {
     fn setModifiedOf(borrow this, file: borrow Self.Open, seconds: i64) -> Result<void, IoError>;
     fn userNumber(borrow this, name: Slice<u8>) -> u32?;
     fn groupNumber(borrow this, name: Slice<u8>) -> u32?;
+    /// The name of a user or a group, for the client's side; empty if it has none.
+    fn userName(borrow this, id: u32) -> Vector<u8>;
+    fn groupName(borrow this, id: u32) -> Vector<u8>;
+    /// The two halves of a device file's number.
+    fn deviceNumber(borrow this, number: u64) -> (u32, u32);
     /// May give files to any user.
     fn isRoot(borrow this) -> bool;
     /// May give files to this group.
@@ -81,6 +87,7 @@ const RSYNC_BAD_FILES: i32 = 3;
 const RSYNC_BAD_PROTOCOL: i32 = 12;
 const RSYNC_BAD_IO: i32 = 11;
 const RSYNC_PARTIAL: i32 = 23;
+const RSYNC_VANISHED: i32 = 24;
 const RSYNC_LIMIT: i32 = 25;
 
 /// The tags of a message, beside 0 for data.
@@ -199,14 +206,7 @@ public struct RsyncReceiver<F: RsyncFiles> {
     files: F;
     options: RsyncOptions;
     seed: u32;
-    input: Vector<u8>;
-    at: usize;
-    /// Answers without their frame, and with it.
-    plain: Vector<u8>;
-    /// Messages that wait for an answer to go with.
-    messages: Vector<u8>;
-    output: Vector<u8>;
-    outputAt: usize;
+    wire: RsyncWire;
     /// For the client's terminal, outside the protocol.
     complaint: String;
     step: RsyncStep;
@@ -272,20 +272,66 @@ struct RsyncLoosened {
 
 const ROUND: usize = 0xFFFFFFFFFFFFFFFF;
 
+impl<F: RsyncFiles> RsyncSide for RsyncReceiver<F> {
+    fn receive(borrow mut this, bytes: Slice<u8>) { this.wire.receive(bytes); }
+
+    fn hasRoom(borrow this) -> bool => this.wire.hasRoom();
+
+    fn replies(borrow mut this) -> Slice<u8> => this.wire.replies();
+
+    fn sent(borrow mut this, n: usize) { this.wire.sent(n); }
+
+    /// A message without text. (Data without data, which rsync itself sends, stops macOS's client.)
+    fn keepAlive(borrow mut this) {
+        if (this.isWorking() && !this.isOwed() && this.wire.waiting() == 0) { this.message(RSYNC_INFO, []); }
+    }
+
+    fn complained(borrow this) -> StringView => this.complaint.view();
+
+    fn turn(borrow mut this) -> RsyncTurn {
+        match (this.step) {
+            RsyncStep.Over(status) => { return RsyncTurn.Done(status); }
+            _ => {}
+        }
+        match (this.go()) {
+            Ok(more) => { return if (more) RsyncTurn.Busy else RsyncTurn.Waiting; }
+            Err(s) => {
+                this.abandon();
+                // No answer comes any more.
+                this.wire.frame();
+                this.wire.tell();
+                this.step = RsyncStep.Over(s.status);
+                return RsyncTurn.Busy;
+            }
+        }
+    }
+
+    fn abandon(borrow mut this) {
+        match (replace(mut this.incoming, null)) {
+            Some(f) => {
+                var file = f;
+                this.keepPartial(mut file);
+            }
+            null => {}
+        }
+        this.closeOpened();
+        while (this.loosened.length > 0) {
+            let l = this.loosened.pop()!;
+            let path = this.pathOf(l.index);
+            let _ = this.files.setPermissions(path.view(), l.permissions);
+        }
+    }
+}
+
 impl<F: RsyncFiles> RsyncReceiver<F> {
     /// `seed` is any number; it goes into the checksums.
     public fn create(files: F, options: RsyncOptions, seed: u32) -> RsyncReceiver<F> {
-        let rules = RsyncRules.create(options.deleteExcluded);
+        let rules = RsyncRules.create(options.deleteExcluded, false);
         var r = RsyncReceiver {
             files: files,
             options: options,
             seed: seed,
-            input: Vector<u8>.create(),
-            at: 0,
-            plain: Vector<u8>.create(),
-            messages: Vector<u8>.create(),
-            output: Vector<u8>.create(),
-            outputAt: 0,
+            wire: RsyncWire.create(),
             complaint: String.create(),
             step: RsyncStep.Version,
             rules: rules,
@@ -327,76 +373,19 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         };
         r.window.resize(RSYNC_CHUNK, 0);
         r.scratch.resize(RSYNC_CHUNK, 0);
-        little(mut r.output, RSYNC_PROTOCOL);
         return r;
-    }
-
-    /// Takes what the client sent; `turn` acts on it.
-    public fn receive(borrow mut this, bytes: Slice<u8>) {
-        let left = this.input.length - this.at;
-        this.input.copyWithin(this.at, 0, left);
-        this.input.truncate(left);
-        this.at = 0;
-        this.input.extend(bytes);
-    }
-
-    /// Whether the client may send more now.
-    public fn hasRoom(borrow this) -> bool => this.input.length - this.at < 2 * RSYNC_CHUNK;
-
-    public fn replies(borrow mut this) -> Slice<u8> {
-        this.frame();
-        return this.output[this.outputAt..];
-    }
-
-    public fn sent(borrow mut this, n: usize) {
-        this.outputAt += n;
-        if (this.outputAt == this.output.length) {
-            this.output.clear();
-            this.outputAt = 0;
-        }
-    }
-
-    /// Something for a client that would take a long silence for a broken connection: a message without text.
-    public fn keepAlive(borrow mut this) {
-        if (this.isWorking() && !this.isOwed() && this.replies().length == 0) { this.message(RSYNC_INFO, []); }
     }
 
     /// Whether the client still has something to send.
     fn isOwed(borrow this) -> bool => this.incoming.isSome() || this.askedAt < this.asked.length;
 
-    /// What to write to the standard error stream after `Done`: before and after the protocol there are no messages.
-    public fn complained(borrow this) -> StringView => this.complaint.view();
-
     fn isWorking(borrow this) -> bool => match (this.step) { RsyncStep.Work => true, _ => false };
-
-    /// Puts the answers so far in frames, after the messages that waited for them.
-    fn frame(borrow mut this) {
-        if (this.plain.length == 0) {
-            return;
-        }
-        this.tell();
-        var from: usize = 0;
-        while (from < this.plain.length) {
-            let n = (this.plain.length - from).min(32 * 1024);
-            little(mut this.output, (7u32 << 24) | truncate<u32>(n));
-            this.output.extend(this.plain[from..from + n]);
-            from += n;
-        }
-        this.plain.clear();
-    }
-
-    fn tell(borrow mut this) {
-        this.output.extend(this.messages.view());
-        this.messages.clear();
-    }
 
     /// Sends the client a message. When macOS's client reads one, it waits for an answer behind it before it goes on
     /// with what it still has to send: while it has, a message goes right before the next answer, and not alone.
     fn message(borrow mut this, tag: u8, text: Slice<u8>) {
-        this.frame();
-        little(mut this.messages, ((7 + tag as u32) << 24) | truncate<u32>(text.length));
-        this.messages.extend(text);
-        if (!this.isOwed()) { this.tell(); }
+        let held = this.isOwed();
+        this.wire.message(tag, text, held);
     }
 
     /// Tells the client what went wrong; the rest goes on.
@@ -426,42 +415,6 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         return this.stop(RSYNC_BAD_PROTOCOL, line.view());
     }
 
-    /// Does one piece of the work.
-    public fn turn(borrow mut this) -> RsyncTurn {
-        match (this.step) {
-            RsyncStep.Over(status) => { return RsyncTurn.Done(status); }
-            _ => {}
-        }
-        match (this.go()) {
-            Ok(more) => { return if (more) RsyncTurn.Busy else RsyncTurn.Waiting; }
-            Err(s) => {
-                this.abandon();
-                // No answer comes any more.
-                this.frame();
-                this.tell();
-                this.step = RsyncStep.Over(s.status);
-                return RsyncTurn.Busy;
-            }
-        }
-    }
-
-    /// The connection is gone, or the session cannot go on: nothing half made is left, but for what `--partial` keeps.
-    public fn abandon(borrow mut this) {
-        match (replace(mut this.incoming, null)) {
-            Some(f) => {
-                var file = f;
-                this.keepPartial(mut file);
-            }
-            null => {}
-        }
-        this.closeOpened();
-        while (this.loosened.length > 0) {
-            let l = this.loosened.pop()!;
-            let path = this.pathOf(l.index);
-            let _ = this.files.setPermissions(path.view(), l.permissions);
-        }
-    }
-
     /// Gives folders that are still here the permissions back that they had before the deleting.
     fn closeOpened(borrow mut this) {
         while (this.opened.length > 0) {
@@ -474,21 +427,9 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
     fn go(borrow mut this) -> Result<bool, RsyncStop> {
         match (this.step) {
             RsyncStep.Version => {
-                var r = RsyncReader.of(this.input[this.at..]);
-                let version = r.u32();
-                if (r.short) {
+                if (!this.wire.greet(this.seed, mut this.complaint)?) {
                     return Ok(false);
                 }
-                if (version < RSYNC_PROTOCOL || version > 255) {
-                    this.complaint.append(
-                        if (version <
-                            RSYNC_PROTOCOL) "ceessh: this client's rsync is too old: it needs to be 2.6.4 or later\n"
-                            else "ceessh: the client does not speak rsync's protocol\n",
-                    );
-                    return Err(RsyncStop { status: 2 });
-                }
-                this.at += r.at;
-                little(mut this.output, this.seed);
                 this.step = if (this.options.delete) RsyncStep.Rules else RsyncStep.List;
                 return Ok(true);
             }
@@ -497,12 +438,12 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             RsyncStep.Users => { return this.readNumber(true); }
             RsyncStep.Groups => { return this.readNumber(false); }
             RsyncStep.ListEnd => {
-                var r = RsyncReader.of(this.input[this.at..]);
+                var r = RsyncReader.of(this.wire.input[this.wire.at..]);
                 let errors = r.u32();
                 if (r.short) {
                     return Ok(false);
                 }
-                this.at += r.at;
+                this.wire.at += r.at;
                 this.incomplete = errors != 0;
                 this.list.arrange();
                 this.findTarget()?;
@@ -512,7 +453,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             RsyncStep.Work => {
                 let read = this.readAnswers()?;
                 var made = false;
-                if (this.plain.length + this.output.length - this.outputAt < RSYNC_ANSWERS) { made = this.make()?; }
+                if (this.wire.waiting() < RSYNC_ANSWERS) { made = this.make()?; }
                 return Ok(read || made);
             }
             RsyncStep.Over(_) => { return Ok(false); }
@@ -520,7 +461,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
     }
 
     fn readRule(borrow mut this) -> Result<bool, RsyncStop> {
-        var r = RsyncReader.of(this.input[this.at..]);
+        var r = RsyncReader.of(this.wire.input[this.wire.at..]);
         let n = r.u32() as usize;
         if (n > RSYNC_LONGEST_RULE) {
             return Err(this.broken("a filter rule is too long"));
@@ -529,7 +470,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         if (r.short) {
             return Ok(false);
         }
-        this.at += r.at;
+        this.wire.at += r.at;
         if (n == 0) {
             this.step = RsyncStep.List;
             return Ok(true);
@@ -552,10 +493,10 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
     fn readEntry(borrow mut this) -> Result<bool, RsyncStop> {
         // Many at a time: a turn for each would shift the input as often.
         loop {
-            match (this.list.read(this.input[this.at..], this.options)) {
-                RsyncRead.Entry(n) => { this.at += n; }
+            match (this.list.read(this.wire.input[this.wire.at..], this.options)) {
+                RsyncRead.Entry(n) => { this.wire.at += n; }
                 RsyncRead.End(n) => {
-                    this.at += n;
+                    this.wire.at += n;
                     this.step = if (this.options.numericIds) RsyncStep.ListEnd
                         else if (this.options.owners) RsyncStep.Users
                         else if (this.options.groups) RsyncStep.Groups
@@ -575,13 +516,13 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
 
     /// One user or group: its number at the client, and its name.
     fn readNumber(borrow mut this, user: bool) -> Result<bool, RsyncStop> {
-        var r = RsyncReader.of(this.input[this.at..]);
+        var r = RsyncReader.of(this.wire.input[this.wire.at..]);
         let theirs = r.u32();
         if (r.short) {
             return Ok(false);
         }
         if (theirs == 0) {
-            this.at += r.at;
+            this.wire.at += r.at;
             this.step = if (user && this.options.groups) RsyncStep.Groups else RsyncStep.ListEnd;
             return Ok(true);
         }
@@ -595,7 +536,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             return Err(this.broken("it names too many users and groups"));
         }
         let ours = if (user) this.files.userNumber(name) else this.files.groupNumber(name);
-        this.at += r.at;
+        this.wire.at += r.at;
         match (ours) {
             Some(id) => { let _ = if (user) this.users.put(theirs, id) else this.groups.put(theirs, id); }
             null => {}
@@ -604,15 +545,15 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
     }
 
     fn mark(borrow mut this) {
-        little(mut this.plain, 0xFFFFFFFF);
+        little(mut this.wire.plain, 0xFFFFFFFF);
         this.asked.push(RsyncAsked { index: ROUND, again: false, count: 0, block: 0, strong: 0, rest: 0 });
     }
 
     /// Tells the client of a file: that it has changed here, or, with ITEM_TRANSFER, that its bytes are wanted.
     fn item(borrow mut this, index: usize, flags: u32) {
-        little(mut this.plain, truncate<u32>(index));
-        this.plain.push(truncate<u8>(flags));
-        this.plain.push(truncate<u8>(flags >> 8));
+        little(mut this.wire.plain, truncate<u32>(index));
+        this.wire.plain.push(truncate<u8>(flags));
+        this.wire.plain.push(truncate<u8>(flags >> 8));
     }
 
     /// Makes the next answer; false when there is none to make for now.
@@ -693,7 +634,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                     let n = this.spared;
                     this.complaint.format($"Deletions stopped due to --max-delete limit ({n} skipped)\n");
                 }
-                little(mut this.plain, 0xFFFFFFFF);
+                little(mut this.wire.plain, 0xFFFFFFFF);
                 this.step = RsyncStep.Over(if (this.failed) RSYNC_PARTIAL else if (this.spared > 0) RSYNC_LIMIT else 0);
             }
         }
@@ -702,7 +643,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
 
     /// Takes what the client answers; true when there was something.
     fn readAnswers(borrow mut this) -> Result<bool, RsyncStop> {
-        let before = this.at;
+        let before = this.wire.at;
         // A bounded piece, so that the client's next requests are not kept waiting.
         for (n in 0..1024) {
             match (replace(mut this.incoming, null)) {
@@ -723,14 +664,14 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                     }
                 }
                 null => {
-                    let from = this.at;
+                    let from = this.wire.at;
                     this.readItem()?;
-                    if (this.at == from) {
+                    if (this.wire.at == from) {
                         return Ok(n > 0);
                     }
                 }
             }
-            if (this.at - before >= RSYNC_CHUNK) {
+            if (this.wire.at - before >= RSYNC_CHUNK) {
                 break;
             }
         }
@@ -739,13 +680,13 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
 
     /// The next number: a file that comes, the echo of one that needed no bytes, or the end of a round.
     fn readItem(borrow mut this) -> Result<void, RsyncStop> {
-        var r = RsyncReader.of(this.input[this.at..]);
+        var r = RsyncReader.of(this.wire.input[this.wire.at..]);
         let index = r.u32();
         if (r.short) {
             return Ok();
         }
         if (index == 0xFFFFFFFF) {
-            this.at += r.at;
+            this.wire.at += r.at;
             // What was asked for and not sent the client could not read; it says so itself. But not of a second time.
             while (this.askedAt < this.asked.length) {
                 let a = this.takeAsked();
@@ -766,14 +707,14 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         }
         if (i == this.list.length() && flags == ITEM_NEW) {
             // Only to keep the connection alive.
-            this.at += r.at;
+            this.wire.at += r.at;
             return Ok();
         }
         if (i >= this.list.length()) {
             return Err(this.broken("a file has a number that is not in the list"));
         }
         if ((flags & ITEM_TRANSFER) == 0) {
-            this.at += r.at;
+            this.wire.at += r.at;
             return Ok();
         }
         let count = r.u32();
@@ -784,9 +725,9 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             if (r.short) {
                 return Ok();
             }
-            this.at += r.at;
+            this.wire.at += r.at;
         } else {
-            this.at += 6;
+            this.wire.at += 6;
         }
         while (this.askedAt < this.asked.length && this.asked[this.askedAt].index != ROUND) {
             let a = this.takeAsked();
@@ -821,26 +762,26 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
     /// Takes the next piece of a file.
     fn readData(borrow mut this, f: borrow mut RsyncIncoming<F>) -> Result<RsyncData, RsyncStop> {
         if (f.ended) {
-            var r = RsyncReader.of(this.input[this.at..]);
+            var r = RsyncReader.of(this.wire.input[this.wire.at..]);
             let digest = r.take(16);
             if (r.short) {
                 return Ok(RsyncData.None);
             }
             let right = f.digest.finish()[..] == digest;
-            this.at += 16;
+            this.wire.at += 16;
             this.finish(mut f, right);
             return Ok(RsyncData.Whole);
         }
         if (f.literal > 0) {
-            let n = f.literal.min(this.input.length - this.at);
+            let n = f.literal.min(this.wire.input.length - this.wire.at);
             if (n == 0) {
                 return Ok(RsyncData.None);
             }
-            let from = this.at;
-            let bytes = replace(mut this.input, Vector<u8>.create());
+            let from = this.wire.at;
+            let bytes = replace(mut this.wire.input, Vector<u8>.create());
             this.put(mut f, bytes[from..from + n]);
-            this.input = bytes;
-            this.at += n;
+            this.wire.input = bytes;
+            this.wire.at += n;
             f.literal -= n;
             return Ok(RsyncData.Some);
         }
@@ -850,13 +791,13 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             this.copyBlock(mut f)?;
             return Ok(RsyncData.Some);
         }
-        var r = RsyncReader.of(this.input[this.at..]);
+        var r = RsyncReader.of(this.wire.input[this.wire.at..]);
         if (!this.options.compress) {
             let token = r.u32();
             if (r.short) {
                 return Ok(RsyncData.None);
             }
-            this.at += 4;
+            this.wire.at += 4;
             if (token == 0) {
                 f.ended = true;
             } else if (token < 0x80000000) {
@@ -874,11 +815,11 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             if (r.short) {
                 return Ok(RsyncData.None);
             }
-            let from = this.at + 2;
-            this.at += r.at;
-            let bytes = replace(mut this.input, Vector<u8>.create());
+            let from = this.wire.at + 2;
+            this.wire.at += r.at;
+            let bytes = replace(mut this.wire.input, Vector<u8>.create());
             let good = this.inflate(mut f, bytes[from..from + n], true);
-            this.input = bytes;
+            this.wire.input = bytes;
             f.deflated = true;
             if (!good) {
                 return Err(this.broken("compressed data is damaged"));
@@ -899,7 +840,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         if (r.short) {
             return Ok(RsyncData.None);
         }
-        this.at += r.at;
+        this.wire.at += r.at;
         if (f.deflated) {
             // The client leaves out the four bytes that end every piece.
             f.deflated = false;

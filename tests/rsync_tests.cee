@@ -44,7 +44,7 @@ fn shellWords(command: StringView) -> String {
         Ok(words) => {
             for (w in words.view()) {
                 if (out.length > 0) { out.append("|"); }
-                out.append(StringView.fromUtf8(w.view()) ?? "?");
+                out.append(StringView.fromUtf8(w.text.view()) ?? "?");
             }
         }
         Err(_) => { out.append("!"); }
@@ -68,7 +68,9 @@ fn commandsAreReadAsAShellDoes() -> Result<void, TestFailure> {
 
 fn optionsOf(command: StringView) -> Result<RsyncOptions, String> {
     let words = rsyncWords(command.bytes(), (n) => homeFor(n))?;
-    return RsyncOptions.read(words.view());
+    var texts = Vector<Vector<u8>>.create();
+    for (w in words.view()) { texts.push(w.text.clone()); }
+    return RsyncOptions.read(texts.view());
 }
 
 @test
@@ -95,9 +97,154 @@ fn optionsOfBothClients() -> Result<void, TestFailure> {
     for (bad in [
         "-r --backup . a", "-rH . a", "-rA . a", "-rX . a", "-rS . a", "-rR . a", "-rb . a", "-rx --delete . a", "--delete . a", "-r --append . a",
         "-r --partial-dir .p . a", "-r --link-dest=/x . a", "-r --delay-updates . a", "-d . a", "--dirs . a", "-r --nonsense . a", "-r . a b", "-r a",
-        "-r", "", "-r --max-delete=x . a", "-r --files-from=x . a", "-r --compress-choice=zstd . a", "-r --sender . a",
+        "-r", "", "-r --max-delete=x . a", "-r --files-from=x . a", "-r --compress-choice=zstd . a",
     ]) { Check.isTrue(optionsOf(bad).isErr(), bad)?; }
     Check.isTrue(optionsOf("-rx . a").isOk(), "-x alone")?;
+    return Ok();
+}
+
+@test
+fn optionsOfDownloads() -> Result<void, TestFailure> {
+    let Ok(new) = optionsOf("--sender -vHlogDtprze.iLsfxCIvu --bwlimit=200 --compress-level=3 . a/b c") else {
+        return Check.fail("3.5.1");
+    };
+    Check.isTrue(new.download && new.hardLinks && new.compress && new.rate == 200 && new.level == 3 && !new.copyLinks, "-aHz")?;
+    Check.isTrue(new.sources.length == 2, "two files")?;
+    Check.equalBytes("c".bytes(), new.sources[1].view())?;
+    let Ok(old) = optionsOf("--sender -L -l -r -x -x -S --dirs --list-only .") else { return Check.fail("macOS"); };
+    Check.isTrue(old.copyLinks && old.recursive && old.oneFileSystem && old.noMounts && old.folders, "macOS")?;
+    Check.equalBytes(".".bytes(), old.sources[0].view())?;
+    for (bad in [
+        "--sender -rR . a", "--sender -rA . a", "--sender -rX . a", "--sender -rs . a", "--sender -r --files-from=- .", "--sender -r --append . a",
+        "--sender -r --remove-source-files . a", "--sender -r --copy-unsafe-links . a", "--sender -rx --delete . a", "--sender -r --bwlimit=x . a",
+        "--sender -rB . a", "--sender -r a",
+    ]) { Check.isTrue(optionsOf(bad).isErr(), bad)?; }
+    return Ok();
+}
+
+@test
+fn wildcardsInTheNamesOfDownloads() -> Result<void, TestFailure> {
+    // The word that a shell would match with file names, if it is one; a plain word has none.
+    for (pair in [
+        "a*=a*", "a?[b]=a?[b]", "'a*'=-", "a\\*=-", "a\\**=a\\**", "'[x]'*=\\[x]*", "\"b?\"/*=b\\?/*", "a\\\\*=a\\\\*", "~/x*=/home/me/x*", "ab=-", "[a\\]]=[a]]",
+    ]) {
+        let h = pair.splitOnce("=")!;
+        let command = String.format($"rsync --server --sender . {h.left}")!;
+        let Ok(words) = rsyncWords(command.view().bytes(), (n) => homeFor(n)) else { return Check.fail(pair); };
+        let got = match (borrow words[4].pattern) {
+            Some(p) => String.from(StringView.fromUtf8(p.view())!),
+            null => String.from("-"),
+        };
+        Check.equalText(h.right, got.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn choicesInBracesAreRefused() -> Result<void, TestFailure> {
+    for (pair in ["{a,b}|y", "x{1..3}|y", "{a}|n", "{a b}|n", "\\{a,b\\}|n", "'{a,b}'|n", "a,b}|n", "{a,b|n"]) {
+        let h = pair.splitOnce("|")!;
+        let command = String.format($"rsync --server --sender . {h.left}")!;
+        Check.isTrue(rsyncWords(command.view().bytes(), (n) => homeFor(n)).isErr() == (h.right == "y"), pair)?;
+    }
+    return Ok();
+}
+
+@test
+fn bracketsThatNothingCloses() -> Result<void, TestFailure> {
+    for (pair in ["[ab]*|[ab]*", "[a*|\\[a*", "[]a]|[]a]", "[]a|\\[]a", "[!]|\\[!]", "[[:alpha:]]|[[:alpha:]]", "[a\\]|\\[a\\]", "x\\[a|x\\[a", "[a][|[a]\\["]) {
+        let h = pair.splitOnce("|")!;
+        let got = withOpenBrackets(h.left.bytes());
+        Check.equalBytes(h.right.bytes(), got.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn levelsOfCompression() -> Result<void, TestFailure> {
+    // With one the client compresses even without `z`, and with 0 not even with it.
+    for (pair in ["-r|n", "-rz|y", "-r --compress-level=5|y", "-rz --compress-level=0|n", "-r --compress-level=0|n", "-rz --compress-level=-1|y"]) {
+        let h = pair.splitOnce("|")!;
+        let command = String.format($"{h.left} . a")!;
+        let Ok(o) = optionsOf(command.view()) else { return Check.fail(pair); };
+        Check.isTrue(o.compress == (h.right == "y"), pair)?;
+    }
+    return Ok();
+}
+
+@test
+fn rulesOfTheSendingSide() -> Result<void, TestFailure> {
+    for (pair in [
+        "- a|a|y", "-s a|a|y", "H a|a|y", "-r a|a|n", "P a|a|n", "S a,- *|a|n", "R a,- *|a|y", "+ a,- *|a|n", "+ a,- *|b|y", "- /a|b/a|n", "- a,!|a|n",
+    ]) {
+        let h = pair.splitOnce("|")!;
+        let rest = h.right.splitOnce("|")!;
+        var r = RsyncRules.create(false, true);
+        for (one in h.left.split(",")) { r.add(one.bytes()) !; }
+        let path = String.format($"/t/{rest.left}")!;
+        Check.isTrue(r.keeps(path.view().bytes(), 2, false, false) == (rest.right == "y"), pair)?;
+    }
+    return Ok();
+}
+
+@test
+fn listsAreReadAsTheyAreWritten() -> Result<void, TestFailure> {
+    var o = RsyncOptions.none();
+    o.links = true;
+    o.owners = true;
+    o.groups = true;
+    var from = RsyncList.create();
+    var long = String.create();
+    for (_ in 0..300) { long.append("n"); }
+    var i: u32 = 0;
+    for (name in ["", "a", "a/b", "a/bc", long.view(), "z"]) {
+        let kind = if (i < 2) RsyncKind.Folder else if (i == 3) RsyncKind.Link else RsyncKind.File;
+        from.put(name.bytes(), (if (i == 3) "to" else "").bytes(), RsyncEntry {
+            at: 0,
+            length: 0,
+            moreAt: 0,
+            moreLength: 0,
+            kind: kind,
+            permissions: if (i == 5) 0o4755 else 0o644,
+            size: if (i == 4) 5000000000 else i as u64,
+            modified: if (i < 3) 1500000000 else 4000000000,
+            user: i / 2,
+            group: 7,
+            top: i == 0,
+            whole: false,
+            dropped: false,
+            place: 0,
+            block: false,
+        });
+        i += 1;
+    }
+    var bytes = Vector<u8>.create();
+    let place = RsyncPlace { root: 0, major: 0, minor: 0, linked: false, device: 0, inode: 0 };
+    for (k in 0..from.length()) { from.write(k, o, place, mut bytes); }
+    bytes.push(0);
+    var to = RsyncList.create();
+    var at: usize = 0;
+    loop {
+        match (to.read(bytes[at..], o)) {
+            RsyncRead.Entry(n) => { at += n; }
+            RsyncRead.End(n) => {
+                at += n;
+                break;
+            }
+            _ => { return Check.fail("not read"); }
+        }
+    }
+    Check.isTrue(at == bytes.length && to.length() == from.length(), "the whole list")?;
+    for (k in 0..from.length()) {
+        let a = from.entry(k);
+        let b = to.entry(k);
+        Check.equalBytes(from.name(k), to.name(k))?;
+        Check.isTrue(
+            a.kind == b.kind && a.permissions == b.permissions && a.size == b.size && a.modified == b.modified && a.user == b.user &&
+                a.group == b.group && a.top == b.top && a.moreLength == b.moreLength,
+            "entry",
+        )?;
+    }
     return Ok();
 }
 
@@ -130,7 +277,7 @@ fn wildcards() -> Result<void, TestFailure> {
 /// `rules|path`, the rules with `,` between them; a folder's path ends in a slash.
 fn stays(text: StringView, excluded: bool) -> bool {
     let h = text.splitOnce("|")!;
-    var rules = RsyncRules.create(excluded);
+    var rules = RsyncRules.create(excluded, false);
     for (r in h.left.split(",")) { rules.add(r.bytes()) !; }
     var path = String.from("/t/");
     let folder = h.right.endsWith("/");
@@ -153,7 +300,7 @@ fn rules() -> Result<void, TestFailure> {
     Check.isTrue(!stays("- keep|keep", true), "excluded goes")?;
     Check.isTrue(stays("P keep|keep", true) && stays("-r keep|keep", true), "protected stays")?;
     for (bad in ["", "keep", "x keep", "-", "- ", "-z a", "-C", ": a/b", ". file", "merge file", "hidex a", ":- "]) {
-        var r = RsyncRules.create(false);
+        var r = RsyncRules.create(false, false);
         Check.isTrue(r.add(bad.bytes()).isErr(), bad)?;
     }
     return Ok();

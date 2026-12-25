@@ -1,12 +1,13 @@
 # rsync built into ceessh
 
-Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **Step 1 is
-built: uploads, on Linux and macOS.** The next section says what it does; the rest is the plan, corrected where the
-work showed it wrong.
+Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **Steps 1
+and 2 are built: uploads and downloads, on Linux and macOS.** The next section says what they do; the rest is the plan,
+corrected where the work showed it wrong.
 
 ## What works now
 
-With this line in the configuration, off by default, `rsync -a folder/ host:folder` needs no rsync on the server:
+With this line in the configuration, off by default, `rsync -a folder/ host:folder` and `rsync -a host:folder/ folder`
+need no rsync on the server:
 
     Subsystem rsync internal-rsync
 
@@ -14,14 +15,20 @@ With this line in the configuration, off by default, `rsync -a folder/ host:fold
   `--max-delete`, `--force`, `--exclude`, `--include`, `--filter` with rules in files (`-F`), `--partial`, `--inplace`,
   `--numeric-ids`, `--size-only`, `--existing`, `--ignore-existing`, `--modify-window`, `--mkpath`, `--timeout`.
   Any other that reaches the server is refused by name, and nothing changes.
-- **Downloads** still need a real rsync on the server; so does an upload in a terminal (`ssh -t`). They go to the
-  user's shell as before.
-- **Speed:** as with a real rsync over the same connection: 1 GB in 5.4 s, 10,000 files of 4 KB in 3.5 s (rsync: 5.4
-  and 3.3 s), on one Mac.
+- **Downloads** take these too, and `-H -L -k -x -d -S -b -D`, `--bwlimit`, `--safe-links`, `--link-dest` and what else
+  only the client has to know. Several files can be named, and wildcards work as in a shell: `host:'dir/*.txt'`.
+  Refused by name: `-R`, `--files-from`, `--append`, `--remove-source-files`, `--copy-unsafe-links`, `-s`, `-A`, `-X`.
+- **To use the rsync that is installed on the server,** for one of those: `--rsync-path=/usr/bin/rsync` on the client. A
+  transfer in a terminal (`ssh -t`) goes to the user's shell as before.
+- **Speed:** as with a real rsync over the same connection. Uploads, on one Mac: 1 GB in 5.4 s, 10,000 files of 4 KB in
+  3.5 s (rsync: 5.4 and 3.3 s). Downloads, on the same Mac while it was busy with other work: 10.1 s and 5.1 s (rsync:
+  9.6 and 5.0 s). With `-z`, two rsyncs of version 3.5.1 are much faster than protocol 29 can be, because they use zstd:
+  186 MB of text took 1.0 s and not 4.7 s.
+- **After a small change in a file of 200 MB,** 28 to 142 KB cross the line, either way.
 
 - **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
-  `git-shell` as its shell, and a key or password to log in with, can upload once this line is there. A `Match` block
-  with `ForceCommand` prevents it.
+  `git-shell` as its shell, and a key or password to log in with, can copy both ways once this line is there. A `Match`
+  block with `ForceCommand` prevents it.
 - **If the connection breaks,** the old file stays as it was. `--partial` keeps what has come under the file's name,
   dated 1970 or before, so that the next run finishes it; `--inplace` leaves a damaged file dated the same way.
 
@@ -31,8 +38,19 @@ Where it differs from rsync on purpose:
 |---|---|---|
 | `-x` with `--delete` | with protocol 29, can empty a folder of the target where the source has another disk mounted | refused |
 | A file of rules (`-F`) that cannot be understood | ends the transfer | copies everything, stops deleting at that point, exit 23 |
-| Devices, sockets and pipes | made, for root | left out with a message |
+| The same, in a download | ends the transfer | the same: such a file may say what must not be sent |
+| Devices, sockets and pipes | made, for root | in an upload, left out with a message; in a download, sent as rsync does |
+| A download with `-L` where a link leads back to a folder around it | goes round until the names are too long | says so, leaves that link out, exit 23 |
+| A download with `--delete` where one of several named files is missing | deletes in the folders that did come | the same, but macOS's client then deletes nothing |
+| A rule for the receiver alone (`P`, `-r`), sent by macOS's client | also keeps the file from being sent | sends it, as the manual says |
 | `--inplace` when the first try fails | sends differences again | asks for the whole file, because macOS's client refers to parts already overwritten: a real rsync then leaves a damaged file, with exit 23 |
+
+**Do not download with `-x` and `--delete` together** where the client's copy has files of its own in a folder that is
+another disk's on the server: they are deleted. That is how protocol 29 works, with a real rsync too; from protocol 30 on
+they stay. rsync 3.5.1 does not tell the server of `--delete`, so ceessh cannot refuse it; macOS's client does, and is
+refused.
+
+In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, because not every shell reads it alike.
 
 `tools/rsync_check.py` compares it with a real rsync.
 
@@ -100,8 +118,8 @@ Without it, everything is as today.
 
 | | |
 |---|---|
-| **First** | done, for uploads: see [What works now](#what-works-now) |
-| **Later, if missed** | `-H`, `-S`, `-R`, `--append`, `--backup`, `--link-dest`, `--files-from`, `-s` |
+| **First** | done: see [What works now](#what-works-now) |
+| **Later, if missed** | `-R`, `--append`, `--files-from`, `-s`; for uploads also `-H`, `-S`, `--backup`, `--link-dest` |
 | **Not** | `-A`, `-X`, protocol 30 and later, the rsync daemon, `--fake-super`, writing devices |
 
 - **An option that is not known stops the transfer** before anything changes, with its name in the message. Ignoring
@@ -159,7 +177,7 @@ rsync's own release notes list what went wrong there: 3.4.0, 3.4.3, 3.5.0 (33 pr
 | Another user of the computer swaps a folder for a link during a transfer, and files are read or written elsewhere. Matters most when root copies. | The target that the client names may be reached through links. Below it none is followed: CeeSafe's file calls take `noSymbolicLinks` (Linux, macOS). |
 | Names that lead out of the target: `../x`, `/x` | The list is refused as a whole. On Windows also names with `\` or `:`, and those of devices such as `CON`. |
 | Lengths and counts from the client that overflow | Every one has a limit. CeeSafe stops the program where C would write past the end. |
-| Checksums made to collide, so that each byte costs a long search | A limit on the blocks compared at each position |
+| Checksums made to collide, so that each byte costs a long search | A limit on the blocks compared at each position, and on the work done for nothing in a file: after that, the rest is sent as it is |
 | Compressed data that grows without end | Unpacked in pieces, straight to the disk: it can fill the user's disk, as any upload can, not the memory |
 | Lists that fill the memory | Limits: 10 million files, 1 GB of names, 1 MB of rules, 200,000 users and groups |
 | Rules that name a file to read (`merge`), and errors that repeat its text | Read only below the target; errors give file and line, not the text |
@@ -177,7 +195,7 @@ MD4 and rsync's short block checksums are weak. They detect damage; SSH is what 
 | Step | What | Done when |
 |---|---|---|
 | 1 | **Uploads, Linux and macOS**, with `--delete`, rules and `-z`. **Done.** | both clients give the same result as with a real rsync |
-| 2 | **Downloads, Linux and macOS**, with wildcards | the same, the other way |
+| 2 | **Downloads, Linux and macOS**, with wildcards. **Done.** | the same, the other way |
 | 3 | **Windows**, both ways, beginning with the trial of `NtCreateFile` | the same tests pass on the PC |
 | 4 | **CosmoOS** and a release | its boot test copies a folder both ways, changes it, copies again |
 | 5 | **Accounts limited to one folder**: `internal-rsync -d DIR`, and `-R` for reading only | tests that try to get out fail to |

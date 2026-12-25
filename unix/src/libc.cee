@@ -177,6 +177,8 @@ extern "C" {
 extern "C" {
     fn ceessh_poll(entries: *mut void, count: usize, timeout: i32) -> i32;
     fn ceessh_monotonic(seconds: *mut i64, nanoseconds: *mut i64) -> i32;
+    fn ceessh_major(number: u64) -> u32;
+    fn ceessh_minor(number: u64) -> u32;
     fn ceessh_umask(mask: u32) -> u32;
     fn ceessh_set_open(path: *CChar, device: u64, inode: u64, user: u32, group: u32, mode: i32) -> i32;
     fn ceessh_initgroups(user: *CChar, group: u32) -> i32;
