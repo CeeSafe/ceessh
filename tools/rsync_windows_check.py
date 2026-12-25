@@ -146,12 +146,20 @@ class Bed:
             if time.time() > end or self.master_near.poll() is not None:
                 sys.exit(f"cannot log in to {self.host}")
             time.sleep(0.05)
-        self.user = self.there("echo %USERNAME%")
-        temp = self.there("echo %TEMP%")
+        # Another account, for which the server has to run as the system's own.
+        self.other = args.account
+        self.user = self.other or self.there("echo %USERNAME%")
+        temp = self.there("echo %ProgramData%" if self.other else "echo %TEMP%")
         self.base = f"{temp}\\ceessh-rsync-{os.getpid()}"
         # Where the files go: on another disk if that is asked for.
         self.top = args.folder.rstrip("\\") + f"\\ceessh-rsync-{os.getpid()}-files" if args.folder else self.base + "\\files"
-        self.there(f'mkdir "{self.base}" & mkdir "{self.top}"')
+        self.there(f'mkdir "{self.base}"')
+        if self.other:
+            # The system goes by files only where nobody but it and the administrators can change them.
+            self.there(f'icacls "{self.base}" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "{self.user}:(RX)"')
+        self.there(f'mkdir "{self.top}"')
+        if self.other:
+            self.there(f'icacls "{self.top}" /grant "{self.user}:(OI)(CI)F"')
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.dir / "key")])
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.dir / "hostkey")])
         (self.dir / "agent.py").write_text(AGENT)
@@ -161,18 +169,30 @@ class Bed:
         far = random.randint(20000, 40000)
         (self.dir / "config").write_text(
             f"Port {far}\nListenAddress 127.0.0.1\nHostKey \"{self.base}\\hostkey\"\nAuthorizedKeysFile \"{self.base}\\key.pub\"\n"
-            "StrictModes no\nPerSourcePenalties no\nMaxSessions 100\nMaxStartups 100\nSubsystem sftp internal-sftp\nSubsystem rsync internal-rsync\n")
-        (self.dir / "serve.cmd").write_bytes(b"@echo off\r\ncd /d %~dp0\r\nceesshd.exe -D -f config 2> log\r\n")
+            "StrictModes no\nPerSourcePenalties no\nMaxSessions 100\nMaxStartups 100\nSubsystem sftp internal-sftp\nSubsystem rsync internal-rsync\n" + (f"AllowUsers {self.user}\n" if self.other else ""))
+        (self.dir / "serve.cmd").write_bytes(b"@echo off\r\ncd /d %~dp0\r\nceesshd.exe -D -f \"%~dp0config\" 2> log\r\n")
         shutil.copy(args.server, self.dir / "ceesshd.exe")
         with subprocess.Popen(["tar", "-cf", "-", "-C", str(self.dir), "key.pub", "hostkey", "agent.py", "config", "serve.cmd", "ceesshd.exe"], stdout=subprocess.PIPE,
                               env={**os.environ, "COPYFILE_DISABLE": "1"}) as tar:
             run([*self.near, self.host, f'tar -xf - -C "{self.base}"'], stdin=tar.stdout, timeout=300)
-        self.process = subprocess.Popen([*self.near, self.host, f"{self.base}\\serve.cmd"], **quiet)
+        if self.other:
+            task = f"ceessh-rsync-{os.getpid()}"
+            self.there(f'icacls "{self.base}\\agent.py" /grant "{self.user}:R" & icacls "{self.base}\\key.pub" /grant "{self.user}:R"')
+            # (Not `schtasks`: what it makes does not start on a laptop without mains.)
+            (self.dir / "task.ps1").write_text(
+                f"Register-ScheduledTask {task} -User SYSTEM -RunLevel Highest -Action (New-ScheduledTaskAction -Execute '{self.base}\\serve.cmd') "
+                "-Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0) | Out-Null\n"
+                f"Start-ScheduledTask {task}\nStart-Sleep 2\nUnregister-ScheduledTask {task} -Confirm:$false\n")
+            with open(self.dir / "task.ps1", "rb") as f:
+                run([*self.near, self.host, "powershell -NoProfile -Command -"], stdin=f, timeout=60)
+        else:
+            self.process = subprocess.Popen([*self.near, self.host, f"{self.base}\\serve.cmd"], **quiet)
         end = time.time() + 30
         while "listening" not in self.log():
             if time.time() > end:
+                log = self.log()
                 self.stop()
-                sys.exit("the server does not listen:\n" + self.log())
+                sys.exit("the server does not listen:\n" + log)
             time.sleep(0.2)
         self.pid = re.search(r"ceesshd\[(\d+)\]", self.log())[1]
         run([*self.near, "-O", "forward", "-L", f"127.0.0.1:{self.port}:127.0.0.1:{far}", self.host])
@@ -190,11 +210,14 @@ class Bed:
         fake.chmod(0o755)
         self.count = 0
         if self.there("python -c \"print('yes')\"", ok=None) == "yes":
-            self.agent = subprocess.Popen([*self.near, self.host, f'python -I -u "{self.base}\\agent.py"'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            into = [*self.ssh(), "-o", f"ControlPath={self.mux}/m", "x"] if self.other else [*self.near, self.host]
+            self.agent = subprocess.Popen([*into, f'python -I -u "{self.base}\\agent.py"'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.DEVNULL)
 
         # exFAT and its like have no links.
         self.links = self.there(f'mklink /J "{self.top}\\try" "{self.base}" >nul 2>&1 && rmdir "{self.top}\\try" && echo yes', ok=None) == "yes"
+        # Junctions are for everyone, symbolic links for administrators.
+        self.symlinks = self.links and (self.agent is None or self.ask("command", line=f'mklink "{self.top}\\try" x && del "{self.top}\\try"')[0] == 0)
 
     def log(self): return self.there(f'type "{self.base}\\log" 2>nul', ok=None)
 
@@ -232,7 +255,11 @@ class Bed:
     def stop(self):
         if self.agent:
             self.agent.stdin.close()
-            self.agent.wait()
+            try:
+                self.agent.wait(10)
+            except subprocess.TimeoutExpired:
+                # It still swaps folders.
+                self.agent.kill()
         if self.master:
             self.master.terminate()
             self.master.wait()
@@ -282,13 +309,21 @@ def need_links(bed):
         raise Skip("this disk has no links")
 
 
+def need_symlinks(bed):
+    need_links(bed)
+    if not bed.symlinks:
+        raise Skip("this account cannot make symbolic links")
+
+
 def fit(bed, folder):
     """Takes out what the disk there does not have."""
     for at, folders, files in os.walk(folder):
         when = os.stat(at)
-        for f in folders + files if not bed.links else []:
+        os.chmod(at, 0o755)
+        for f in folders + files if not bed.symlinks else []:
             if os.path.islink(os.path.join(at, f)):
                 os.unlink(os.path.join(at, f))
+        os.chmod(at, stat.S_IMODE(when.st_mode))
         os.utime(at, (when.st_atime, when.st_mtime))
     plain_modes(folder)
 
@@ -370,7 +405,7 @@ def there_and_back(bed, args):
         fit(bed, s)
         win, target = bed.far()
         bed.send(client, ["-a"], [f"{s}/"], target)
-        if bed.agent and bed.links:
+        if bed.agent and bed.symlinks:
             compare(there(bed, win), local(s), client)
             # Which kind of link it is counts for Windows itself, also of a folder that came later.
             same(bed.read(win + "\\to folder\\est\\f"), b"1", "through the link")
@@ -544,7 +579,7 @@ def struct_zero(): return b"\0\0\0\0"
 
 @check
 def links_there_are_not_followed(bed, args):
-    need_links(bed)
+    need_symlinks(bed)
     out, _ = bed.far("outside")
     for client in bed.clients:
         for options in (["-a"], ["-a", "--inplace"], ["-a", "--delete"], ["-r", "--force"]):
@@ -573,7 +608,7 @@ def links_there_are_not_followed(bed, args):
 
 @check
 def files_in_the_place_of_links_and_back(bed, args):
-    need_links(bed)
+    need_symlinks(bed)
     for client in bed.clients:
         win, target = bed.far()
         out, _ = bed.far("outside")
@@ -615,7 +650,7 @@ def folders_swapped_for_junctions(bed, args):
             bed.ask("swap", win + "\\d", other=win + "\\j")
             end, times, n = time.time() + seconds, 0, 0
             back = bed.folder()
-            while time.time() < end:
+            while time.time() < end or (not up and n == 0 and time.time() < end + 60):
                 times += 1
                 if up:
                     for i in range(60):
@@ -894,8 +929,8 @@ def lost_connections(bed, args):
             bed.send(client, options, [f"{s}/"], target)
             compare(there(bed, win), local(s), f"{client} {options}: the next run", folder_times=False)
     for _ in range(40):
-        left = bed.command('tasklist /fi "imagename eq ceesshd.exe" /fo csv /nh')
-        mine = bed.command(f'wmic process where "name=\'ceesshd.exe\'" get commandline 2>nul || ver')
+        left = bed.there('tasklist /fi "imagename eq ceesshd.exe" /fo csv /nh')
+        mine = bed.there(f'wmic process where "name=\'ceesshd.exe\'" get commandline 2>nul || ver')
         if f"ceessh-rsync-{os.getpid()}" not in mine or " -R " not in mine:
             return
         time.sleep(0.25)
@@ -953,6 +988,7 @@ def main():
     p.add_argument("--size", type=int, default=8, help="of the big files, in MB")
     p.add_argument("--files", type=int, default=1000)
     p.add_argument("--only", default="")
+    p.add_argument("--account", help="log in to the test server as this account there, which is not the one of --host and exists; that one is an administrator")
     p.add_argument("--loose", action="store_true", help="do not compare what the clients list")
     p.add_argument("--keep", action="store_true", help="keep the folder here")
     args = p.parse_args()
