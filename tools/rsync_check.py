@@ -1470,6 +1470,26 @@ def files_that_change_while_they_come(bed, args):
 
 
 @check
+def files_that_go_before_they_are_asked_for(bed, args):
+    s = bed.folder("s")
+    for n in ("a", "b", "c"):
+        write(s / n, n.encode())
+    c = RawGet(bed, "-r", f"{s}/")
+    same([n for n, _ in c.entries()[0]], [".", "a", "b", "c"])
+    (s / "b").unlink()
+    c.ask(2)
+    c.ask(3)
+    same(c.answered(3)[0], [b"c"])
+    for _ in range(3):
+        c.send(-1)
+        same(c.take(4), b"\xff" * 4)
+    c.take(20)
+    c.send(-1)
+    status, said = c.end()
+    same((status, b"vanished" in said), (24, True), said)
+
+
+@check
 def a_folder_taken_away_while_it_is_read(bed, args):
     """As when a disk is unplugged: the client must not take what is no longer seen for deleted."""
     source, away = bed.folder("s"), bed.folder("s")
