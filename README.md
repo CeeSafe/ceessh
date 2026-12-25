@@ -33,7 +33,8 @@ unix/out/ceesshd -D -e -f /tmp/ceesshd.conf     # -D stays in the foreground, -e
 ```
 
 With `Subsystem rsync internal-rsync` it answers `rsync` itself, both ways, with no rsync on this side:
-[docs/RSYNC.md](docs/RSYNC.md).
+[docs/RSYNC.md](docs/RSYNC.md). That works on Linux (kernel 5.6 or later), macOS and Windows, but not on CosmoOS yet: as
+built there, CeeSafe's library cannot list a folder.
 
 `ceesshd -S` is the SFTP server alone, for another SSH server to run in place of OpenSSH's `sftp-server`.
 
@@ -64,6 +65,13 @@ is `C:\ProgramData\ssh\logs\ceesshd.log`. A user can also run `ceesshd -f config
 
 `tools/dist.sh` makes an archive of generated C and a Makefile, for systems without this ceesafec: CosmoOS's port builds
 from the one in [`dist/`](dist/README.md). `tools/musl.sh` makes a static Linux program.
+
+CosmoOS has ceessh 0.1.5 as an optional package. Its own SSH server stays dropbear until you switch:
+
+```sh
+pkg install ceessh
+svc start ceesshd      # stops dropbear and takes port 22
+```
 
 What CeeSafe lacked on the way is in [CEESAFE_GAPS.md](CEESAFE_GAPS.md).
 
