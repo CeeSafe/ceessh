@@ -55,7 +55,10 @@ impl RsyncFiles for RsyncDisk {
                 whole.extend(path);
                 whole.push('/');
                 whole.extend(name.view());
-                folder = this.status(whole.view())?.kind is FileKind.Directory;
+                folder = match (this.status(whole.view())) {
+                    Ok(s) => s.kind is FileKind.Directory,
+                    Err(_) => false,
+                };
             }
             out.push(RsyncName { name: name, folder: folder });
         }
@@ -367,7 +370,10 @@ fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
             continue;
         }
         var two = Vector<PollEntry>.create();
-        two.push(PollEntry { fd: 0, events: truncate<i16>(POLLIN), ready: 0 });
+        // What cannot be taken now must not wake it either.
+        if (status.isSome() || side.hasRoom()) {
+            two.push(PollEntry { fd: 0, events: truncate<i16>(POLLIN), ready: 0 });
+        }
         let held = side.replies().length > 0 && !allowance.isSome();
         if (side.replies().length > 0 && !held) {
             two.push(PollEntry { fd: 1, events: truncate<i16>(POLLOUT), ready: 0 });

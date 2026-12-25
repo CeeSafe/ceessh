@@ -190,7 +190,7 @@ public struct RsyncRules {
             absolute: m.absolute,
             wild: p.indexOfByte('*').isSome() || p.indexOfByte('?').isSome() || p.indexOfByte('[').isSome(),
             deep: p.indexOf("**".bytes()).isSome(),
-            tree: p.endsWith("/***".bytes()),
+            tree: p.endsWith("***".bytes()),
             slashes: slashes,
         });
     }

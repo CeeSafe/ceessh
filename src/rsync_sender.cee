@@ -565,6 +565,11 @@ impl<F: RsyncFiles> RsyncSender<F> {
         let path = this.pathOf(w.index);
         let file = match (this.files.open(path.view())) {
             Ok(f) => f,
+            Err(IoError.NotFound) => {
+                let name = copyOf(this.list.name(w.index));
+                this.gone(name.view());
+                return;
+            }
             Err(e) => {
                 // The client goes on without it.
                 this.unreadable(w.index, e);

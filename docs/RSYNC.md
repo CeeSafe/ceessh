@@ -45,9 +45,12 @@ Where it differs from rsync on purpose:
 | A rule for the receiver alone (`P`, `-r`), sent by macOS's client | also keeps the file from being sent | sends it, as the manual says |
 | `--inplace` when the first try fails | sends differences again | asks for the whole file, because macOS's client refers to parts already overwritten: a real rsync then leaves a damaged file, with exit 23 |
 
-One danger is rsync's own and stays: a download with `-x` and `--delete` empties a folder of the client's where the
-server has another disk mounted. rsync 3.5.1 does not tell the server of `--delete`, so ceessh cannot refuse it; macOS's
-client does, and is refused.
+**Do not download with `-x` and `--delete` together** where the client's copy has files of its own in a folder that is
+another disk's on the server: they are deleted. That is how protocol 29 works, with a real rsync too; from protocol 30 on
+they stay. rsync 3.5.1 does not tell the server of `--delete`, so ceessh cannot refuse it; macOS's client does, and is
+refused.
+
+In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, because not every shell reads it alike.
 
 `tools/rsync_check.py` compares it with a real rsync.
 

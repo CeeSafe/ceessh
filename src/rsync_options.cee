@@ -58,6 +58,7 @@ public struct RsyncOptions {
     /// KiB in a second; 0 for as fast as it goes.
     public rate: u64;
     public level: u32;
+    levelled: bool?;
     /// What goes into the checksums; by itself a random number.
     public seed: u32?;
 
@@ -107,6 +108,7 @@ public struct RsyncOptions {
         noMounts: false,
         rate: 0,
         level: 6,
+        levelled: null,
         seed: null,
     };
 
@@ -140,6 +142,7 @@ public struct RsyncOptions {
             ));
         }
         o.target = if (i + 1 < words.length && words[i + 1].length > 0) words[i + 1].clone() else textBytes(".");
+        o.compress = o.levelled ?? o.compress;
         if (o.delete && !o.recursive && !o.download) {
             return Err(String.from("--delete needs -r"));
         }
@@ -257,7 +260,12 @@ public struct RsyncOptions {
             "--list-only" if (this.download) => { this.folders = true; }
             // Whoever sends keeps to it.
             "--bwlimit" => { this.rate = value.parseInt<u64>() ?? { return Err(unsupported(word)); }; }
-            "--compress-level" => { this.level = value.parseInt<u32>() ?? { return Err(unsupported(word)); }; }
+            // With this the client compresses, or with 0 does not, whether or not there is a `z`.
+            "--compress-level" => {
+                let level = value.parseInt<i32>() ?? { return Err(unsupported(word)); };
+                this.levelled = Some(level != 0);
+                this.level = if (level < 0) 6 else truncate<u32>(level);
+            }
             "--checksum-seed" => { this.seed = Some(value.parseInt<u32>() ?? { return Err(unsupported(word)); }); }
             // How the client writes what it gets.
             "--backup" | "--suffix" | "--safe-links" if (this.download) => {}
@@ -376,6 +384,7 @@ public fn rsyncWords(
                     isPattern = true;
                 }
                 '*' | '?' | '&' | '|' | ';' | '<' | '>' | '(' | ')' | '\n' | '\\' => { return Err(shellOnly(c)); }
+                '{' if (wild && isChoice(command[at..])) => { return Err(shellOnly(c)); }
                 _ => {
                     word.push(c);
                     meant(mut pattern, c);
@@ -387,6 +396,21 @@ public fn rsyncWords(
         }
         words.push(RsyncWord { text: word, pattern: if (isPattern) Some(pattern) else null });
     }
+}
+
+/// Whether many shells make several names of `{` with this after it: `{a,b}` and `{1..3}`.
+fn isChoice(rest: Slice<u8>) -> bool {
+    var several = false;
+    for (i in 0..rest.length) {
+        match (rest[i]) {
+            ' ' | '\t' => { return false; }
+            ',' => { several = true; }
+            '.' if (i > 0 && rest[i - 1] == '.') => { several = true; }
+            '}' => { return several; }
+            _ => {}
+        }
+    }
+    return false;
 }
 
 fn isNameByte(c: u8) -> bool =>

@@ -141,6 +141,38 @@ fn wildcardsInTheNamesOfDownloads() -> Result<void, TestFailure> {
 }
 
 @test
+fn choicesInBracesAreRefused() -> Result<void, TestFailure> {
+    for (pair in ["{a,b}|y", "x{1..3}|y", "{a}|n", "{a b}|n", "\\{a,b\\}|n", "'{a,b}'|n", "a,b}|n", "{a,b|n"]) {
+        let h = pair.splitOnce("|")!;
+        let command = String.format($"rsync --server --sender . {h.left}")!;
+        Check.isTrue(rsyncWords(command.view().bytes(), (n) => homeFor(n)).isErr() == (h.right == "y"), pair)?;
+    }
+    return Ok();
+}
+
+@test
+fn bracketsThatNothingCloses() -> Result<void, TestFailure> {
+    for (pair in ["[ab]*|[ab]*", "[a*|\\[a*", "[]a]|[]a]", "[]a|\\[]a", "[!]|\\[!]", "[[:alpha:]]|[[:alpha:]]", "[a\\]|\\[a\\]", "x\\[a|x\\[a", "[a][|[a]\\["]) {
+        let h = pair.splitOnce("|")!;
+        let got = withOpenBrackets(h.left.bytes());
+        Check.equalBytes(h.right.bytes(), got.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn levelsOfCompression() -> Result<void, TestFailure> {
+    // With one the client compresses even without `z`, and with 0 not even with it.
+    for (pair in ["-r|n", "-rz|y", "-r --compress-level=5|y", "-rz --compress-level=0|n", "-r --compress-level=0|n", "-rz --compress-level=-1|y"]) {
+        let h = pair.splitOnce("|")!;
+        let command = String.format($"{h.left} . a")!;
+        let Ok(o) = optionsOf(command.view()) else { return Check.fail(pair); };
+        Check.isTrue(o.compress == (h.right == "y"), pair)?;
+    }
+    return Ok();
+}
+
+@test
 fn rulesOfTheSendingSide() -> Result<void, TestFailure> {
     for (pair in [
         "- a|a|y", "-s a|a|y", "H a|a|y", "-r a|a|n", "P a|a|n", "S a,- *|a|n", "R a,- *|a|y", "+ a,- *|a|n", "+ a,- *|b|y", "- /a|b/a|n", "- a,!|a|n",

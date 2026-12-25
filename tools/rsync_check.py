@@ -1385,14 +1385,6 @@ def the_memory_of_a_download(bed, args):
         f.truncate(300_000_000)
     c = RawGet(bed, "-r", f"{s}/")
     c.entries()
-
-    def sizes():
-        lines = [l.split() for l in run(["ps", "-axo", "pid,ppid,rss"]).stdout.decode().split("\n")[1:] if l]
-        inside, before = {bed.process.pid}, 0
-        while len(inside) > before:
-            before = len(inside)
-            inside |= {int(l[0]) for l in lines if int(l[1]) in inside}
-        return max(int(l[2]) for l in lines if int(l[0]) in inside)
     c.ask(1)
     c.take(22)
     most, got = 0, 0
@@ -1400,7 +1392,7 @@ def the_memory_of_a_download(bed, args):
         same(c.take(n) == bytes(n), True)
         got += 1
         if got % 500 == 0:
-            most = max(most, sizes())
+            most = max(most, *map(int, descendants(bed, "rss").values()))
     assert most < 60_000, f"{most} KB"
     c.end(cut=True)
 
@@ -1519,6 +1511,134 @@ def sources(bed, args):
                 shutil.rmtree(one)
                 shutil.rmtree(two)
     assert ours < 20, ours
+
+
+def alike(bed, client, options, sources, prepare=lambda t: None):
+    """The same download from both servers: the files and the status."""
+    out = []
+    for reference in (False, True):
+        t = bed.folder("t")
+        prepare(t)
+        r = bed.get(client, options, sources, f"{t}/", ok=None, reference=reference)
+        out.append((r.returncode, {n: (t / n).read_bytes() for n in names_in(t) if (t / n).is_file()}, names_in(t)))
+        if not reference:
+            said = r.stderr
+    same(out[0], out[1], f"{client} {options} {sources} {said}")
+    return out[0]
+
+
+@check
+def rules_beside_a_source(bed, args):
+    """What a folder's rules leave out is left out when the client names something in that folder, but for that name."""
+    s = bed.folder("s")
+    write(s / "home/.rsync-filter", b"- secret\n- /proj/other\n")
+    write(s / "home/.n", b"- secret\n")
+    write(s / "home/secret", b"1")
+    for d in ("proj", "proj/deep"):
+        for f in ("secret", "other", "ok"):
+            write(s / "home" / d / f, b"1")
+    for client in bed.clients:
+        for rules in (["-F"], ["-FF"], ["--filter=: /.n"], ["--filter=:n /.n"], ["--filter=:e .n"]):
+            for form in (["home/proj"], ["home/secret"], ["home/"], ["home"], ["home/*"], ["home/proj/", "home/proj"], ["home/proj/deep"]):
+                where = [f"{s}/{f}" for f in form]
+                if len(form) > 1:
+                    # Here rsync forgets the rules on the way to the second.
+                    t = bed.folder("t")
+                    bed.get(client, ["-r", *rules], where, f"{t}/")
+                    got = (0, {}, names_in(t))
+                else:
+                    got = alike(bed, client, ["-r", *rules], where)
+                assert rules[0].startswith("--filter=:") or not [n for n in got[2] if n.endswith("/secret") and n != "home/secret"], (rules, form, got)
+    # The file of rules is a link, or nothing that can be read as one.
+    (s / "home/.rsync-filter").unlink()
+    (s / "home/.rsync-filter").symlink_to(".n")
+    alike(bed, bed.reference, ["-rF"], [f"{s}/home/"])
+    (s / "home/.rsync-filter").unlink()
+    (s / "home/.rsync-filter").mkdir()
+    alike(bed, bed.reference, ["-rF"], [f"{s}/home/"])
+    (s / "home/.rsync-filter").rmdir()
+    (s / "home/.rsync-filter").symlink_to("nowhere")
+    alike(bed, bed.reference, ["-rF"], [f"{s}/home/"])
+    for stars in ("***", "****", "*****"):
+        for pattern in (f"pro*/{stars}", f"proj{stars}", f"/home/{stars}", f"d*p/{stars}", stars):
+            alike(bed, bed.reference, ["-r", f"--exclude={pattern}"], [f"{s}/"])
+
+
+@check
+def links_that_are_followed(bed, args):
+    s = bed.folder("s")
+    write(s / "d/x", b"x")
+    (s / "dead").symlink_to("nowhere")
+    far = next((f for f in ("/usr/bin/true", "/proc/version") if os.path.exists(f) and os.stat(f).st_dev != s.stat().st_dev), None)
+    if far:
+        (s / "far").symlink_to(far)
+
+    def old(t):
+        write(t / "old", b"old")
+        write(t / "far", b"old")
+    for client in bed.clients:
+        for options in (["-rL"], ["-rLx"], ["-rLxx"], ["-rkx", "-l"]):
+            for more in ([], ["--exclude=dead"], ["--exclude=dead", "--exclude=far"], ["--exclude=dead", "--delete"]):
+                if client == "/usr/bin/rsync" and "--delete" in more and "x" in options[0]:
+                    continue
+                status, files, names = alike(bed, client, [*options, *more], [f"{s}/"], old)
+                same(status, 23 if "L" in options[0] and not more else 0, f"{options} {more}")
+                if far and "L" in options[0] and "--exclude=far" not in more:
+                    assert files["far"] != b"old", (options, more)
+
+
+@check
+def levels_of_compression(bed, args):
+    s = bed.folder("s")
+    r = random.Random(9)
+    write(s / "small", b"0123456789" * 3)
+    write(s / "noise", r.randbytes(3000))
+    write(s / "text", b"some words again and again " * 20_000)
+    for client in bed.clients:
+        for z in ("-r", "-rz"):
+            for level in ("0", "1", "5", "9", "12", "-1"):
+                for way in (bed.get, bed.send):
+                    for reference in (True, False):
+                        t = bed.folder("t")
+                        got = way(client, [z, f"--compress-level={level}"], [f"{s}/"], t, ok=None, reference=reference)
+                        if reference and got.returncode:
+                            # Not even two of its own agree.
+                            break
+                        same((got.returncode, tree(t, times=False)), (0, tree(s, times=False)), f"{client} {z} {level} {way.__name__} {got.stderr}")
+
+
+def descendants(bed, column):
+    """A column of `ps` for each process of the server."""
+    lines = [l.split() for l in run(["ps", "-axo", f"pid,ppid,{column}"]).stdout.decode().split("\n")[1:] if l]
+    inside, before = {bed.process.pid}, 0
+    while len(inside) > before:
+        before = len(inside)
+        inside |= {int(l[0]) for l in lines if int(l[1]) in inside}
+    return {int(l[0]): l[2] for l in lines if int(l[0]) in inside}
+
+
+@check
+def a_slow_line_costs_nothing(bed, args):
+    """While `--bwlimit` holds the server back and the client has much to say, it sleeps."""
+    s = bed.folder("s")
+    for i in range(20_000):
+        write(s / f"d{i % 50}" / f"file{i}", b"x")
+
+    def seconds(text):
+        # [days-][hours:]minutes:seconds
+        total = 0
+        for part in text.replace("-", ":").split(":"):
+            total = total * 60 + float(part)
+        return total
+    first = {p: seconds(t) for p, t in descendants(bed, "time").items()}
+    begun, last = time.time(), {}
+    c = subprocess.Popen([bed.reference, "-r", "--bwlimit=250", "-e", bed.shell(), f"x:{s}/", str(bed.folder("t"))])
+    while c.poll() is None:
+        last.update({p: seconds(t) for p, t in descendants(bed, "time").items()})
+        time.sleep(0.2)
+    took = time.time() - begun
+    most = max(last[p] - first.get(p, 0) for p in last)
+    assert c.returncode == 0 and most < 2 + took / 8, (took, most)
 
 
 @check
