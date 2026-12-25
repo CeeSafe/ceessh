@@ -22,8 +22,15 @@ public interface RsyncFiles {
     fn text(borrow this, path: Slice<u8>, limit: usize) -> Result<Vector<u8>, IoError>;
     /// Opens a file to read; anything else is an error, and nothing is waited for.
     fn open(borrow this, path: Slice<u8>) -> Result<Self.Open, IoError>;
-    /// Opens to write; `fresh` makes the file, which must not be there.
-    fn write(borrow this, path: Slice<u8>, fresh: bool, permissions: u32) -> Result<Self.Open, IoError>;
+    /// Opens to write; `fresh` makes the file, which must not be there, to take the place of `over` later: whom that lets
+    /// in beyond its permissions counts for the new one from the start, where the system has such a thing.
+    fn write(
+        borrow this,
+        path: Slice<u8>,
+        fresh: bool,
+        permissions: u32,
+        over: Slice<u8>,
+    ) -> Result<Self.Open, IoError>;
     /// Reads at an offset; 0 at the end.
     fn readAt(borrow this, file: borrow mut Self.Open, at: u64, into: SliceMut<u8>) -> Result<usize, IoError>;
     fn writeAt(borrow this, file: borrow mut Self.Open, at: u64, bytes: Slice<u8>) -> Result<void, IoError>;
@@ -34,7 +41,8 @@ public interface RsyncFiles {
     /// Replaces a file at `to`.
     fn rename(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, IoError>;
     fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError>;
-    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, IoError>;
+    /// `folder`: it leads to one, or will. Windows wants to know.
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>, folder: bool) -> Result<void, IoError>;
     fn setOwner(borrow this, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError>;
     fn setPermissions(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError>;
     fn setModified(borrow this, path: Slice<u8>, seconds: i64) -> Result<void, IoError>;
@@ -67,6 +75,8 @@ public interface RsyncFiles {
     fn hasGroup(borrow this, group: u32) -> bool;
     /// The permissions that new files do not get.
     fn mask(borrow this) -> u32;
+    /// What `status` will say of a file that is given these permissions.
+    fn kept(borrow this, permissions: u32, folder: bool) -> u32;
 }
 
 public struct RsyncName {
@@ -446,6 +456,10 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                 this.wire.at += r.at;
                 this.incomplete = errors != 0;
                 this.list.arrange();
+                for (i in 0..this.list.length()) {
+                    let e = this.list.entries[i];
+                    this.list.entries[i].permissions = this.files.kept(e.permissions, e.kind == RsyncKind.Folder);
+                }
                 this.findTarget()?;
                 this.step = RsyncStep.Work;
                 return Ok(true);
@@ -986,6 +1000,9 @@ fn little(out: borrow mut Vector<u8>, value: u32) {
     for (shift in [0u32, 8, 16, 24]) { out.push(truncate<u8>(value >> shift)); }
 }
 
+/// `EBUSY`, which is the same number everywhere.
+public const IN_USE: i32 = 16;
+
 fn ioWords(e: IoError) -> StringView<static> => match (e) {
     IoError.NotFound => "no such file or folder",
     IoError.PermissionDenied => "permission denied",
@@ -996,6 +1013,7 @@ fn ioWords(e: IoError) -> StringView<static> => match (e) {
     IoError.StorageFull => "the disk is full",
     IoError.TooManyOpenFiles => "too many files are open",
     IoError.InvalidInput => "the system does not take the name",
-    IoError.Unsupported => "this system cannot do that",
+    IoError.Unsupported => "this system or disk cannot do that",
+    IoError.Other(IN_USE) => "another program is using it",
     _ => "the system reports an error",
 };

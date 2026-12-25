@@ -785,7 +785,15 @@ impl Connection {
             client: borrow this.client,
             server: borrow this.here,
         };
-        return startProgram(mut s, start);
+        let done = startProgram(mut s, start);
+        if (s.tidy) {
+            let command = shownBytes(program.command.asBorrow()!.view().bytes());
+            let user = login.account.asBorrow()!.name.view();
+            var line = String.create();
+            line.format($"\"{command}\" for {user}");
+            this.note(line.view());
+        }
+        return done;
     }
 }
 

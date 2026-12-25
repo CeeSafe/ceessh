@@ -237,8 +237,14 @@ fn linkTarget(file: borrow Owned) -> String? {
     // symbolic link its flags.
     let tag = truncate<u32>(room[0]);
     let names: usize = if (tag == 0xA000000C) 20 else if (tag == 0xA0000003) 16 else { return null; };
-    let from = names + truncate<usize>((room[1] >> 32) & 0xFFFF);
-    let length = truncate<usize>(room[1] >> 48);
+    var from = names + truncate<usize>((room[1] >> 32) & 0xFFFF);
+    var length = truncate<usize>(room[1] >> 48);
+    // PowerShell makes junctions that have only the real name, `\??\C:\folder`.
+    let real = length == 0;
+    if (real) {
+        from = names + truncate<usize>(room[1] & 0xFFFF);
+        length = truncate<usize>((room[1] >> 16) & 0xFFFF);
+    }
     if (from + length > low(moved) as usize) {
         return null;
     }
@@ -247,7 +253,12 @@ fn linkTarget(file: borrow Owned) -> String? {
         let byte = from + 2 * i;
         units.push(truncate<u16>(room[byte / 8] >> truncate<u32>(byte % 8 * 8)));
     }
-    return Some(textOf(units.view()));
+    let text = textOf(units.view());
+    let t = text.view();
+    if (real && t.startsWith("\\??\\") && t.length > 5 && t[5] == ':') {
+        return Some(String.from(t[4..]));
+    }
+    return Some(text);
 }
 
 /// Moves up to a megabyte between a file and memory, at `offset`.

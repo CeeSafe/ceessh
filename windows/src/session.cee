@@ -258,6 +258,8 @@ struct Session {
     pending: Queue;
     inputDone: bool;
     reported: bool;
+    /// The program is the rsync here, which puts its files in order when its input ends.
+    tidy: bool;
 
     drop {
         this.hangUp();
@@ -279,12 +281,13 @@ struct Session {
         pending: Queue.create(),
         inputDone: false,
         reported: false,
+        tidy: false,
     };
 
     /// Ends a program that still runs when its channel or connection goes, with all it started.
     /// Safety: the job is this session's own.
     fn hangUp(borrow mut this) {
-        if (this.started && this.ended.isNull() && this.job.isOpen()) {
+        if (this.started && this.ended.isNull() && this.job.isOpen() && !this.tidy) {
             unsafe { TerminateJobObject(this.job.h, TERMINATED); }
         }
         this.console = null;
@@ -295,6 +298,10 @@ struct Session {
     fn signal(borrow mut this, name: StringView) -> bool {
         if (!this.started || this.ended.isSome()) {
             return false;
+        }
+        if (this.tidy && name != "KILL") {
+            this.input = null;
+            return true;
         }
         match (name) {
             "INT" => {
@@ -407,6 +414,13 @@ fn commandLine(program: borrow Program, terminal: bool, file: borrow mut String)
                 quoted(mut line, word);
             }
         }
+        return Some(line);
+    }
+    if (program.rsync && !terminal) {
+        file = programPath();
+        quoted(mut line, file.view());
+        line.append(" -R ");
+        quoted(mut line, program.command.asBorrow()!.view());
         return Some(line);
     }
     file = shellPath();
@@ -529,8 +543,10 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
     var file = String.create();
     let line = commandLine(start.program, session.isTerminal(), mut file) ?? { return false; };
     var environment = environmentBlock(session, start) ?? { return false; };
-    let keep = makePipe(true) ?? { return false; };
-    let give = makePipe(false) ?? { return false; };
+    // On a terminal rsync cannot work, whoever answers.
+    let rsync = start.program.rsync && !session.isTerminal();
+    let keep = makePipe(true, rsync) ?? { return false; };
+    let give = makePipe(false, rsync) ?? { return false; };
     var output = keep;
     var input = give;
     var good = false;
@@ -547,7 +563,7 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
         let ends = [console];
         good = launch(mut session, start, file.view(), line.view(), mut environment, 0x20016, ends[..], false);
     } else {
-        let e = makePipe(true) ?? { return false; };
+        let e = makePipe(true, false) ?? { return false; };
         var errors = e;
         input.theirs.inherited(true);
         output.theirs.inherited(true);
@@ -565,6 +581,7 @@ fn startProgram(session: borrow mut Session, start: borrow Start) -> bool {
     session.input = Some(Pipe.of(replace(mut input.ours, Owned.none())));
     session.output = Some(Pipe.of(replace(mut output.ours, Owned.none())));
     session.started = true;
+    session.tidy = rsync;
     return true;
 }
 

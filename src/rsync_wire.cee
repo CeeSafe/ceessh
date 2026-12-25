@@ -20,6 +20,37 @@ public interface RsyncSide {
     fn abandon(borrow mut this);
 }
 
+/// What `--bwlimit` leaves to send now. The clock is the caller's, in milliseconds.
+public struct RsyncAllowance {
+    /// KiB in a second; 0 for no limit.
+    rate: u64;
+    left: u64;
+    at: u64;
+}
+
+impl RsyncAllowance {
+    public fn create(rate: u64, now: u64) -> RsyncAllowance =>
+        RsyncAllowance { rate: rate.min(1 << 40), left: 0, at: now };
+
+    /// A quarter of a second's worth at most, so that a pause is not made up for all at once.
+    fn most(borrow this) -> u64 => (this.rate * 256).max(1024);
+
+    /// How many of `waiting` bytes may go now; 0 when it is not worth sending any yet.
+    public fn of(borrow mut this, waiting: usize, now: u64) -> usize {
+        if (this.rate == 0) {
+            return waiting;
+        }
+        let passed = (now - this.at).min(1000);
+        this.left = (this.left + passed * this.rate * 1024 / 1000).min(this.most());
+        this.at = now;
+        return if (this.left < this.most() / 4) 0 else waiting.min(truncate<usize>(this.left));
+    }
+
+    public fn sent(borrow mut this, n: usize) {
+        if (this.rate > 0) { this.left -= n as u64; }
+    }
+}
+
 /// The bytes that have come and not been read, and those that wait to go.
 struct RsyncWire {
     input: Vector<u8>;

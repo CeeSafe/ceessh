@@ -9,6 +9,7 @@ const USAGE: StringView = """
            ceesshd -I           add the service (-U removes it)
            ceesshd -S [-R] [-d directory]
                                 serve SFTP on standard input and output, as internal-sftp does
+           ceesshd -R command   answer a client's rsync there, as internal-rsync does
       -D  stay in the foreground (it does, but for the service)
       -e  log to standard error (it does; the service's log is in C:\\ProgramData\\ssh\\logs)
       -d  serve one connection, without a new process, then end
@@ -48,6 +49,7 @@ fn programPath() -> String => match (Process.executable()) {
 fn main() {
     match (Process.argument(1) ?? "") {
         "-S" => { serveSftp(); }
+        "-R" => { serveRsync(Process.argument(2) ?? { usage(); }); }
         "-I" => { installService(); }
         "-U" => { removeService(); }
         "-W" => { runService(); }
