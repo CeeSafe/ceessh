@@ -1,8 +1,8 @@
 # rsync built into ceessh
 
 Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **Steps 1
-and 2 are built: uploads and downloads, on Linux and macOS.** The next section says what they do; the rest is the plan,
-corrected where the work showed it wrong.
+to 3 are built: uploads and downloads, on Linux, macOS and Windows.** The next section says what they do; the rest is the
+plan, corrected where the work showed it wrong.
 
 ## What works now
 
@@ -32,6 +32,9 @@ need no rsync on the server:
 - **If the connection breaks,** the old file stays as it was. `--partial` keeps what has come under the file's name,
   dated 1970 or before, so that the next run finishes it; `--inplace` leaves a damaged file dated the same way.
 
+- **If a disk is taken away while the server reads it** for a download, the client is told that the list is not whole, and
+  deletes nothing.
+
 Where it differs from rsync on purpose:
 
 | | rsync | ceessh |
@@ -50,9 +53,33 @@ another disk's on the server: they are deleted. That is how protocol 29 works, w
 they stay. rsync 3.5.1 does not tell the server of `--delete`, so ceessh cannot refuse it; macOS's client does, and is
 refused.
 
+**macOS's client with `--inplace` and `-u`** can leave a file with the right content but today's date, when bytes in it have
+moved by less than a block. It does that with a real rsync too.
+
 In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, because not every shell reads it alike.
 
 `tools/rsync_check.py` compares it with a real rsync.
+
+### On Windows
+
+- **Paths:** `pc:/C:/Users/me/x`, `pc:C:/Users/me/x`, `pc:x` and `pc:~/x` from the user's own folder. `pc:'C:\x'` works for
+  uploads from rsync 3.2.4 and later; write `/`. What is on another computer (`\\server\share`) is not reached.
+- **Permissions and owners** of Unix do not exist there. Only the read-only mark is kept: a file arrives as 0644 or 0444, a
+  folder as 0755. When you download with `-a` to Unix and want the usual permissions, add `--no-perms`.
+- **Who may open a file** stays as it was when the file is replaced, so a key that only you may read stays so. A new file
+  gets its folder's rules.
+- **Names that Windows cannot have** (`a:b`, `CON`, `x.` and others) are reported and left out, exit 23.
+- **Links** are made if the user may do that, as administrators may. Links and junctions that are there are never followed
+  below the target.
+- **A file that another program has open** is replaced if that program lets it be. Otherwise it stays, "another program is
+  using it", exit 23.
+- **On exFAT** there are no links, times are kept to two seconds (use `--modify-window=1`), and a file that is open cannot be
+  replaced.
+- **`--delete` at the top of a drive** also meets Windows' own folders there, such as `$RECYCLE.BIN`. Copy into a folder.
+- **Speed**, to a laptop 460 ms away: 100 files of 4 KB up in 4.4 s, with `scp -r` 198 s; down in 6.2 s, with `scp -r`
+  206 s. 8 MB went up in 8.0 s, and after a change of 4 KB in 2.9 s.
+
+`tools/rsync_windows_check.py` tests it from a Mac or Linux with a Windows computer that it can reach by SSH.
 
 ## In short
 
@@ -174,7 +201,7 @@ rsync's own release notes list what went wrong there: 3.4.0, 3.4.3, 3.5.0 (33 pr
 
 | What went wrong in rsync | What ceessh does |
 |---|---|
-| Another user of the computer swaps a folder for a link during a transfer, and files are read or written elsewhere. Matters most when root copies. | The target that the client names may be reached through links. Below it none is followed: CeeSafe's file calls take `noSymbolicLinks` (Linux, macOS). |
+| Another user of the computer swaps a folder for a link during a transfer, and files are read or written elsewhere. Matters most when root copies. | The target that the client names may be reached through links. Below it none is followed: CeeSafe's file calls take `noSymbolicLinks` (Linux, macOS), and Windows' `NtCreateFile` takes `OBJ_DONT_REPARSE`. |
 | Names that lead out of the target: `../x`, `/x` | The list is refused as a whole. On Windows also names with `\` or `:`, and those of devices such as `CON`. |
 | Lengths and counts from the client that overflow | Every one has a limit. CeeSafe stops the program where C would write past the end. |
 | Checksums made to collide, so that each byte costs a long search | A limit on the blocks compared at each position, and on the work done for nothing in a file: after that, the rest is sent as it is |
@@ -183,10 +210,10 @@ rsync's own release notes list what went wrong there: 3.4.0, 3.4.3, 3.5.0 (33 pr
 | Rules that name a file to read (`merge`), and errors that repeat its text | Read only below the target; errors give file and line, not the text |
 | Control characters in names, shown in logs | Escaped, as for SFTP |
 
-**Windows is the open question.** CeeSafe's calls that refuse links do not exist there yet. Windows can open a file
-relative to an open folder without following links (`NtCreateFile`), but that has to be tried on the PC first. If it
-does not work, Windows gets ordinary accounts only, with this said in the documents, and no accounts limited to a
-folder.
+**Windows was the open question.** `NtCreateFile` with `OBJ_DONT_REPARSE` answers it. On a PC with Windows 11, while folders
+were swapped for junctions all the time, it opened nothing outside in 30,786 successful tries; the ordinary call went
+outside 9,357 times. It is as fast. A file is renamed relative to its open folder, since Windows follows links in a
+longer name there.
 
 MD4 and rsync's short block checksums are weak. They detect damage; SSH is what protects the data on its way.
 
@@ -196,7 +223,7 @@ MD4 and rsync's short block checksums are weak. They detect damage; SSH is what 
 |---|---|---|
 | 1 | **Uploads, Linux and macOS**, with `--delete`, rules and `-z`. **Done.** | both clients give the same result as with a real rsync |
 | 2 | **Downloads, Linux and macOS**, with wildcards. **Done.** | the same, the other way |
-| 3 | **Windows**, both ways, beginning with the trial of `NtCreateFile` | the same tests pass on the PC |
+| 3 | **Windows**, both ways, beginning with the trial of `NtCreateFile`. **Done.** | the same tests pass on the PC |
 | 4 | **CosmoOS** and a release | its boot test copies a folder both ways, changes it, copies again |
 | 5 | **Accounts limited to one folder**: `internal-rsync -d DIR`, and `-R` for reading only | tests that try to get out fail to |
 
