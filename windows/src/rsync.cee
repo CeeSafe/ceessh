@@ -1,0 +1,982 @@
+// `rsync --server` on standard input and output: `internal-rsync`, and `ceesshd -R`. It runs as the user, in a process of
+// its own, and does what the user may do.
+//
+// The files are opened with the system's own calls (`NtCreateFile` and the like), since only those can refuse every link
+// on the way (`OBJ_DONT_REPARSE`), and take the place of a file that is open or read-only.
+
+import ceessh;
+
+@header("windows.h", "winioctl.h")
+extern "C" {
+    const FSCTL_SET_REPARSE_POINT: CULong;
+
+    fn GetFinalPathNameByHandleW(file: *mut void, into: *mut u16, size: CULong, flags: CULong) -> CULong;
+}
+
+/// `UNICODE_STRING`: the lengths are in bytes.
+@repr(C)
+struct SystemText {
+    length: u16;
+    room: u16;
+    units: *u16;
+}
+
+/// `OBJECT_ATTRIBUTES`.
+@repr(C)
+struct ObjectAttributes {
+    length: u32;
+    root: *mut void;
+    name: *SystemText;
+    flags: u32;
+    descriptor: *mut void;
+    quality: *mut void;
+}
+
+/// `IO_STATUS_BLOCK`.
+@repr(C)
+struct IoStatus {
+    status: usize;
+    information: usize;
+}
+
+const NO_CASE: u32 = 0x40;
+const DONT_REPARSE: u32 = 0x1000;
+
+// What to do with a file, as `NtCreateFile` takes it.
+const LIST_FOLDER: u32 = 0x1;
+const TRAVERSE: u32 = 0x20;
+const READ_LOOKS: u32 = 0x80;
+const WRITE_LOOKS: u32 = 0x100;
+const DELETE_IT: u32 = 0x10000;
+const READ_RIGHTS: u32 = 0x20000;
+const WRITE_RIGHTS: u32 = 0x40000;
+const SYNCHRONIZE: u32 = 0x100000;
+const WRITE_ALL: u32 = 0x40000000;
+const READ_ALL: u32 = 0x80000000;
+
+const OPEN_IT: u32 = 1;
+const CREATE_IT: u32 = 2;
+
+const FOLDER_ONLY: u32 = 0x1;
+const WAITS: u32 = 0x20;
+const FILE_ONLY: u32 = 0x40;
+const LINK_ITSELF: u32 = 0x200000;
+
+// Kinds of information to set.
+const SET_BASIC: u32 = 4;
+const SET_RENAME: u32 = 10;
+const SET_DELETE: u32 = 13;
+const SET_END: u32 = 20;
+const SET_DELETE_NOW: u32 = 64;
+const SET_RENAME_NOW: u32 = 65;
+
+/// `DACL_SECURITY_INFORMATION`.
+const DACL: u32 = 4;
+
+const TAG_LINK: u32 = 0xA000000C;
+const TAG_JUNCTION: u32 = 0xA0000003;
+
+/// `STATUS_SHARING_VIOLATION`: another program has the file open, and lets nobody else do this with it.
+const SHARED: u32 = 0xC0000043;
+
+/// Paths are the engine's, `/C:/folder/name`: no link in them is followed. One that has come to be a link is an error,
+/// unless the disk is `loose`, for a download of what links lead to and for names as the client gave them.
+struct RsyncDisk {
+    loose: bool;
+    /// The addresses of the system's functions.
+    opener: usize;
+    set: usize;
+    look: usize;
+    readRights: usize;
+    writeRights: usize;
+}
+
+/// The latest time that is set: in the year 10000.
+const LAST_SECOND: i64 = 253402300800;
+
+/// The second day of 1980, wherever the computer is.
+const FIRST_SECOND: i64 = 315619200;
+
+/// What the system's status says.
+fn refused(status: i32) -> IoError => match (truncate<u32>(status)) {
+    0xC0000034 | 0xC000003A | 0xC000000F => IoError.NotFound,
+    0xC0000035 => IoError.AlreadyExists,
+    0xC0000022 | 0xC0000061 | 0xC0000121 | 0xC00000A2 | 0xC0000056 => IoError.PermissionDenied,
+    0xC000050B => IoError.SymbolicLink,
+    0xC00000BA => IoError.IsDirectory,
+    0xC0000103 => IoError.NotDirectory,
+    0xC000007F | 0xC0000044 => IoError.StorageFull,
+    0xC000011F => IoError.TooManyOpenFiles,
+    0xC0000033 | 0xC0000039 | 0xC000003B | 0xC0000106 => IoError.InvalidInput,
+    0xC0000002 | 0xC0000003 | 0xC000000D | 0xC0000010 | 0xC00000BB => IoError.Unsupported,
+    SHARED | 0xC0000054 => IoError.Other(IN_USE),
+    _ => IoError.Other(status),
+};
+
+/// The same of the last error, after a read or a write.
+fn stopped() -> IoError {
+    let code = lastError();
+    return match (code) {
+        5 | 19 => IoError.PermissionDenied,
+        32 | 33 => IoError.Other(IN_USE),
+        39 | 112 | 1295 => IoError.StorageFull,
+        _ => IoError.Other(truncate<i32>(code)),
+    };
+}
+
+/// The text of a path for the system.
+fn wideOf(path: borrow String) -> Result<Wide, IoError> {
+    let w = Wide.of(path.view());
+    // A length in bytes has 16 bits.
+    return if (w.units.length > 32760) Err(IoError.InvalidInput) else Ok(w);
+}
+
+/// One 16-bit unit more, in the 64-bit words that keep a record aligned.
+fn setUnit(into: borrow mut Vector<u64>, at: usize, unit: u16) {
+    let shift = truncate<u32>(at % 4 * 16);
+    into[at / 4] = (into[at / 4] & ~(0xFFFFu64 << shift)) | (unit as u64 << shift);
+}
+
+fn unitAt(from: borrow Vector<u64>, at: usize) -> u16 => truncate<u16>(from[at / 4] >> truncate<u32>(at % 4 * 16));
+
+fn wordAt(from: borrow Vector<u64>, byte: usize) -> u32 =>
+    unitAt(from, byte / 2) as u32 | (unitAt(from, byte / 2 + 1) as u32 << 16);
+
+fn wordsOf(bytes: usize) -> Vector<u64> {
+    var out = Vector<u64>.create();
+    out.resize((bytes + 7) / 8, 0);
+    return out;
+}
+
+/// `BY_HANDLE_FILE_INFORMATION`: attributes, made, accessed and modified (low and high), the volume, the size (high and
+/// low), links, the index (high and low).
+/// Safety: it is thirteen 32-bit numbers.
+fn looksOf(file: borrow Owned) -> Result<[u32; 13], IoError> {
+    var n = [0u32; 13];
+    let into = borrow mut n[0] as *mut u32 as *mut BY_HANDLE_FILE_INFORMATION;
+    return if (unsafe { GetFileInformationByHandle(file.h, into) } == 0) Err(stopped()) else Ok(n);
+}
+
+fn isLink(file: borrow Owned, attributes: u32) -> bool =>
+    (attributes & ATTRIBUTE_REPARSE_POINT) != 0 && linkTarget(file).isSome();
+
+fn timeIn(lower: u32, upper: u32) -> UnixTime {
+    let t = (upper as u64 << 32) | lower as u64;
+    return UnixTime { seconds: fileSeconds(lower, upper), nanoseconds: truncate<u32>(t % 10000000) * 100 };
+}
+
+/// Of permissions Windows keeps whether anyone may write a file.
+fn permissionsOf(attributes: u32) -> u32 =>
+    if ((attributes & ATTRIBUTE_DIRECTORY) != 0) 0o755
+        else if ((attributes & ATTRIBUTE_READ_ONLY) != 0) 0o444
+        else 0o644;
+
+/// The bytes of a link's target, with `/` between names: `/C:/folder` for one that begins with a drive.
+fn linkBytes(target: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    if (target.length > 1 && target[1] == ':') { out.push('/'); }
+    for (c in target.bytes()) { out.push(if (c == '\\') '/' else c); }
+    return out;
+}
+
+impl RsyncDisk {
+    /// Safety: `RtlAdjustPrivilege(privilege, on, thread, was)` writes one byte.
+    fn create(loose: bool) -> RsyncDisk {
+        // To make links, for those who may: number 35 is SeCreateSymbolicLinkPrivilege.
+        let a = systemCall("ntdll.dll", "RtlAdjustPrivilege");
+        if (a != 0) {
+            let adjust = a as extern "C" fn(u32, u8, u8, *mut u8) -> i32;
+            var was = 0u8;
+            unsafe { adjust(35, 1, 0, borrow mut was as *mut u8); }
+        }
+        return RsyncDisk {
+            loose: loose,
+            opener: systemCall("ntdll.dll", "NtCreateFile"),
+            set: systemCall("ntdll.dll", "NtSetInformationFile"),
+            look: systemCall("kernel32.dll", "GetFileInformationByHandleEx"),
+            readRights: systemCall("ntdll.dll", "NtQuerySecurityObject"),
+            writeRights: systemCall("ntdll.dll", "NtSetSecurityObject"),
+        };
+    }
+
+    /// A path of the engine's for the system.
+    fn place(borrow this, path: Slice<u8>, made: bool) -> Result<Wide, IoError> {
+        if (!this.loose) {
+            return wideOf(windowsPath(path, made)?);
+        }
+        return this.placeGiven(path);
+    }
+
+    /// A path as the client gave it.
+    fn placeGiven(borrow this, path: Slice<u8>) -> Result<Wide, IoError> => match (DrivePath.of(path)) {
+        Ok(Some(p)) => wideOf(p.text("\\??\\", "\\")),
+        // Above the drives there are no files.
+        Ok(null) => Err(IoError.InvalidInput),
+        Err(_) => Err(IoError.NotFound),
+    };
+
+    /// Opens or makes a file. `follow` lets links on the way lead elsewhere, and with that the last name too, unless
+    /// `options` say LINK_ITSELF.
+    /// Safety: every record lives through the call, with the size it is given with; the types are the documented ones.
+    fn reach(
+        borrow this,
+        path: borrow Wide,
+        access: u32,
+        how: u32,
+        options: u32,
+        follow: bool,
+    ) -> Result<Owned, IoError> => this.reachWith(path, access, how, options, follow, false);
+
+    /// The same. `closed`: nobody may open the file that is made, until it gets other rules.
+    /// Safety: as `reach`; the descriptor lives through the call too.
+    fn reachWith(
+        borrow this,
+        path: borrow Wide,
+        access: u32,
+        how: u32,
+        options: u32,
+        follow: bool,
+        closed: bool,
+    ) -> Result<Owned, IoError> {
+        if (this.opener == 0) {
+            return Err(IoError.Unsupported);
+        }
+        let call =
+            this.opener as extern "C" fn(*mut *mut void, u32, *ObjectAttributes, *mut IoStatus, *mut void, u32, u32, u32, u32, *mut void, u32,) -> i32;
+        let bytes = truncate<u16>((path.units.length - 1) * 2);
+        let name = SystemText { length: bytes, room: bytes, units: path.ptr() };
+        let none = 0 as *mut void;
+        // SECURITY_DESCRIPTOR_RELATIVE: revision 1; a list, which takes nothing from the folder; it is at 20, has 8 bytes,
+        // and no rule in it.
+        var nobody = wordsOf(32);
+        nobody[0] = 0x90040001;
+        nobody[2] = 0x0008000200000014;
+        let attributes = ObjectAttributes {
+            length: 48,
+            root: none,
+            name: borrow name as *SystemText,
+            flags: if (follow) NO_CASE else NO_CASE | DONT_REPARSE,
+            descriptor: if (closed) nobody.viewMut().ptr as *mut void else none,
+            quality: none,
+        };
+        var io = IoStatus { status: 0, information: 0 };
+        var file = none;
+        let status = unsafe { call(
+            borrow mut file as *mut *mut void, access | SYNCHRONIZE, borrow attributes as *ObjectAttributes,
+            borrow mut io as *mut IoStatus, none, 0x80, low(shareAll()), how, options | WAITS, none, 0,
+        ) };
+        return if (status == 0) Ok(Owned { h: file }) else Err(refused(status));
+    }
+
+    /// The same, but it waits a little for a program that has the file open: those that look for viruses, or make an
+    /// index, let go of it soon.
+    /// Safety: the event is open, and nobody sets it.
+    fn reachPatiently(borrow this, path: borrow Wide, access: u32, options: u32) -> Result<Owned, IoError> {
+        for (_ in 0..8) {
+            match (this.reach(path, access, OPEN_IT, options, false)) {
+                Err(IoError.Other(IN_USE)) => {}
+                done => { return done; }
+            }
+            pause();
+        }
+        return this.reach(path, access, OPEN_IT, options, false);
+    }
+
+    /// Opens a file to delete it or give it another name. Who may do that may not always change its looks, which only some
+    /// disks need.
+    fn reachToMove(borrow this, path: Slice<u8>, options: u32) -> Result<Owned, IoError> {
+        let place = this.place(path, false)?;
+        match (this.reachPatiently(place, DELETE_IT | READ_LOOKS | WRITE_LOOKS, options)) {
+            Err(IoError.PermissionDenied) => {}
+            done => { return done; }
+        }
+        return this.reachPatiently(place, DELETE_IT | READ_LOOKS, options);
+    }
+
+    /// `NtSetInformationFile`; what it says.
+    /// Safety: the record lives through the call, and `bytes` is not more than it has.
+    fn tell(borrow this, file: borrow Owned, kind: u32, record: borrow Vector<u64>, bytes: usize) -> i32 {
+        if (this.set == 0) {
+            return -1;
+        }
+        let call = this.set as extern "C" fn(*mut void, *mut IoStatus, *void, u32, u32) -> i32;
+        var io = IoStatus { status: 0, information: 0 };
+        return unsafe { call(
+            file.h, borrow mut io as *mut IoStatus, record.view().ptr as *void, truncate<u32>(bytes), kind,
+        ) };
+    }
+
+    fn told(
+        borrow this,
+        file: borrow Owned,
+        kind: u32,
+        record: borrow Vector<u64>,
+        bytes: usize,
+    ) -> Result<void, IoError> {
+        let status = this.tell(file, kind, record, bytes);
+        return if (status == 0) Ok() else Err(refused(status));
+    }
+
+    fn statusFrom(borrow this, file: borrow Owned) -> Result<FileStatus, IoError> {
+        let n = looksOf(file)?;
+        let link = isLink(file, n[0]);
+        let modified = timeIn(n[5], n[6]);
+        let size = (n[8] as u64 << 32) | n[9] as u64;
+        return Ok(FileStatus {
+            kind: if (link) FileKind.SymbolicLink
+                else if ((n[0] & ATTRIBUTE_DIRECTORY) != 0) FileKind.Directory
+                else FileKind.File,
+            permissions: if (link) 0o777 else permissionsOf(n[0]),
+            size: size,
+            allocated: size,
+            links: n[10] as u64,
+            user: 0,
+            group: 0,
+            inode: (n[11] as u64 << 32) | n[12] as u64,
+            device: n[7] as u64,
+            specialDevice: 0,
+            blockSize: 4096,
+            accessed: timeIn(n[3], n[4]),
+            modified: modified,
+            changed: modified,
+            created: null,
+        });
+    }
+
+    /// Makes a file go, at once where the disk can do that, even while others read it.
+    fn drop(borrow this, file: borrow Owned) -> Result<void, IoError> {
+        var record = wordsOf(8);
+        // Delete it, as POSIX does, also when it is read-only.
+        record[0] = 0x1 | 0x2 | 0x10;
+        match (this.told(file, SET_DELETE_NOW, record, 4)) {
+            Err(IoError.Unsupported) => {}
+            done => { return done; }
+        }
+        this.allowWriting(file)?;
+        record[0] = 1;
+        return this.told(file, SET_DELETE, record, 1);
+    }
+
+    /// Takes the read-only mark away.
+    fn allowWriting(borrow this, file: borrow Owned) -> Result<void, IoError> => this.mark(file, 0o644);
+
+    /// Sets or takes away the read-only mark.
+    fn mark(borrow this, file: borrow Owned, permissions: u32) -> Result<void, IoError> {
+        let have = looksOf(file)?[0];
+        // For a folder the mark means something else.
+        if ((have & ATTRIBUTE_DIRECTORY) != 0 || permissionsOf(have) == this.kept(permissions, false)) {
+            return Ok();
+        }
+        let want = if ((permissions & 0o222) == 0) have | ATTRIBUTE_READ_ONLY else have & ~ATTRIBUTE_READ_ONLY;
+        // Those that can be set; none at all would mean to leave them.
+        let rest = want & 0x3127;
+        var record = wordsOf(40);
+        record[4] = if (rest == 0) 0x80 else rest as u64;
+        return this.told(file, SET_BASIC, record, 40);
+    }
+
+    /// A file that is not whole is dated 1970 or before, and exFAT begins with 1980.
+    fn date(borrow this, file: borrow Owned, seconds: i64) -> Result<void, IoError> {
+        let done = this.dateAt(file, seconds);
+        return if (done.isErr() && seconds <= 0) this.dateAt(file, FIRST_SECOND) else done;
+    }
+
+    fn dateAt(borrow this, file: borrow Owned, seconds: i64) -> Result<void, IoError> {
+        // 0 and less would mean something else.
+        let since = checkedTruncate<u64>(seconds.min(LAST_SECOND) + EPOCH) ?? 0;
+        if (since == 0) {
+            return Err(IoError.InvalidInput);
+        }
+        var record = wordsOf(40);
+        record[2] = since * 10000000;
+        return this.told(file, SET_BASIC, record, 40);
+    }
+
+    /// The rules (a security descriptor with the DACL) for who may do what with the file that a new one will replace; null
+    /// if there is none, or the disk keeps no rules.
+    /// Safety: the size of the record is given.
+    fn rightsOf(borrow this, path: Slice<u8>) -> Result<Vector<u64>?, IoError> {
+        let old = match (this.reach(
+            this.place(path, false)?, READ_RIGHTS | READ_LOOKS, OPEN_IT, LINK_ITSELF, false,
+        )) {
+            Ok(f) => f,
+            Err(IoError.NotFound) => { return Ok(null); }
+            Err(e) => { return Err(e); }
+        };
+        let attributes = looksOf(old)?[0];
+        if ((attributes & ATTRIBUTE_DIRECTORY) != 0 || isLink(old, attributes)) {
+            return Ok(null);
+        }
+        if (this.readRights == 0 || this.writeRights == 0) {
+            return Err(IoError.Unsupported);
+        }
+        let read = this.readRights as extern "C" fn(*mut void, u32, *mut void, u32, *mut u32) -> i32;
+        var room: usize = 1024;
+        loop {
+            var record = wordsOf(room);
+            var needed: u32 = 0;
+            let into = record.viewMut().ptr as *mut void;
+            let status = unsafe { read(old.h, DACL, into, truncate<u32>(room), borrow mut needed as *mut u32) };
+            if (status == 0) {
+                // What was inherited stays marked so (SE_DACL_AUTO_INHERITED, and the wish for it).
+                if ((unitAt(record, 1) & 0x400) != 0) { setUnit(mut record, 1, unitAt(record, 1) | 0x100); }
+                return Ok(Some(record));
+            }
+            // STATUS_BUFFER_TOO_SMALL
+            if (truncate<u32>(status) != 0xC0000023 || needed as usize <= room) {
+                let why = refused(status);
+                return if (why is IoError.Unsupported) Ok(null) else Err(why);
+            }
+            room = needed as usize;
+        }
+    }
+
+    /// Gives a new file those rules.
+    /// Safety: the record is a whole descriptor, from the system.
+    fn setRights(borrow this, file: borrow Owned, rights: borrow mut Vector<u64>) -> Result<void, IoError> {
+        let write = this.writeRights as extern "C" fn(*mut void, u32, *mut void) -> i32;
+        let status = unsafe { write(file.h, DACL, rights.viewMut().ptr as *mut void) };
+        return if (status == 0) Ok() else Err(refused(status));
+    }
+
+    /// Gives an open file another name, in the place of a file that has it.
+    fn renameTo(borrow this, file: borrow Owned, folder: borrow Owned, name: borrow Wide, now: bool) -> i32 {
+        // FILE_RENAME_INFORMATION: whether to replace, or more flags; the folder; the name's length, and the name. It is a
+        // single name: the system follows links in a longer one.
+        let units = name.units.length - 1;
+        var record = wordsOf(24 + 2 * units);
+        // Replace it, as POSIX does, also when it is read-only.
+        record[0] = if (now) 0x1 | 0x2 | 0x40 else 1;
+        record[1] = folder.h as usize as u64;
+        record[2] = units as u64 * 2;
+        for (i in 0..units) { setUnit(mut record, 10 + i, name.units[i]); }
+        return this.tell(file, if (now) SET_RENAME_NOW else SET_RENAME, record, (20 + 2 * units).max(24));
+    }
+
+    /// Moves a file into a folder under a name; see `rename`.
+    fn settleAs(
+        borrow this,
+        file: borrow Owned,
+        folder: borrow Owned,
+        name: borrow Wide,
+        to: Slice<u8>,
+    ) -> Result<void, IoError> {
+        let status = this.renameTo(file, folder, name, true);
+        if (status == 0) {
+            return Ok();
+        }
+        if (!(refused(status) is IoError.Unsupported)) {
+            return Err(refused(status));
+        }
+        // A disk such as exFAT's: a read-only file does not make way there.
+        match (this.reach(this.place(to, false)?, READ_LOOKS | WRITE_LOOKS, OPEN_IT, LINK_ITSELF, false)) {
+            Ok(old) => { this.allowWriting(old)?; }
+            Err(_) => {}
+        }
+        let again = this.renameTo(file, folder, name, false);
+        return if (again == 0) Ok() else Err(refused(again));
+    }
+}
+
+/// A fortieth of a second.
+/// Safety: the event is open, and nobody sets it.
+fn pause() {
+    let never = Owned.event();
+    unsafe { WaitForSingleObject(never.h, 25); }
+}
+
+/// The path of an open file, in the engine's form.
+/// Safety: the buffer's size is given, in units.
+fn finalPath(file: borrow Owned) -> Result<Vector<u8>, IoError> {
+    var units = Vector<u16>.create();
+    units.resize(32768, 0);
+    let n = low(unsafe { GetFinalPathNameByHandleW(file.h, units.viewMut().ptr, 32768, 0) }) as usize;
+    if (n == 0 || n >= units.length) {
+        return Err(IoError.Unsupported);
+    }
+    let text = textOf(units[..n]);
+    // `\\?\C:\folder`; what is on another computer has another form.
+    let t = text.view();
+    if (!t.startsWith("\\\\?\\") || t.length < 7 || t[5] != ':') {
+        return Err(IoError.Unsupported);
+    }
+    var out = linkBytes(t[4..]);
+    if (out[out.length - 1] == '/') { out.truncate(out.length - 1); }
+    return Ok(out);
+}
+
+/// A folder's last name in a path.
+fn lastOf(path: Slice<u8>) -> usize {
+    var n = path.length;
+    while (n > 0 && path[n - 1] != '/') { n -= 1; }
+    return n;
+}
+
+impl RsyncFiles for RsyncDisk {
+    type Open = Owned;
+
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> {
+        var given = match (DrivePath.of(path)) {
+            Ok(Some(p)) => p,
+            Ok(null) => {
+                var root = Vector<u8>.create();
+                root.push('/');
+                return Ok(root);
+            }
+            Err(_) => { return Err(IoError.NotFound); }
+        };
+        match (this.reach(wideOf(given.text("\\??\\", "\\"))?, READ_LOOKS, OPEN_IT, 0, true)) {
+            Ok(f) => { return finalPath(f); }
+            Err(IoError.NotFound) if (given.names.length > 0) => {}
+            Err(e) => { return Err(e); }
+        }
+        // The last name need not be there.
+        let last = given.names.remove(given.names.length - 1);
+        let around = this.reach(wideOf(given.text("\\??\\", "\\"))?, READ_LOOKS, OPEN_IT, FOLDER_ONLY, true)?;
+        var out = finalPath(around)?;
+        out.push('/');
+        out.extend(last.view().bytes());
+        return Ok(out);
+    }
+
+    fn follow(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> =>
+        this.statusFrom(this.reach(this.placeGiven(path)?, READ_LOOKS, OPEN_IT, 0, true)?);
+
+    fn status(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> => this.statusFrom(
+        this.reach(this.place(path, false)?, READ_LOOKS, OPEN_IT, LINK_ITSELF, this.loose)?,
+    );
+
+    /// Safety: the size of the record is given, and the system fills it with whole entries.
+    fn names(borrow this, path: Slice<u8>) -> Result<Vector<RsyncName>, IoError> {
+        if (this.look == 0) {
+            return Err(IoError.Unsupported);
+        }
+        let folder = this.reach(this.place(path, false)?, LIST_FOLDER, OPEN_IT, FOLDER_ONLY, this.loose)?;
+        let call = this.look as extern "C" fn(*mut void, i32, *mut void, u32) -> i32;
+        var out = Vector<RsyncName>.create();
+        var record = wordsOf(64 * 1024);
+        var first = true;
+        loop {
+            // FileFullDirectoryInfo
+            if (unsafe { call(folder.h, 14, record.viewMut().ptr as *mut void, 64 * 1024) } == 0) {
+                // ERROR_NO_MORE_FILES; and some disks have no `.` in an empty topmost folder.
+                let code = lastError();
+                if (code == 18 || (code == 2 && first && looksOf(folder).isOk())) {
+                    return Ok(out);
+                }
+                return Err(stopped());
+            }
+            first = false;
+            // Where the next one is; the attributes at 56, the name's length at 60, a link's kind at 64, the name at 68.
+            var at: usize = 0;
+            loop {
+                let attributes = wordAt(record, at + 56);
+                let tag = if ((attributes & ATTRIBUTE_REPARSE_POINT) != 0) wordAt(record, at + 64) else 0;
+                var units = Vector<u16>.create();
+                for (i in 0..wordAt(record, at + 60) as usize / 2) { units.push(unitAt(record, (at + 68) / 2 + i)); }
+                let name = textOf(units.view());
+                if (name.view() != "." && name.view() != "..") {
+                    var bytes = Vector<u8>.create();
+                    bytes.extend(name.view().bytes());
+                    out.push(RsyncName {
+                        name: bytes,
+                        folder: (attributes & ATTRIBUTE_DIRECTORY) != 0 && tag != TAG_LINK && tag != TAG_JUNCTION,
+                    });
+                }
+                let next = wordAt(record, at) as usize;
+                if (next == 0) {
+                    break;
+                }
+                at += next;
+            }
+        }
+    }
+
+    fn text(borrow this, path: Slice<u8>, limit: usize) -> Result<Vector<u8>, IoError> {
+        var file = this.open(path)?;
+        var out = Vector<u8>.create();
+        out.resize(limit + 1, 0);
+        var have: usize = 0;
+        while (have < out.length) {
+            let n = this.readAt(mut file, have as u64, mut out[have..])?;
+            if (n == 0) {
+                break;
+            }
+            have += n;
+        }
+        if (have > limit) {
+            return Err(IoError.InvalidInput);
+        }
+        out.truncate(have);
+        return Ok(out);
+    }
+
+    fn open(borrow this, path: Slice<u8>) -> Result<Owned, IoError> =>
+        this.reach(this.place(path, false)?, READ_ALL, OPEN_IT, FILE_ONLY, this.loose);
+
+    fn write(
+        borrow this,
+        path: Slice<u8>,
+        fresh: bool,
+        permissions: u32,
+        over: Slice<u8>,
+    ) -> Result<Owned, IoError> {
+        let place = this.place(path, fresh)?;
+        if (!fresh) {
+            return this.reachPatiently(place, WRITE_ALL | READ_LOOKS, FILE_ONLY);
+        }
+        let access = WRITE_ALL | READ_LOOKS | WRITE_RIGHTS | DELETE_IT;
+        // The same people get at the new file as at the old one, and nobody before that is so.
+        var rights = this.rightsOf(over)? ?? { return this.reach(place, access, CREATE_IT, FILE_ONLY, false); };
+        let file = this.reachWith(place, access, CREATE_IT, FILE_ONLY, false, true)?;
+        let done = match (this.setRights(file, mut rights)) {
+            // With these rules it may be that the file could not be moved or deleted once it is closed.
+            Ok => this.reachToMove(path, LINK_ITSELF),
+            Err(e) => Err(e),
+        };
+        match (done) {
+            Ok(_) => { return Ok(file); }
+            Err(e) => {
+                let _ = this.drop(file);
+                return Err(e);
+            }
+        }
+    }
+
+    /// Safety: the slice is that many writable bytes, and the record lives, for the call, which waits.
+    fn readAt(borrow this, file: borrow mut Owned, at: u64, into: SliceMut<u8>) -> Result<usize, IoError> {
+        var place = placeIn(at);
+        var moved: CULong = 0;
+        let ok = unsafe { ReadFile(
+            file.h, into.ptr as *mut void, truncate<u32>(into.length.min(1 << 20)) as CULong,
+            borrow mut moved as *mut CULong, recordOf(mut place),
+        ) };
+        if (ok == 0) {
+            return if (lastError() == 38) Ok(0) else Err(stopped()); // ERROR_HANDLE_EOF
+        }
+        return Ok(low(moved) as usize);
+    }
+
+    /// Safety: as `readAt`.
+    fn writeAt(borrow this, file: borrow mut Owned, at: u64, bytes: Slice<u8>) -> Result<void, IoError> {
+        var done: usize = 0;
+        while (done < bytes.length) {
+            let rest = bytes[done..];
+            var place = placeIn(at + done as u64);
+            var moved: CULong = 0;
+            let ok = unsafe { WriteFile(
+                file.h, rest.ptr as *void, truncate<u32>(rest.length.min(1 << 20)) as CULong,
+                borrow mut moved as *mut CULong, recordOf(mut place),
+            ) };
+            if (ok == 0 || low(moved) == 0) {
+                return Err(stopped());
+            }
+            done += low(moved) as usize;
+        }
+        return Ok();
+    }
+
+    fn setLength(borrow this, file: borrow mut Owned, length: u64) -> Result<void, IoError> {
+        var record = wordsOf(8);
+        record[0] = length;
+        return this.told(file, SET_END, record, 8);
+    }
+
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, IoError> {
+        let file = this.reachToMove(path, LINK_ITSELF)?;
+        let attributes = looksOf(file)?[0];
+        if ((attributes & ATTRIBUTE_DIRECTORY) != 0 && !isLink(file, attributes)) {
+            return Err(IoError.IsDirectory);
+        }
+        return this.drop(file);
+    }
+
+    fn removeFolder(borrow this, path: Slice<u8>) -> Result<void, IoError> =>
+        this.drop(this.reachToMove(path, FOLDER_ONLY)?);
+
+    fn makeFolder(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError> {
+        let _ = this.reach(this.place(path, true)?, LIST_FOLDER, CREATE_IT, FOLDER_ONLY, false)?;
+        return Ok();
+    }
+
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, IoError> {
+        let _ = this.place(to, true)?;
+        let cut = lastOf(to);
+        let name = Wide.of(StringView.fromUtf8(to[cut..]) ?? "");
+        let folder = this.reach(this.place(to[..cut - 1], false)?, TRAVERSE | READ_LOOKS, OPEN_IT, FOLDER_ONLY, false)?;
+        let file = this.reachToMove(from, LINK_ITSELF)?;
+        var tries = 0;
+        loop {
+            let why = match (this.settleAs(file, folder, name, to)) {
+                Ok => { return Ok(); }
+                Err(e) => e,
+            };
+            tries += 1;
+            if (tries > 8) {
+                return Err(why);
+            }
+            match (why) {
+                IoError.Other(IN_USE) => { pause(); }
+                IoError.AlreadyExists | IoError.PermissionDenied | IoError.IsDirectory if (tries == 1) => {
+                    // A link to a folder is a kind of folder here, for which and by which nothing is replaced.
+                    let there = this.status(to).ok() is Some(s) && s.kind is FileKind.SymbolicLink;
+                    let link = this.statusFrom(file).ok() is Some(s) && s.kind is FileKind.SymbolicLink;
+                    if (!there && !link) {
+                        return Err(why);
+                    }
+                    this.remove(to)?;
+                }
+                _ => { return Err(why); }
+            }
+        }
+    }
+
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> {
+        let file = this.reach(this.place(path, false)?, READ_LOOKS, OPEN_IT, LINK_ITSELF, this.loose)?;
+        let target = linkTarget(file) ?? { return Err(IoError.InvalidInput); };
+        return Ok(linkBytes(target.view()));
+    }
+
+    /// Safety: the record lives through the call, with its size.
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>, folder: bool) -> Result<void, IoError> {
+        let place = this.place(path, true)?;
+        // `/C:/folder` is a path of its own. Any other is from the link on, or from the drive that the link is on.
+        let whole = target.length > 2 && target[0] == '/' && target[2] == ':';
+        var shown = String.create();
+        if (whole) {
+            shown = String.from(windowsPath(withoutSlash(target), false)?.view()[4..]);
+        } else {
+            let text = StringView.fromUtf8(target) ?? { return Err(IoError.InvalidInput); };
+            for (part in text.split("/")) {
+                if (part.length > 0 && part != "." && part != ".." && !isWindowsName(part)) {
+                    return Err(IoError.InvalidInput);
+                }
+            }
+            if (text.startsWith("//")) {
+                // Another computer, to the system.
+                return Err(IoError.InvalidInput);
+            }
+            for (c in text.split("/")) {
+                shown.append(c);
+                shown.append("\\");
+            }
+            shown.truncate(shown.length - 1);
+        }
+        // Windows keeps in the link whether it is a folder's.
+        var from = Vector<u8>.create();
+        if (!whole && target[0] != '/') {
+            from.extend(path[..lastOf(path)]);
+        } else if (!whole) {
+            from.extend(path[..3]);
+        }
+        from.extend(target);
+        let isFolder = folder || match (this.follow(from.view())) {
+            Ok(s) => s.kind is FileKind.Directory,
+            Err(_) => false,
+        };
+        let real = if (whole) Wide.of("\\??\\") else Wide.of("");
+        let text = Wide.of(shown.view());
+        let before = real.units.length - 1;
+        let units = text.units.length - 1;
+        // REPARSE_DATA_BUFFER: the kind, the length of what follows, then where the real and the shown name are, in bytes,
+        // whether the name is a relative one, and the names.
+        let bytes = 2 * (before + 2 * units);
+        if (bytes > 16000) {
+            return Err(IoError.InvalidInput);
+        }
+        var record = wordsOf(20 + bytes);
+        record[0] = TAG_LINK as u64 | ((12 + bytes) as u64 << 32);
+        setUnit(mut record, 4, 0);
+        setUnit(mut record, 5, truncate<u16>(2 * (before + units)));
+        setUnit(mut record, 6, truncate<u16>(2 * (before + units)));
+        setUnit(mut record, 7, truncate<u16>(2 * units));
+        setUnit(mut record, 8, if (whole) 0 else 1);
+        for (i in 0..before) { setUnit(mut record, 10 + i, real.units[i]); }
+        for (i in 0..units) {
+            setUnit(mut record, 10 + before + i, text.units[i]);
+            setUnit(mut record, 10 + before + units + i, text.units[i]);
+        }
+        let file = this.reach(
+            place, DELETE_IT | READ_LOOKS | WRITE_LOOKS, CREATE_IT, LINK_ITSELF | (if (isFolder) FOLDER_ONLY
+                else FILE_ONLY),
+            false,
+        )?;
+        var moved: CULong = 0;
+        let ok = unsafe { DeviceIoControl(
+            file.h, FSCTL_SET_REPARSE_POINT, record.viewMut().ptr as *mut void, truncate<u32>(20 + bytes) as CULong,
+            0 as *mut void, 0, borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
+        ) };
+        if (ok != 0) {
+            return Ok();
+        }
+        let why = match (lastError()) {
+            // ERROR_PRIVILEGE_NOT_HELD
+            1314 => IoError.PermissionDenied,
+            1 | 50 => IoError.Unsupported,
+            _ => stopped(),
+        };
+        let _ = this.drop(file);
+        return Err(why);
+    }
+
+    /// Never asked for: nobody here is root, and there are no numbers.
+    fn setOwner(borrow this, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
+        Err(IoError.Unsupported);
+
+    fn setPermissions(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError> => this.mark(
+        this.reach(this.place(path, false)?, READ_LOOKS | WRITE_LOOKS, OPEN_IT, LINK_ITSELF, false)?,
+        permissions,
+    );
+
+    fn setModified(borrow this, path: Slice<u8>, seconds: i64) -> Result<void, IoError> =>
+        this.date(this.reach(this.place(path, false)?, WRITE_LOOKS, OPEN_IT, LINK_ITSELF, false)?, seconds);
+
+    fn statusOf(borrow this, file: borrow Owned) -> Result<FileStatus, IoError> => this.statusFrom(file);
+
+    fn setOwnerOf(borrow this, file: borrow Owned, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
+        Err(IoError.Unsupported);
+
+    fn setPermissionsOf(borrow this, file: borrow Owned, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        this.mark(file, permissions);
+
+    fn setModifiedOf(borrow this, file: borrow Owned, seconds: i64) -> Result<void, IoError> =>
+        this.date(file, seconds);
+
+    fn userNumber(borrow this, name: Slice<u8>) -> u32? => null;
+
+    fn groupNumber(borrow this, name: Slice<u8>) -> u32? => null;
+
+    fn userName(borrow this, id: u32) -> Vector<u8> => Vector<u8>.create();
+
+    fn groupName(borrow this, id: u32) -> Vector<u8> => Vector<u8>.create();
+
+    fn deviceNumber(borrow this, number: u64) -> (u32, u32) {
+        return (0, 0);
+    }
+
+    fn isRoot(borrow this) -> bool => false;
+
+    fn hasGroup(borrow this, group: u32) -> bool => false;
+
+    fn mask(borrow this) -> u32 => 0;
+
+    fn kept(borrow this, permissions: u32, folder: bool) -> u32 =>
+        if (folder) 0o755 else if ((permissions & 0o222) == 0) 0o444 else 0o644;
+}
+
+fn withoutSlash(path: Slice<u8>) -> Slice<u8> => if (path.endsWith("/".bytes())) path[..path.length - 1] else path;
+
+/// The options of the client's command, with the files that its wildcards stand for; or what to tell it.
+fn rsyncOptions(command: StringView) -> Result<RsyncOptions, String> {
+    let words = rsyncWords(command.bytes(), (name) => WindowsFiles {}.home(name))?;
+    let all = rsyncExpand(RsyncDisk.create(true), words[2..])?;
+    var o = RsyncOptions.read(all.view())?;
+    o.target = windowsSlashes(o.target.view());
+    for (i in 0..o.sources.length) { o.sources[i] = windowsSlashes(o.sources[i].view()); }
+    return Ok(o);
+}
+
+/// Runs the client's `rsync --server …`, which `isRsync` has recognised.
+fn serveRsync(command: StringView) -> never {
+    match (rsyncOptions(command)) {
+        Err(refusal) => {
+            // The protocol has not begun: the client shows what comes here, and then the status.
+            var line = String.create();
+            line.format($"ceessh: {refusal}\n");
+            Console.writeError(line.view());
+            Process.exit(1);
+        }
+        Ok(o) => {
+            var seed = [0u8; 4];
+            let _ = Random.fill(mut seed[..]);
+            let number = o.seed ?? seed[..].readLE<u32>(0);
+            // Often enough for a client that waits only so long. (macOS's does not say how long.)
+            let quiet = if (o.timeout == 0) 5u64 else (o.timeout / 3).max(1).min(5);
+            if (o.download) {
+                let rate = o.rate;
+                let disk = RsyncDisk.create(o.copyLinks || o.copyFolderLinks);
+                converse(RsyncSender.create(disk, o, number), quiet, rate);
+            }
+            converse(RsyncReceiver.create(RsyncDisk.create(false), o, number), quiet, 0);
+        }
+    }
+}
+
+/// One of the three streams, which `startProgram` made for this: a read or write goes on by itself.
+/// Safety: it takes a number.
+fn stream(which: CULong) -> Pipe => Pipe.of(Owned { h: unsafe { GetStdHandle(which) } });
+
+/// Moves the bytes between the client and `side`, to the end. The connection's end closes both pipes.
+fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
+    var side = one;
+    var input = stream(STD_INPUT_HANDLE);
+    var output = stream(STD_OUTPUT_HANDLE);
+    let idle = Owned.event();
+    var heard = ticks() / 1000;
+    var allowance = RsyncAllowance.create(rate, ticks());
+    var status: i32? = null;
+    loop {
+        var moved = false;
+        if (status.isNull()) {
+            match (side.turn()) {
+                RsyncTurn.Busy => { moved = true; }
+                RsyncTurn.Waiting => {}
+                RsyncTurn.Done(s) => { status = Some(s); }
+            }
+        }
+        let now = ticks() / 1000;
+        if (now - heard >= quiet) {
+            side.keepAlive();
+            heard = now;
+        }
+        let waiting = side.replies().length;
+        var held = false;
+        if (output.settle()) {
+            if (output.ended) {
+                side.abandon();
+                Process.exit(12);
+            }
+            let most = allowance.of(waiting, ticks());
+            held = waiting > 0 && most == 0;
+            if (most > 0) {
+                let n = output.write(side.replies()[..most]);
+                side.sent(n);
+                allowance.sent(n);
+                heard = now;
+                moved = true;
+            } else if (waiting == 0) {
+                match (status) {
+                    Some(s) => {
+                        Console.writeError(side.complained());
+                        Process.exit(s);
+                    }
+                    null => {}
+                }
+            }
+        }
+        let hears = status.isSome() || side.hasRoom();
+        if (hears && input.settle()) {
+            let n = input.waiting().length;
+            if (n > 0) {
+                // After the end only so that the client is not stuck before it reads why.
+                if (status.isNull()) { side.receive(input.waiting()); }
+                input.take(n);
+                moved = true;
+            } else if (input.ended) {
+                // It is gone, whatever there still is to say to it.
+                side.abandon();
+                Process.exit(status ?? 12);
+            }
+            input.read();
+        }
+        if (moved) {
+            continue;
+        }
+        // The last one is there so that there is always something to wait for.
+        var handles = Vector<*mut void>.create();
+        if (hears && input.busy) { handles.push(input.event.h); }
+        if (output.busy) { handles.push(output.event.h); }
+        handles.push(idle.h);
+        waitAny(handles, if (held) 20 else truncate<u32>(quiet * 1000));
+    }
+}

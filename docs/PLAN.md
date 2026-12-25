@@ -87,7 +87,7 @@ have run it.
 - [x] Shell, command, subsystem, terminal with modes and window size, environment, signals, exit status, several sessions
   on one connection [1]; a client that stops reading ends the program (`eow@openssh.com`)
 - [x] SFTP version 3 with OpenSSH's extensions; `internal-sftp` with all of `sftp-server`'s options [2, 9]
-- [x] rsync both ways without an rsync here (`Subsystem rsync internal-rsync`), on Linux and macOS: [RSYNC.md](RSYNC.md)
+- [x] rsync both ways without an rsync here (`Subsystem rsync internal-rsync`): [RSYNC.md](RSYNC.md)
 - [x] `ChrootDirectory` [6], `ForceCommand`, `PermitTTY`, `PermitUserRC`, `Banner`, message of the day [5]
 - [x] Last login and login records (`utmp`, `wtmp`, `lastlog`, `btmp`) [9]
 

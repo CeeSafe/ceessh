@@ -338,8 +338,18 @@ impl<F: RsyncFiles> RsyncSender<F> {
     fn isLeftOut(borrow this, path: Slice<u8>) -> bool =>
         this.walks.length > 0 && this.rules.keeps(path, this.roots[this.root].length, false, false);
 
-    /// A file has been deleted here since it was seen.
+    /// A file has been deleted here since it was seen. But if the topmost folder is gone too, or is another one, its disk has
+    /// been taken away, and the client must not delete its copy.
     fn gone(borrow mut this, name: Slice<u8>) {
+        let top = borrow this.walks[0];
+        let there = match (this.files.follow(top.path.view())) {
+            Ok(s) => s.inode == top.inode && s.device == top.device,
+            Err(_) => false,
+        };
+        if (!there) {
+            this.missing("look at", name, IoError.NotFound);
+            return;
+        }
         this.vanished = true;
         var m = String.create();
         let shown = shownBytes(name);

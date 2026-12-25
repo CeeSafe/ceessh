@@ -1,0 +1,83 @@
+// Names of files on Windows, for rsync: which of a client's names mean there what they say. Here, and not with the rest of
+// the Windows program, so that they are tested on every system.
+
+/// Whether a name is one of a file in a folder, and nothing more. The system itself takes some that are not: a `:` names
+/// a stream within a file.
+public fn isWindowsName(name: StringView) -> bool {
+    for (c in name.bytes()) {
+        if (c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+            c == '|') {
+            return false;
+        }
+    }
+    return name.length > 0 && name != "." && name != "..";
+}
+
+/// Whether to make a file of this name: other programs could not open one that ends in a dot or a blank, nor, on some
+/// versions, one that has a device's name, even with more after a dot.
+public fn isGoodWindowsName(name: StringView) -> bool {
+    if (!isWindowsName(name) || name.endsWith(".") || name.endsWith(" ")) {
+        return false;
+    }
+    let first = match (name.splitOnce(".")) {
+        Some(h) => h.left.trim(),
+        null => name,
+    };
+    for (d in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]) {
+        if (first.equalsIgnoreAsciiCase(d)) {
+            return false;
+        }
+    }
+    for (d in ["COM", "LPT"]) {
+        if (first.startsWithIgnoreAsciiCase(d)) {
+            let n = first[3..];
+            // The system counts the raised digits too.
+            if ((n.length == 1 && n[0] >= '0' && n[0] <= '9') || n == "¹" || n == "²" || n == "³") {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// A path of the rsync engine's, `/C:/folder/name`, as the system's calls take it: `\??\C:\folder\name`, in which nothing
+/// is special and nothing is resolved. `made`: a file of this name is to be made.
+public fn windowsPath(path: Slice<u8>, made: bool) -> Result<String, IoError> {
+    let text = StringView.fromUtf8(path) ?? { return Err(IoError.InvalidInput); };
+    if (!text.startsWith("/") || text.length == 1) {
+        return Err(IoError.InvalidInput);
+    }
+    var out = String.from("\\??\\");
+    var n = 0;
+    var last: StringView = "";
+    for (name in text[1..].split("/")) {
+        if (n == 0) {
+            let letter = if (name.length == 2 && name[1] == ':') name[0] | 0x20 else 0u8;
+            if (letter < 'a' || letter > 'z') {
+                // Files are on drives.
+                return Err(IoError.NotFound);
+            }
+        } else {
+            if (!isWindowsName(name)) {
+                return Err(IoError.InvalidInput);
+            }
+            out.append("\\");
+        }
+        out.append(name);
+        last = name;
+        n += 1;
+    }
+    if (n == 1) {
+        // Without it, this is the disk and not its topmost folder.
+        out.append("\\");
+    }
+    return if (made && (n == 1 || !isGoodWindowsName(last))) Err(IoError.InvalidInput) else Ok(out);
+}
+
+/// A client's path in the engine's form: `C:\x` and `C:/x` are `/C:/x`. No name here has a backslash in it.
+public fn windowsSlashes(path: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    if (path.length > 1 && path[1] == ':') { out.push('/'); }
+    for (c in path) { out.push(if (c == '\\') '/' else c); }
+    return out;
+}

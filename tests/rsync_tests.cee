@@ -337,3 +337,41 @@ fn namesForATerminal() -> Result<void, TestFailure> {
     Check.equalText("a???", shown.view())?;
     return Ok();
 }
+
+@test
+fn namesOnWindows() -> Result<void, TestFailure> {
+    for (good in ["a", ".a", "a b", "a.b", "con1", "COM", "COM10", "comma.txt", "console", "auxiliary.c", "a'b", "ä", "日本", "~", "LPTx"]) {
+        Check.isTrue(isGoodWindowsName(good), good)?;
+    }
+    for (bad in [
+        "", ".", "..", "a\\b", "..\\a", "a/b", "a:b", "a:$DATA", "C:", "a*", "a?", "a<", "a>", "a|", "a\"", "a\nb", "a.", "a ", "...", "CON", "con", "Nul",
+        "aux.c", "prn.tar.gz", "COM1", "com9.txt", "LPT0", "lpt¹", "nul .txt", "conin$", "CONOUT$",
+    ]) {
+        Check.isTrue(!isGoodWindowsName(bad), bad)?;
+    }
+    // Those that may be there already can be read and deleted.
+    Check.isTrue(isWindowsName("CON") && isWindowsName("a.") && isWindowsName("a "), "there")?;
+    return Ok();
+}
+
+@test
+fn pathsOnWindows() -> Result<void, TestFailure> {
+    for (pair in ["/C:|\\??\\C:\\", "/C:/a|\\??\\C:\\a", "/d:/A b/ä.txt|\\??\\d:\\A b\\ä.txt"]) {
+        let h = pair.splitOnce("|")!;
+        let path = windowsPath(h.left.bytes(), false)!;
+        Check.equalText(h.right, path.view())?;
+    }
+    for (bad in ["", "/", "a", "C:/a", "/C", "/CC:/a", "/1:/a", "/a", "//a/b", "/C:/", "/C:/a/", "/C://a", "/C:/a/../b", "/C:/./a", "/C:/a\\..\\b",
+        "/C:/a:b", "/C:/a/b:c/d"]) {
+        Check.isTrue(windowsPath(bad.bytes(), false).isErr(), bad)?;
+    }
+    let odd = [0x2Fu8, 0x43, 0x3A, 0x2F, 0xFF];
+    Check.isTrue(windowsPath(odd[..], false).isErr(), "not text")?;
+    Check.isTrue(windowsPath("/C:/a/nul".bytes(), false).isOk() && windowsPath("/C:/a/nul".bytes(), true).isErr(), "nul")?;
+    Check.isTrue(windowsPath("/C:/nul/a".bytes(), true).isOk() && windowsPath("/C:".bytes(), true).isErr(), "above")?;
+    for (pair in ["C:\\a\\b|/C:/a/b", "C:/a|/C:/a", "/C:/a|/C:/a", "a\\b/|a/b/", ".|.", "|", "C:|/C:"]) {
+        let h = pair.splitOnce("|")!;
+        Check.equalBytes(h.right.bytes(), windowsSlashes(h.left.bytes()).view())?;
+    }
+    return Ok();
+}

@@ -500,6 +500,13 @@ def random_downloads(bed, args):
             x, y = ([l for l in z if not volatile.match(l)] for z in (x, y))
             if client == "/usr/bin/rsync":
                 failed = got.returncode and want.returncode
+                if {"--inplace", "-u"} <= set(options):
+                    # It takes a block that moves by less than its length for a wrong one, whoever sends it, and then does not
+                    # ask again, since the file is newer now: only its time is wrong.
+                    mine, other = a[0], b[0]
+                    for n in set(mine) & set(other):
+                        if mine[n] != other[n] and (*mine[n][:2], *mine[n][3:]) == (*other[n][:2], *other[n][3:]):
+                            mine[n] = other[n]
                 if failed and (b"rsync_downloader: openat" in got.stderr or got.returncode in (12, 255)):
                     remove(top)
                     continue
@@ -1460,6 +1467,32 @@ def files_that_change_while_they_come(bed, args):
         same(c.take(16), hashlib.new("md4", c.seed + got).digest(), what)
         same((len(got) == 6_000_000, got == data[:len(got)]) if what == "shorter" else got == data, (True, True) if what == "shorter" else True, what)
         c.end(cut=True)
+
+
+@check
+def a_folder_taken_away_while_it_is_read(bed, args):
+    """As when a disk is unplugged: the client must not take what is no longer seen for deleted."""
+    source, away = bed.folder("s"), bed.folder("s")
+    for i in range(20000):
+        (source / f"f{i}").touch()
+    caught = 0
+    for client in bed.clients:
+        for i in range(24):
+            target = bed.folder("t")
+            for k in range(0, 20000, 100):
+                (target / f"f{k}").touch()
+            p = subprocess.Popen([client, "-a", "--delete", "--existing", "-e", bed.shell(), f"x:{source}/", f"{target}/"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            time.sleep(0.02 + 0.01 * i)
+            os.rename(source, away / "s")
+            out = p.communicate(timeout=60)[0]
+            os.rename(away / "s", source)
+            left = len(list(target.iterdir()))
+            if left != 200:
+                raise AssertionError(f"{client}, {i}: {200 - left} files are lost: {out[-400:]}")
+            caught += p.returncode == 23
+    if not caught:
+        raise AssertionError("the folder never went while it was read")
 
 
 @check

@@ -99,7 +99,14 @@ impl RsyncFiles for RsyncDisk {
         return if (here.inode == there.inode && here.device == there.device) Ok(file) else Err(IoError.SymbolicLink);
     }
 
-    fn write(borrow this, path: Slice<u8>, fresh: bool, permissions: u32) -> Result<File, IoError> {
+    /// Of `over` only the permissions count, which the caller sees to.
+    fn write(
+        borrow this,
+        path: Slice<u8>,
+        fresh: bool,
+        permissions: u32,
+        over: Slice<u8>,
+    ) -> Result<File, IoError> {
         let how = OpenOptions.of().write().noSymbolicLinks();
         let file = File.openWith(at(path), if (fresh) how.create(permissions).exclusive() else how)?;
         return if (this.statusOf(file)?.kind is FileKind.File) Ok(file) else Err(IoError.InvalidInput);
@@ -126,7 +133,7 @@ impl RsyncFiles for RsyncDisk {
     fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> =>
         Ok(nameBytes(File.readSymbolicLinkWith(at(path), this.way())?));
 
-    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>) -> Result<void, IoError> =>
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>, folder: bool) -> Result<void, IoError> =>
         File.createSymbolicLinkWith(at(target), at(path), noLinks());
 
     fn setOwner(borrow this, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
@@ -186,6 +193,8 @@ impl RsyncFiles for RsyncDisk {
     }
 
     fn mask(borrow this) -> u32 => this.umask;
+
+    fn kept(borrow this, permissions: u32, folder: bool) -> u32 => permissions;
 }
 
 /// Safety: the path lives through the call, which reads it only.
@@ -268,29 +277,6 @@ fn serveRsync(command: StringView) -> never {
     }
 }
 
-/// What `--bwlimit` leaves to send now.
-struct Allowance {
-    /// KiB in a second; 0 for no limit.
-    rate: u64;
-    left: u64;
-    at: u64;
-}
-
-impl Allowance {
-    /// A quarter of a second's worth at most, so that a pause is not made up for all at once.
-    fn most(borrow this) -> u64 => (this.rate.min(1 << 40) * 256).max(1024);
-
-    fn renew(borrow mut this) {
-        let now = monotonicMillis();
-        let passed = (now - this.at).min(1000);
-        this.left = (this.left + passed * this.rate.min(1 << 40) * 1024 / 1000).min(this.most());
-        this.at = now;
-    }
-
-    /// Whether it is worth sending something.
-    fn isSome(borrow this) -> bool => this.rate == 0 || this.left >= this.most() / 4;
-}
-
 /// Moves the bytes between the client and `side`, to the end.
 /// Safety: `HUNG_UP` is a number that is only ever set.
 fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
@@ -301,7 +287,7 @@ fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
     var chunk = Vector<u8>.create();
     chunk.resize(256 * 1024, 0);
     var heard = monotonicMillis() / 1000;
-    var allowance = Allowance { rate: rate, left: 0, at: monotonicMillis() };
+    var allowance = RsyncAllowance.create(rate, monotonicMillis());
     var status: i32? = null;
     loop {
         var moved = false;
@@ -321,14 +307,13 @@ fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
             side.keepAlive();
             heard = now;
         }
-        if (rate > 0) { allowance.renew(); }
         let waiting = side.replies().length;
-        if (waiting > 0 && allowance.isSome()) {
-            let most = if (rate > 0) waiting.min(truncate<usize>(allowance.left)) else waiting;
+        let most = allowance.of(waiting, monotonicMillis());
+        if (most > 0) {
             match (output.write(side.replies()[..most])) {
                 Transfer.Moved(n) => {
                     side.sent(n);
-                    if (rate > 0) { allowance.left -= n as u64; }
+                    allowance.sent(n);
                     heard = now;
                     moved = true;
                 }
@@ -374,8 +359,8 @@ fn converse<S: RsyncSide>(one: S, quiet: u64, rate: u64) -> never {
         if (status.isSome() || side.hasRoom()) {
             two.push(PollEntry { fd: 0, events: truncate<i16>(POLLIN), ready: 0 });
         }
-        let held = side.replies().length > 0 && !allowance.isSome();
-        if (side.replies().length > 0 && !held) {
+        let held = waiting > 0 && most == 0;
+        if (most > 0) {
             two.push(PollEntry { fd: 1, events: truncate<i16>(POLLOUT), ready: 0 });
         }
         waitFor(mut two, if (held) 20 else truncate<i32>(quiet * 1000));

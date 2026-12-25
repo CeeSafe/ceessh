@@ -12,9 +12,9 @@ struct PipePair {
     theirs: Owned;
 }
 
-/// A pipe that we read (`inbound`) or write.
+/// A pipe that we read (`inbound`) or write. `own`: the program is this one, and its end does not wait either.
 /// Safety: the names live through the calls, and the security attributes are read during them.
-fn makePipe(inbound: bool) -> PipePair? {
+fn makePipe(inbound: bool, own: bool) -> PipePair? {
     // A name of 128 random bits, which must be new, so that no other program can have made the pipe first.
     var random = [0u8; 16];
     if (Random.fill(mut random[..]).isErr()) {
@@ -42,7 +42,7 @@ fn makePipe(inbound: bool) -> PipePair? {
             0,
             0 as *mut SECURITY_ATTRIBUTES,
             OPEN_EXISTING,
-            0,
+            if (own) FILE_FLAG_OVERLAPPED else 0,
             0 as *mut void,
         ) },
     };

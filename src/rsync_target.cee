@@ -469,10 +469,11 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         if (!this.options.dryRun) {
             // Under another name first, so that there is always one or the other.
             let target = copyOf(this.list.more(i));
+            let folder = this.leadsToFolder(i);
             var tries = 0;
             var name = temporaryName(path);
             loop {
-                match (this.files.makeLink(target.view(), name.view())) {
+                match (this.files.makeLink(target.view(), name.view(), folder)) {
                     Ok => { break; }
                     Err(x) => {
                         tries += 1;
@@ -497,6 +498,55 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
             }
         }
         this.item(i, flags);
+    }
+
+    /// Whether a link leads to a folder that the client sends too, which may not be here yet; also through other links.
+    fn leadsToFolder(borrow this, i: usize) -> bool {
+        var at = copyOf(this.list.name(i));
+        at.truncate(parentLength(at.view()));
+        var rest = copyOf(this.list.more(i));
+        var links = 0;
+        while (rest.length > 0) {
+            if (rest[0] == '/') {
+                // Of a whole path the client's folders say nothing.
+                return false;
+            }
+            let cut = rest.view().indexOf("/".bytes()) ?? rest.length;
+            let part = copyOf(rest[..cut]);
+            var next = cut;
+            while (next < rest.length && rest[next] == '/') { next += 1; }
+            rest = copyOf(rest[next..]);
+            if (part.view() == ".".bytes()) {
+                continue;
+            }
+            if (part.view() == "..".bytes()) {
+                if (at.length == 0) {
+                    return false;
+                }
+                at.truncate(parentLength(at.view()));
+                continue;
+            }
+            let parent = at.length;
+            if (at.length > 0) { at.push('/'); }
+            at.extend(part.view());
+            match (this.list.find(at.view(), false)) {
+                Some(k) => {
+                    links += 1;
+                    if (this.list.entries[k].kind != RsyncKind.Link || links > 32) {
+                        return false;
+                    }
+                    at.truncate(parent);
+                    var whole = copyOf(this.list.more(k));
+                    if (rest.length > 0) {
+                        whole.push('/');
+                        whole.extend(rest.view());
+                    }
+                    rest = whole;
+                }
+                null => {}
+            }
+        }
+        return at.length == 0 || this.list.find(at.view(), true).isSome();
     }
 
     fn visitFile(borrow mut this, i: usize, path: Slice<u8>) {
@@ -699,7 +749,7 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
         var tries = 0;
         loop {
             if (!this.options.inPlace) { written = temporaryName(path.view()); }
-            match (this.files.write(written.view(), fresh, 0o600)) {
+            match (this.files.write(written.view(), fresh, 0o600, path.view())) {
                 Ok(f) => {
                     file = Some(f);
                     break;
@@ -810,9 +860,13 @@ impl<F: RsyncFiles> RsyncReceiver<F> {
                     }
                     null => {}
                 }
-                if (this.files.rename(f.written.view(), f.path.view()).isOk()) {
-                    return;
+                // Not every disk gives an open file another name.
+                f.file = null;
+                f.basis = null;
+                if (this.files.rename(f.written.view(), f.path.view()).isErr()) {
+                    let _ = this.files.remove(f.written.view());
                 }
+                return;
             }
         }
         this.discard(mut f);
