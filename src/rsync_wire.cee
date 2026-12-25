@@ -1,0 +1,133 @@
+// What both directions of rsync share: the bytes from the client and to it, in rsync's frames, and what the program around
+// it calls.
+
+/// One side of a session, as the loop that moves the bytes sees it.
+public interface RsyncSide {
+    /// Takes what the client sent; `turn` acts on it.
+    fn receive(borrow mut this, bytes: Slice<u8>);
+    /// Whether the client may send more now.
+    fn hasRoom(borrow this) -> bool;
+    /// What there is to send, of which `sent` bytes have gone.
+    fn replies(borrow mut this) -> Slice<u8>;
+    fn sent(borrow mut this, n: usize);
+    /// Something for a client that would take a long silence for a broken connection.
+    fn keepAlive(borrow mut this);
+    /// What to write to the standard error stream after `Done`: before and after the protocol there are no messages.
+    fn complained(borrow this) -> StringView;
+    /// Does one piece of the work.
+    fn turn(borrow mut this) -> RsyncTurn;
+    /// The connection is gone, or the session cannot go on: nothing half made is left, but for what `--partial` keeps.
+    fn abandon(borrow mut this);
+}
+
+/// The bytes that have come and not been read, and those that wait to go.
+struct RsyncWire {
+    input: Vector<u8>;
+    at: usize;
+    /// Answers without their frame, and with it.
+    plain: Vector<u8>;
+    /// Messages that wait for an answer to go with.
+    messages: Vector<u8>;
+    output: Vector<u8>;
+    outputAt: usize;
+    /// All that has come and gone.
+    received: u64;
+    delivered: u64;
+}
+
+impl RsyncWire {
+    /// Both sides begin with their version.
+    fn create() -> RsyncWire {
+        var w = RsyncWire {
+            input: Vector<u8>.create(),
+            at: 0,
+            plain: Vector<u8>.create(),
+            messages: Vector<u8>.create(),
+            output: Vector<u8>.create(),
+            outputAt: 0,
+            received: 0,
+            delivered: 0,
+        };
+        little(mut w.output, RSYNC_PROTOCOL);
+        return w;
+    }
+
+    fn receive(borrow mut this, bytes: Slice<u8>) {
+        let left = this.input.length - this.at;
+        this.input.copyWithin(this.at, 0, left);
+        this.input.truncate(left);
+        this.at = 0;
+        this.input.extend(bytes);
+        this.received += bytes.length as u64;
+    }
+
+    fn hasRoom(borrow this) -> bool => this.input.length - this.at < 2 * RSYNC_CHUNK;
+
+    /// How much waits to go.
+    fn waiting(borrow this) -> usize => this.plain.length + this.output.length - this.outputAt;
+
+    fn replies(borrow mut this) -> Slice<u8> {
+        this.frame();
+        return this.output[this.outputAt..];
+    }
+
+    fn sent(borrow mut this, n: usize) {
+        this.outputAt += n;
+        this.delivered += n as u64;
+        // Also when it never empties: a client may always be slower than this side.
+        if (2 * this.outputAt >= this.output.length) {
+            let left = this.output.length - this.outputAt;
+            this.output.copyWithin(this.outputAt, 0, left);
+            this.output.truncate(left);
+            this.outputAt = 0;
+        }
+    }
+
+    /// Reads the client's version and answers with the seed of the checksums; what is wrong with it goes to `complaint`.
+    fn greet(borrow mut this, seed: u32, complaint: borrow mut String) -> Result<bool, RsyncStop> {
+        var r = RsyncReader.of(this.input[this.at..]);
+        let version = r.u32();
+        if (r.short) {
+            return Ok(false);
+        }
+        if (version < RSYNC_PROTOCOL || version > 255) {
+            complaint.append(
+                if (version < RSYNC_PROTOCOL) "ceessh: this client's rsync is too old: it needs to be 2.6.4 or later\n"
+                    else "ceessh: the client does not speak rsync's protocol\n",
+            );
+            return Err(RsyncStop { status: 2 });
+        }
+        this.at += r.at;
+        little(mut this.output, seed);
+        return Ok(true);
+    }
+
+    /// Puts the answers so far in frames, after the messages that waited for them.
+    fn frame(borrow mut this) {
+        if (this.plain.length == 0) {
+            return;
+        }
+        this.tell();
+        var from: usize = 0;
+        while (from < this.plain.length) {
+            let n = (this.plain.length - from).min(32 * 1024);
+            little(mut this.output, (7u32 << 24) | truncate<u32>(n));
+            this.output.extend(this.plain[from..from + n]);
+            from += n;
+        }
+        this.plain.clear();
+    }
+
+    fn tell(borrow mut this) {
+        this.output.extend(this.messages.view());
+        this.messages.clear();
+    }
+
+    /// Sends the client a message; `held` until there is an answer to go behind it.
+    fn message(borrow mut this, tag: u8, text: Slice<u8>, held: bool) {
+        this.frame();
+        little(mut this.messages, ((7 + tag as u32) << 24) | truncate<u32>(text.length));
+        this.messages.extend(text);
+        if (!held) { this.tell(); }
+    }
+}

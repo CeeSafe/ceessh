@@ -1,0 +1,431 @@
+// What the sending side of rsync sends: from the names in the client's command to the list of files. rsync_sender.cee has
+// the protocol.
+
+/// A folder that is being read; those inside it are read before the rest of it.
+struct RsyncWalk {
+    path: Vector<u8>;
+    /// Its name in the list.
+    name: Vector<u8>;
+    names: Vector<RsyncName>;
+    at: usize;
+    device: u64;
+    inode: u64;
+}
+
+/// How many names one piece of the work looks at.
+const RSYNC_NAMES: usize = 200;
+
+/// The most files that wildcards may stand for.
+const RSYNC_MOST_WORDS: usize = 100000;
+
+/// The words of a client's command with its wildcards read as a shell does: each stands for the names it matches, in
+/// order, without those that begin with a dot; for itself if there are none.
+public fn rsyncExpand<F: RsyncFiles>(
+    files: borrow F,
+    words: Slice<RsyncWord>,
+) -> Result<Vector<Vector<u8>>, String> {
+    var out = Vector<Vector<u8>>.create();
+    // Files come after a dot of its own: what is before it are options.
+    var named = false;
+    for (w in words) {
+        match (borrow w.pattern) {
+            Some(p) if (named) => {
+                let found = matching(files, p.view())?;
+                if (found.length == 0) { out.push(w.text.clone()); }
+                for (f in found.view()) { out.push(f.clone()); }
+            }
+            _ => { out.push(w.text.clone()); }
+        }
+        if (w.text.view() == ".".bytes()) { named = true; }
+        if (out.length > RSYNC_MOST_WORDS) {
+            return Err(String.from("the wildcards stand for too many files: send the folder, with a filter"));
+        }
+    }
+    return Ok(out);
+}
+
+fn matching<F: RsyncFiles>(files: borrow F, pattern: Slice<u8>) -> Result<Vector<Vector<u8>>, String> {
+    // What the names before a slash have come to, each with the slash.
+    var found = Vector<Vector<u8>>.create();
+    found.push(Vector<u8>.create());
+    var from: usize = 0;
+    while (from < pattern.length) {
+        var to = from;
+        while (to < pattern.length && pattern[to] != '/') { to += 1; }
+        let part = pattern[from..to];
+        var slashes = to;
+        while (slashes < pattern.length && pattern[slashes] == '/') { slashes += 1; }
+        let after = pattern[to..slashes];
+        from = slashes;
+        // A name that has no wildcard is taken as it is, but for its backslashes.
+        var plain = Vector<u8>.create();
+        var wild = false;
+        var k: usize = 0;
+        while (k < part.length) {
+            if (part[k] == '\\' && k + 1 < part.length) { k += 1; } else if (part[k] == '*' || part[k] == '?' ||
+                part[k] == '[') { wild = true; }
+            plain.push(part[k]);
+            k += 1;
+        }
+        var next = Vector<Vector<u8>>.create();
+        for (f in found.view()) {
+            if (!wild) {
+                var one = f.clone();
+                one.extend(plain.view());
+                // The last name must be there for the pattern to stand for it.
+                if (from >= pattern.length && files.follow(one.view()).isErr()) {
+                    continue;
+                }
+                one.extend(after);
+                next.push(one);
+                continue;
+            }
+            let Ok(folder) = files.real(if (f.length == 0) ".".bytes() else f.view()) else { continue; };
+            let Ok(names) = files.names(folder.view()) else { continue; };
+            var here = Vector<Vector<u8>>.create();
+            for (n in names.view()) {
+                if ((n.name[0] != '.' || part[0] == '.') && wildMatches(part, n.name.view())) {
+                    here.push(n.name.clone());
+                }
+            }
+            here.viewMut().sortBy((a, b) => bytesOrder(a.view(), b.view()));
+            for (n in here.view()) {
+                var one = f.clone();
+                one.extend(n.view());
+                if (after.length > 0) {
+                    let isFolder = match (files.follow(one.view())) {
+                        Ok(s) => s.kind is FileKind.Directory,
+                        Err(_) => false,
+                    };
+                    if (!isFolder) {
+                        continue;
+                    }
+                }
+                one.extend(after);
+                next.push(one);
+            }
+            if (next.length > RSYNC_MOST_WORDS) {
+                return Err(String.from("the wildcards stand for too many files: send the folder, with a filter"));
+            }
+        }
+        found = next;
+    }
+    return Ok(found);
+}
+
+fn bytesOrder(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    let shorter = a.length.min(b.length);
+    for (i in 0..shorter) {
+        if (a[i] != b[i]) {
+            return a[i] as i32 - b[i] as i32;
+        }
+    }
+    return if (a.length < b.length) -1 else if (a.length > b.length) 1 else 0;
+}
+
+/// A name that stands for what is in a folder, and not for the folder: `x/`, `x/.`, `.` and `..`.
+fn isContents(name: Slice<u8>) -> bool =>
+    name.endsWith("/".bytes()) || name.endsWith("/.".bytes()) || name.endsWith("/..".bytes()) || name == ".".bytes() ||
+        name == "..".bytes();
+
+impl<F: RsyncFiles> RsyncSender<F> {
+    /// Does one piece of the search; false when all names of the command have been looked at.
+    fn find(borrow mut this) -> Result<bool, RsyncStop> {
+        if (this.walks.length > 0) {
+            this.walk()?;
+            return Ok(true);
+        }
+        if (this.next == this.options.sources.length) {
+            return Ok(false);
+        }
+        let asked = this.options.sources[this.next].clone();
+        this.next += 1;
+        while (this.rules.folders.length > 0) { this.rules.leave(); }
+        if (isContents(asked.view())) {
+            // Links on the way to it, and it itself as one, are the client's own choice.
+            let base = match (this.files.real(asked.view())) {
+                Ok(b) => b,
+                Err(e) => {
+                    this.missing("look at", asked.view(), e);
+                    return Ok(true);
+                }
+            };
+            let s = match (this.files.status(base.view())) {
+                Ok(s) => s,
+                Err(e) => {
+                    this.missing("look at", asked.view(), e);
+                    return Ok(true);
+                }
+            };
+            if (!(s.kind is FileKind.Directory)) {
+                this.missing("look at", asked.view(), IoError.NotDirectory);
+                return Ok(true);
+            }
+            if (!this.options.recursive && !this.options.folders) {
+                this.passFolder(".".bytes());
+                return Ok(true);
+            }
+            this.enterAbove(base.view())?;
+            this.root = this.roots.length;
+            this.roots.push(base.clone());
+            this.device = s.device;
+            this.add(base.view(), [], s, true);
+            this.open(base, Vector<u8>.create(), s)?;
+            return Ok(true);
+        }
+        let cut = parentLength(asked.view());
+        let around = if (cut == 0) (if (asked[0] == '/') "/".bytes() else ".".bytes()) else asked[..cut];
+        var from = asked.length;
+        while (from > 0 && asked[from - 1] != '/') { from -= 1; }
+        let name = copyOf(asked[from..]);
+        let base = match (this.files.real(around)) {
+            Ok(b) => b,
+            Err(e) => {
+                this.missing("look at", asked.view(), e);
+                return Ok(true);
+            }
+        };
+        let path = inFolder(base.view(), name.view());
+        let s = match (this.seen(path.view(), asked.view())) {
+            Some(s) => s,
+            null => { return Ok(true); }
+        };
+        let folder = s.kind is FileKind.Directory;
+        if (folder && !this.options.recursive && !this.options.folders) {
+            this.passFolder(name.view());
+            return Ok(true);
+        }
+        this.enterAbove(base.view())?;
+        if (this.rules.keeps(path.view(), base.length, folder, false)) {
+            return Ok(true);
+        }
+        this.root = this.roots.length;
+        this.roots.push(base);
+        this.device = s.device;
+        this.add(path.view(), name.view(), s, folder && this.options.recursive);
+        if (folder && this.options.recursive) { this.open(path, name, s)?; }
+        return Ok(true);
+    }
+
+    /// Looks at the next names in the folder that is being read.
+    fn walk(borrow mut this) -> Result<void, RsyncStop> {
+        let depth = this.walks.length - 1;
+        for (_ in 0..RSYNC_NAMES) {
+            let w = borrow this.walks[depth];
+            if (w.at == w.names.length) {
+                let _ = this.walks.pop();
+                this.rules.leave();
+                return Ok();
+            }
+            let own = w.names[w.at].name.view();
+            let path = inFolder(w.path.view(), own);
+            var name = w.name.clone();
+            if (name.length > 0) { name.push('/'); }
+            name.extend(own);
+            this.walks[depth].at += 1;
+            if (this.list.length() >= MOST_FILES) {
+                return Err(
+                    this.stop(RSYNC_BAD_IO, "there are too many files for one transfer: ask for fewer at a time"),
+                );
+            }
+            let s = this.seen(path.view(), name.view()) ?? { continue; };
+            let folder = s.kind is FileKind.Directory;
+            let other = this.options.oneFileSystem && s.device != this.device;
+            if (other && (!folder || this.options.noMounts)) {
+                continue;
+            }
+            if (this.rules.keeps(path.view(), this.roots[this.root].length, folder, false)) {
+                continue;
+            }
+            this.add(path.view(), name.view(), s, false);
+            if (folder && this.options.recursive && !other) {
+                this.open(path, name, s)?;
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// What is at a path, or what the link there leads to if the client wants that; null when it cannot be sent.
+    fn seen(borrow mut this, path: Slice<u8>, name: Slice<u8>) -> FileStatus? {
+        let s = match (this.files.status(path)) {
+            Ok(s) => s,
+            Err(IoError.NotFound) if (this.walks.length == 0) => {
+                // Nothing in the list could have been of it: the client may still delete.
+                this.failure("look at", name, IoError.NotFound);
+                return null;
+            }
+            Err(IoError.NotFound) => {
+                this.vanished = true;
+                var m = String.create();
+                let shown = shownBytes(name);
+                m.format($"file has vanished: \"{shown}\"\n");
+                this.wire.message(RSYNC_INFO, m.view().bytes(), false);
+                return null;
+            }
+            Err(e) => {
+                this.missing("look at", name, e);
+                return null;
+            }
+        };
+        if (!(s.kind is FileKind.SymbolicLink) || (!this.options.copyLinks && !this.options.copyFolderLinks)) {
+            return Some(s);
+        }
+        match (this.files.follow(path)) {
+            Ok(t) => { return Some(if (this.options.copyLinks || t.kind is FileKind.Directory) t else s); }
+            Err(e) => {
+                if (!this.options.copyLinks) {
+                    return Some(s);
+                }
+                this.missing("follow the link", name, e);
+                return null;
+            }
+        }
+    }
+
+    /// Begins to read a folder.
+    fn open(borrow mut this, path: Vector<u8>, name: Vector<u8>, s: FileStatus) -> Result<void, RsyncStop> {
+        for (w in this.walks.view()) {
+            if (w.inode == s.inode && w.device == s.device) {
+                this.unlisted = true;
+                var m = String.create();
+                let shown = shownBytes(name.view());
+                m.format($"a link leads from \"{shown}\" back to a folder around it: it is left out");
+                this.complain(m.view());
+                return Ok();
+            }
+        }
+        this.enterOne(path.view(), false)?;
+        let names = match (this.files.names(path.view())) {
+            Ok(n) => n,
+            Err(e) => {
+                this.missing("read the folder", if (name.length == 0) path.view() else name.view(), e);
+                Vector<RsyncName>.create()
+            }
+        };
+        this.walks.push(RsyncWalk { path: path, name: name, names: names, at: 0, device: s.device, inode: s.inode });
+        return Ok();
+    }
+
+    /// Reads the rules in the folders above one that is sent, for a `dir-merge` that says so.
+    fn enterAbove(borrow mut this, base: Slice<u8>) -> Result<void, RsyncStop> {
+        var to: usize = 0;
+        while (to < base.length && base.length > 1) {
+            this.enterOne(base[..to.max(1)], true)?;
+            to += 1;
+            while (to < base.length && base[to] != '/') { to += 1; }
+        }
+        return Ok();
+    }
+
+    /// Reads a folder's own rules. A file of them that cannot be read or understood ends the transfer: it may say what
+    /// must not be sent, and with `--delete` a wrong list loses files.
+    fn enterOne(borrow mut this, folder: Slice<u8>, above: bool) -> Result<void, RsyncStop> {
+        var texts = Vector<Vector<u8>?>.create();
+        for (name in this.rules.fileNames(above).view()) {
+            var text: Vector<u8>? = null;
+            match (name.asBorrow()) {
+                Some(n) => {
+                    let path = inFolder(folder, n.view());
+                    match (this.files.text(path.view(), 1024 * 1024)) {
+                        Ok(t) => { text = Some(t); }
+                        Err(IoError.NotFound) => {}
+                        Err(e) => {
+                            this.missing("read the filter rules in", path.view(), e);
+                            return Err(RsyncStop { status: RSYNC_BAD_IO });
+                        }
+                    }
+                }
+                null => {}
+            }
+            texts.push(text);
+        }
+        match (this.rules.enter(folder, texts.view())) {
+            Ok => { return Ok(); }
+            Err(why) => {
+                var m = String.create();
+                let name = shownBytes(folder);
+                m.format($"nothing is sent, because of the folder \"{name}\": {why}");
+                return Err(this.stop(1, m.view()));
+            }
+        }
+    }
+
+    /// Puts a file in the list. `top`: a folder that is sent as a whole.
+    fn add(borrow mut this, path: Slice<u8>, name: Slice<u8>, s: FileStatus, top: bool) {
+        if (name.length > LONGEST_NAME) {
+            this.missing("send", name, IoError.InvalidInput);
+            return;
+        }
+        var more = Vector<u8>.create();
+        var block = false;
+        let kind = match (s.kind) {
+            FileKind.File => RsyncKind.File,
+            FileKind.Directory => RsyncKind.Folder,
+            FileKind.SymbolicLink => RsyncKind.Link,
+            FileKind.CharacterDevice => RsyncKind.Device,
+            FileKind.BlockDevice => {
+                block = true;
+                RsyncKind.Device
+            }
+            FileKind.Socket => {
+                block = true;
+                RsyncKind.Special
+            }
+            _ => RsyncKind.Special,
+        };
+        if (kind == RsyncKind.Link && this.options.links) {
+            match (this.files.readLink(path)) {
+                Ok(t) => { more = t; }
+                Err(e) => {
+                    this.missing("read the link", name, e);
+                    return;
+                }
+            }
+            if (more.length == 0 || more.length > LONGEST_NAME) {
+                this.missing("read the link", name, IoError.InvalidInput);
+                return;
+            }
+        }
+        let device = kind == RsyncKind.Device;
+        let (major, minor) = this.files.deviceNumber(if (device) s.specialDevice else 0);
+        this.places.push(RsyncPlace {
+            root: this.root,
+            major: major,
+            minor: minor,
+            linked: this.options.hardLinks && kind != RsyncKind.Folder && s.links > 1,
+            device: s.device,
+            inode: s.inode,
+        });
+        this.list.put(name, more.view(), RsyncEntry {
+            at: 0,
+            length: 0,
+            moreAt: 0,
+            moreLength: 0,
+            kind: kind,
+            permissions: s.permissions,
+            size: s.size,
+            modified: s.modified.seconds,
+            user: s.user,
+            group: s.group,
+            top: top,
+            whole: false,
+            dropped: false,
+            place: this.places.length - 1,
+            block: block,
+        });
+    }
+
+    /// Something that was to be in the list is not: the client must delete nothing then.
+    fn missing(borrow mut this, what: StringView, name: Slice<u8>, e: IoError) {
+        this.unlisted = true;
+        this.failure(what, name, e);
+    }
+
+    fn passFolder(borrow mut this, name: Slice<u8>) {
+        var m = String.create();
+        let shown = shownBytes(name);
+        m.format($"skipping directory {shown}\n");
+        this.wire.message(RSYNC_INFO, m.view().bytes(), false);
+    }
+}

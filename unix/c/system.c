@@ -26,6 +26,8 @@ void ceessh_confine_ready(void);
 int32_t ceessh_confine(void);
 void ceessh_time_text(int64_t seconds, char *into);
 int32_t ceessh_set_open(const char *path, uint64_t device, uint64_t inode, uint32_t user, uint32_t group, int32_t mode);
+uint32_t ceessh_major(uint64_t number);
+uint32_t ceessh_minor(uint64_t number);
 
 /* link.cee and terminal.cee write these structs. */
 #if defined(__APPLE__)
@@ -74,6 +76,23 @@ int32_t ceessh_set_open(const char *path, uint64_t device, uint64_t inode, uint3
     }
     (void)close(fd);
     return result;
+}
+
+/* The two halves of a device file's number, as the system's own macros take it apart. */
+uint32_t ceessh_major(uint64_t number) {
+#if defined(__APPLE__)
+    return (uint32_t)(number >> 24) & 0xff;
+#else
+    return (uint32_t)((number >> 8) & 0xfff) | (uint32_t)((number >> 32) & ~(uint64_t)0xfff);
+#endif
+}
+
+uint32_t ceessh_minor(uint64_t number) {
+#if defined(__APPLE__)
+    return (uint32_t)number & 0xffffff;
+#else
+    return (uint32_t)(number & 0xff) | (uint32_t)((number >> 12) & ~(uint64_t)0xff);
+#endif
 }
 
 uint32_t ceessh_umask(uint32_t mask) { return umask((mode_t)mask); }

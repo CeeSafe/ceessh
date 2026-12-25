@@ -1,0 +1,955 @@
+// The sending side of rsync, protocol 29: what `rsync --server --sender` does for a download. It changes nothing here.
+// rsync_source.cee finds the files.
+
+enum RsyncSendStep {
+    Version,
+    Rules,
+    Find,
+    Digests,
+    List,
+    ListEnd,
+    Serve,
+    Goodbye,
+    Over(i32),
+}
+
+/// A file read for its digest, which goes in the list with `-c`.
+struct RsyncDigesting<F: RsyncFiles> {
+    file: F.Open;
+    at: u64;
+    digest: Md4;
+}
+
+/// What the client says of a file; with ITEM_TRANSFER it wants the bytes. It gets all of this back.
+struct RsyncWanted {
+    index: usize;
+    flags: u32;
+    basis: u8;
+    name: Vector<u8>;
+    sums: RsyncSums;
+    left: u32;
+}
+
+/// The blocks of the file that the client has.
+struct RsyncSums {
+    count: u32;
+    block: u32;
+    strong: u32;
+    /// The length of the last block, if it is shorter.
+    rest: u32;
+    weak: Vector<u32>;
+    digests: Vector<u8>;
+    /// The first block for each value of a few bits of the weak checksum, plus 1, and the next with the same.
+    heads: Vector<u32>;
+    next: Vector<u32>;
+}
+
+/// A file whose bytes go.
+struct RsyncSending<F: RsyncFiles> {
+    file: F.Open;
+    index: usize;
+    sums: RsyncSums;
+    size: u64;
+    /// How much has been read, which is also in the digest.
+    read: u64;
+    ended: bool;
+    digest: Md4;
+    /// The search is at `at`; what is before it goes from `from` as it is.
+    at: u64;
+    from: u64;
+    /// The weak checksum of the block at `at`, once `rolling`.
+    rolling: bool;
+    low: u32;
+    high: u32;
+    /// The block after the last that was found.
+    likely: u32;
+    /// The bytes that went into strong checksums for nothing.
+    wasted: u64;
+    /// It could not be read to its end.
+    bad: bool;
+    /// With `-z`: data has gone since the last block, and a run of blocks that has not been written.
+    deflated: bool;
+    run: u32?;
+    runEnd: u32;
+    last: u32;
+}
+
+/// Blocks longer than this are not looked for.
+const RSYNC_LONGEST_BLOCK: u32 = 1024 * 1024;
+const RSYNC_MOST_BLOCKS: u32 = 1 << 26;
+
+/// How many blocks with one weak checksum are compared at one place: a client could make them all the same.
+const RSYNC_MOST_ALIKE: u32 = 256;
+
+/// How far back compressed data may refer.
+const RSYNC_HISTORY: usize = 32 * 1024;
+
+/// The longest piece of compressed data.
+const RSYNC_PIECE: usize = 16383;
+
+public struct RsyncSender<F: RsyncFiles> {
+    files: F;
+    options: RsyncOptions;
+    seed: u32;
+    wire: RsyncWire;
+    complaint: String;
+    step: RsyncSendStep;
+    rules: RsyncRules;
+    ruled: usize;
+    list: RsyncList;
+    places: Vector<RsyncPlace>;
+    /// The folders that the names in the list begin after; and the one that is being read, with its disk.
+    roots: Vector<Vector<u8>>;
+    root: usize;
+    device: u64;
+    walks: Vector<RsyncWalk>;
+    next: usize;
+    digesting: RsyncDigesting<F>?;
+    users: Vector<u32>;
+    groups: Vector<u32>;
+    known: HashMap<u32, bool>;
+    knownGroups: HashMap<u32, bool>;
+    rounds: u32;
+    wanted: RsyncWanted?;
+    sending: RsyncSending<F>?;
+    /// A part of the file that is sent, from `dataAt` on.
+    data: Vector<u8>;
+    dataAt: u64;
+    dataLength: usize;
+    deflater: Deflater?;
+    packed: Vector<u8>;
+    /// The last bytes of the blocks since the last data, which the client's decoder has seen too.
+    history: Vector<u8>;
+    /// The list lacks something for an error; or for a file that went meanwhile.
+    unlisted: bool;
+    vanished: bool;
+    failed: bool;
+}
+
+impl<F: RsyncFiles> RsyncSide for RsyncSender<F> {
+    fn receive(borrow mut this, bytes: Slice<u8>) { this.wire.receive(bytes); }
+
+    fn hasRoom(borrow this) -> bool => this.wire.hasRoom();
+
+    fn replies(borrow mut this) -> Slice<u8> => this.wire.replies();
+
+    fn sent(borrow mut this, n: usize) { this.wire.sent(n); }
+
+    fn keepAlive(borrow mut this) {
+        let working = match (this.step) {
+            RsyncSendStep.Version | RsyncSendStep.Goodbye | RsyncSendStep.Over(_) => false,
+            _ => true,
+        };
+        if (working && this.wire.waiting() == 0) { this.wire.message(RSYNC_INFO, [], false); }
+    }
+
+    fn complained(borrow this) -> StringView => this.complaint.view();
+
+    fn turn(borrow mut this) -> RsyncTurn {
+        match (this.step) {
+            RsyncSendStep.Over(status) => { return RsyncTurn.Done(status); }
+            _ => {}
+        }
+        match (this.go()) {
+            Ok(more) => { return if (more) RsyncTurn.Busy else RsyncTurn.Waiting; }
+            Err(s) => {
+                this.wire.frame();
+                this.wire.tell();
+                this.step = RsyncSendStep.Over(s.status);
+                return RsyncTurn.Busy;
+            }
+        }
+    }
+
+    fn abandon(borrow mut this) {}
+}
+
+impl<F: RsyncFiles> RsyncSender<F> {
+    /// `seed` is any number; it goes into the checksums.
+    public fn create(files: F, options: RsyncOptions, seed: u32) -> RsyncSender<F> => RsyncSender {
+        files: files,
+        options: options,
+        seed: seed,
+        wire: RsyncWire.create(),
+        complaint: String.create(),
+        step: RsyncSendStep.Version,
+        rules: RsyncRules.create(false, true),
+        ruled: 0,
+        list: RsyncList.create(),
+        places: Vector<RsyncPlace>.create(),
+        roots: Vector<Vector<u8>>.create(),
+        root: 0,
+        device: 0,
+        walks: Vector<RsyncWalk>.create(),
+        next: 0,
+        digesting: null,
+        users: Vector<u32>.create(),
+        groups: Vector<u32>.create(),
+        known: HashMap<u32, bool>.create(),
+        knownGroups: HashMap<u32, bool>.create(),
+        rounds: 0,
+        wanted: null,
+        sending: null,
+        data: Vector<u8>.create(),
+        dataAt: 0,
+        dataLength: 0,
+        deflater: null,
+        packed: Vector<u8>.create(),
+        history: Vector<u8>.create(),
+        unlisted: false,
+        vanished: false,
+        failed: false,
+    };
+
+    fn complain(borrow mut this, text: StringView) {
+        this.failed = true;
+        var line = String.create();
+        line.format($"ceessh: {text}\n");
+        this.wire.message(RSYNC_ERROR, line.view().bytes(), false);
+    }
+
+    fn failure(borrow mut this, what: StringView, name: Slice<u8>, e: IoError) {
+        var text = String.create();
+        let shown = shownBytes(name);
+        let why = ioWords(e);
+        text.format($"cannot {what} \"{shown}\": {why}");
+        this.complain(text.view());
+    }
+
+    fn unreadable(borrow mut this, index: usize, e: IoError) {
+        let name = copyOf(this.list.name(index));
+        this.failure("read", name.view(), e);
+    }
+
+    fn stop(borrow mut this, status: i32, text: StringView) -> RsyncStop {
+        this.complain(text);
+        return RsyncStop { status: status };
+    }
+
+    fn broken(borrow mut this, text: StringView) -> RsyncStop {
+        var line = String.create();
+        line.format($"the client broke the protocol: {text}");
+        return this.stop(RSYNC_BAD_PROTOCOL, line.view());
+    }
+
+    fn status(borrow this) -> i32 => if (this.failed) RSYNC_PARTIAL else if (this.vanished) RSYNC_VANISHED else 0;
+
+    /// Whether there is more to do at once.
+    fn go(borrow mut this) -> Result<bool, RsyncStop> {
+        match (this.step) {
+            RsyncSendStep.Version => {
+                if (!this.wire.greet(this.seed, mut this.complaint)?) {
+                    return Ok(false);
+                }
+                this.step = RsyncSendStep.Rules;
+            }
+            RsyncSendStep.Rules => { return this.readRule(); }
+            RsyncSendStep.Find => {
+                if (!this.find()?) {
+                    this.list.arrange();
+                    this.list.dropSame();
+                    this.next = 0;
+                    this.step = if (this.options.checksum) RsyncSendStep.Digests else RsyncSendStep.List;
+                }
+            }
+            RsyncSendStep.Digests => { this.digestOn(); }
+            RsyncSendStep.List => { return Ok(this.writeList()); }
+            RsyncSendStep.ListEnd => {
+                this.wire.plain.push(0);
+                if (!this.options.numericIds) {
+                    if (this.options.owners) { this.writeNames(true); }
+                    if (this.options.groups) { this.writeNames(false); }
+                }
+                little(mut this.wire.plain, (if (this.unlisted) 1u32 else 0) | (if (this.vanished) 2u32 else 0));
+                // Neither side has more to say of nothing.
+                this.step =
+                    if (this.list.length() == 0) RsyncSendStep.Over(this.status()) else RsyncSendStep.Serve;
+            }
+            RsyncSendStep.Serve => { return this.serve(); }
+            RsyncSendStep.Goodbye => {
+                var r = RsyncReader.of(this.wire.input[this.wire.at..]);
+                let index = r.u32();
+                if (r.short) {
+                    return Ok(false);
+                }
+                if (index == 0xFFFFFFFF) {
+                    this.wire.at += 4;
+                    this.step = RsyncSendStep.Over(this.status());
+                    return Ok(true);
+                }
+                let flags = r.u16();
+                if (r.short) {
+                    return Ok(false);
+                }
+                if (index as usize != this.list.length() || flags != ITEM_NEW) {
+                    return Err(this.broken("it asks for more after its end"));
+                }
+                // A sign of life, which gets one back.
+                this.wire.at += r.at;
+                little(mut this.wire.plain, index);
+                this.shorter(flags);
+            }
+            RsyncSendStep.Over(_) => { return Ok(false); }
+        }
+        return Ok(true);
+    }
+
+    fn shorter(borrow mut this, value: u32) {
+        this.wire.plain.push(truncate<u8>(value));
+        this.wire.plain.push(truncate<u8>(value >> 8));
+    }
+
+    fn readRule(borrow mut this) -> Result<bool, RsyncStop> {
+        var r = RsyncReader.of(this.wire.input[this.wire.at..]);
+        let n = r.u32() as usize;
+        if (n > RSYNC_LONGEST_RULE) {
+            return Err(this.broken("a filter rule is too long"));
+        }
+        let text = copyOf(r.take(n));
+        if (r.short) {
+            return Ok(false);
+        }
+        this.wire.at += r.at;
+        if (n == 0) {
+            this.step = RsyncSendStep.Find;
+            return Ok(true);
+        }
+        this.ruled += n;
+        if (this.ruled > RSYNC_MOST_RULES) {
+            return Err(this.stop(1, "there are too many filter rules"));
+        }
+        match (this.rules.add(text.view())) {
+            Ok => { return Ok(true); }
+            Err(why) => {
+                var m = String.create();
+                let rule = shownBytes(text.view());
+                m.format($"{why}: {rule}");
+                return Err(this.stop(1, m.view()));
+            }
+        }
+    }
+
+    // The list.
+
+    fn pathOf(borrow this, i: usize) -> Vector<u8> {
+        let root = this.roots[this.places[this.list.entries[i].place].root].view();
+        let name = this.list.name(i);
+        return if (name.length == 0) copyOf(root) else inFolder(root, name);
+    }
+
+    /// Reads on in the files, one after the other, for the digests that `-c` compares.
+    fn digestOn(borrow mut this) {
+        if (this.digesting.isNull()) {
+            while (this.next < this.list.length() && this.list.entries[this.next].kind != RsyncKind.File) {
+                this.next += 1;
+            }
+            if (this.next == this.list.length()) {
+                this.next = 0;
+                this.step = RsyncSendStep.List;
+                return;
+            }
+            let path = this.pathOf(this.next);
+            match (this.files.open(path.view())) {
+                Ok(f) => { this.digesting = Some(RsyncDigesting { file: f, at: 0, digest: Md4.create() }); }
+                Err(_) => {
+                    // The client sees that this is not its file, asks for it, and is told then.
+                    let e = this.list.entries[this.next];
+                    this.setDigest(e, [0u8; 16][..]);
+                }
+            }
+            return;
+        }
+        this.data.resize(RSYNC_CHUNK.max(this.data.length), 0);
+        var d = replace(mut this.digesting, null)!;
+        let n = this.files.readAt(mut d.file, d.at, this.data.viewMut()).ok() ?? 0;
+        if (n > 0) {
+            d.digest.update(this.data[..n]);
+            d.at += n as u64;
+            this.digesting = Some(d);
+            return;
+        }
+        let e = this.list.entries[this.next];
+        this.setDigest(e, d.digest.finish()[..]);
+    }
+
+    fn setDigest(borrow mut this, entry: RsyncEntry, digest: Slice<u8>) {
+        var e = entry;
+        this.list.setMore(mut e, digest);
+        this.list.entries[this.next] = e;
+        this.next += 1;
+    }
+
+    /// Writes as much of the list as may wait to go.
+    fn writeList(borrow mut this) -> bool {
+        for (_ in 0..RSYNC_NAMES) {
+            if (this.next == this.list.length()) {
+                this.step = RsyncSendStep.ListEnd;
+                return true;
+            }
+            if (this.wire.waiting() >= RSYNC_ANSWERS) {
+                return false;
+            }
+            let e = this.list.entries[this.next];
+            this.list.write(this.next, this.options, this.places[e.place], mut this.wire.plain);
+            if (this.options.owners && this.known.get(e.user).isNull()) {
+                this.known.put(e.user, true);
+                this.users.push(e.user);
+            }
+            if (this.options.groups && this.knownGroups.get(e.group).isNull()) {
+                this.knownGroups.put(e.group, true);
+                this.groups.push(e.group);
+            }
+            this.next += 1;
+        }
+        return true;
+    }
+
+    /// The names of the users or the groups in the list. 0 ends them, and is root everywhere.
+    fn writeNames(borrow mut this, ofUsers: bool) {
+        for (id in (if (ofUsers) this.users.view() else this.groups.view())) {
+            let name = if (ofUsers) this.files.userName(id) else this.files.groupName(id);
+            if (id != 0 && name.length > 0 && name.length < 256) {
+                little(mut this.wire.plain, id);
+                this.wire.plain.push(truncate<u8>(name.length));
+                this.wire.plain.extend(name.view());
+            }
+        }
+        little(mut this.wire.plain, 0);
+    }
+
+    // The files.
+
+    fn serve(borrow mut this) -> Result<bool, RsyncStop> {
+        if (this.wire.waiting() >= RSYNC_ANSWERS) {
+            return Ok(false);
+        }
+        match (replace(mut this.sending, null)) {
+            Some(s) => {
+                var one = s;
+                if (!this.sendOn(mut one)) { this.sending = Some(one); }
+                return Ok(true);
+            }
+            null => {}
+        }
+        match (replace(mut this.wanted, null)) {
+            Some(w) => {
+                var one = w;
+                let more = this.readSums(mut one);
+                if (one.left > 0) {
+                    this.wanted = Some(one);
+                    return Ok(more);
+                }
+                this.begin(one);
+                return Ok(true);
+            }
+            null => {}
+        }
+        return this.readWanted();
+    }
+
+    /// Reads what the client wants next, but for the checksums of its blocks.
+    fn readWanted(borrow mut this) -> Result<bool, RsyncStop> {
+        var r = RsyncReader.of(this.wire.input[this.wire.at..]);
+        let index = r.u32();
+        if (r.short) {
+            return Ok(false);
+        }
+        if (index == 0xFFFFFFFF) {
+            this.wire.at += 4;
+            little(mut this.wire.plain, index);
+            this.rounds += 1;
+            if (this.rounds == 3) {
+                let received = this.wire.received;
+                let delivered = this.wire.delivered + this.wire.waiting() as u64;
+                var size: u64 = 0;
+                for (e in this.list.entries.view()) {
+                    if (e.kind == RsyncKind.File || e.kind == RsyncKind.Link) { size = size.wrappingAdd(e.size); }
+                }
+                // The last two are how long the list took, which is not measured.
+                for (n in [received, delivered, size, 0, 0]) { longer(mut this.wire.plain, n & 0x7FFFFFFFFFFFFFFF); }
+                this.step = RsyncSendStep.Goodbye;
+            }
+            return Ok(true);
+        }
+        let flags = r.u16();
+        if (index as usize == this.list.length() && flags == ITEM_NEW && !r.short) {
+            // A sign of life.
+            this.wire.at += r.at;
+            return Ok(true);
+        }
+        if (index as usize >= this.list.length()) {
+            return if (r.short) Ok(false) else Err(this.broken("it asks for a file that is not in the list"));
+        }
+        let basis = if ((flags & ITEM_BASIS) != 0) r.byte() else 0;
+        var name = Vector<u8>.create();
+        if ((flags & ITEM_NAME) != 0) {
+            var n = r.byte() as usize;
+            if (n >= 0x80) { n = ((n & 0x7F) << 8) | r.byte() as usize; }
+            name = copyOf(r.take(n));
+        }
+        var w = RsyncWanted {
+            index: index as usize,
+            flags: flags,
+            basis: basis,
+            name: name,
+            sums: RsyncSums {
+                count: 0,
+                block: 0,
+                strong: 0,
+                rest: 0,
+                weak: Vector<u32>.create(),
+                digests: Vector<u8>.create(),
+                heads: Vector<u32>.create(),
+                next: Vector<u32>.create(),
+            },
+            left: 0,
+        };
+        let transfer = (flags & ITEM_TRANSFER) != 0;
+        if (transfer && !this.options.dryRun) {
+            w.sums.count = r.u32();
+            w.sums.block = r.u32();
+            w.sums.strong = r.u32();
+            w.sums.rest = r.u32();
+        }
+        if (r.short) {
+            return Ok(false);
+        }
+        this.wire.at += r.at;
+        if (transfer && this.list.entries[index as usize].kind != RsyncKind.File) {
+            return Err(this.broken("it asks for the bytes of what is not a file"));
+        }
+        if (!transfer || this.options.dryRun) {
+            // Only told, for the client's own listing.
+            this.tellBack(w);
+            return Ok(true);
+        }
+        let s = borrow w.sums;
+        if (s.count > RSYNC_MOST_BLOCKS || s.strong > 16 || (s.count > 0 &&
+            (s.block == 0 || s.strong < 2 || s.rest >= s.block || s.block > 1 << 29))) {
+            return Err(this.broken("the blocks of its file are of no possible size"));
+        }
+        w.left = s.count;
+        this.wanted = Some(w);
+        return Ok(true);
+    }
+
+    fn tellBack(borrow mut this, w: borrow RsyncWanted) {
+        little(mut this.wire.plain, truncate<u32>(w.index));
+        this.shorter(w.flags);
+        if ((w.flags & ITEM_BASIS) != 0) { this.wire.plain.push(w.basis); }
+        if ((w.flags & ITEM_NAME) != 0) {
+            let n = w.name.length;
+            if (n >= 0x80) { this.wire.plain.push(truncate<u8>(0x80 | (n >> 8))); }
+            this.wire.plain.push(truncate<u8>(n));
+            this.wire.plain.extend(w.name.view());
+        }
+    }
+
+    /// Reads the checksums that have come; false when more have to.
+    fn readSums(borrow mut this, w: borrow mut RsyncWanted) -> bool {
+        let strong = w.sums.strong as usize;
+        let here = this.wire.input[this.wire.at..];
+        let n = (here.length / (4 + strong)).min(w.left as usize);
+        for (i in 0..n) {
+            let one = here[i * (4 + strong)..(i + 1) * (4 + strong)];
+            w.sums.weak.push(one.readLE<u32>(0));
+            w.sums.digests.extend(one[4..]);
+        }
+        w.left -= truncate<u32>(n);
+        this.wire.at += n * (4 + strong);
+        return n > 0;
+    }
+
+    /// Answers a request with the file it is for.
+    fn begin(borrow mut this, w: RsyncWanted) {
+        let path = this.pathOf(w.index);
+        let file = match (this.files.open(path.view())) {
+            Ok(f) => f,
+            Err(e) => {
+                // The client goes on without it.
+                this.unreadable(w.index, e);
+                return;
+            }
+        };
+        let size = match (this.files.statusOf(file)) {
+            Ok(s) => s.size,
+            Err(e) => {
+                this.unreadable(w.index, e);
+                return;
+            }
+        };
+        this.tellBack(w);
+        var sums = w.sums;
+        for (n in [sums.count, sums.block, sums.strong, sums.rest]) { little(mut this.wire.plain, n); }
+        if (sums.block > RSYNC_LONGEST_BLOCK) { sums.count = 0; }
+        sums.sort();
+        var digest = Md4.create();
+        var seed = [0u8; 4];
+        seed[..].writeLE(0, this.seed);
+        digest.update(seed[..]);
+        this.dataAt = 0;
+        this.dataLength = 0;
+        this.history.clear();
+        this.sending = Some(RsyncSending {
+            file: file,
+            index: w.index,
+            sums: sums,
+            size: size,
+            read: 0,
+            ended: size == 0,
+            digest: digest,
+            at: 0,
+            from: 0,
+            rolling: false,
+            low: 0,
+            high: 0,
+            likely: 0,
+            wasted: 0,
+            bad: false,
+            deflated: false,
+            run: null,
+            runEnd: 0,
+            last: 0,
+        });
+    }
+
+    /// Does one piece of a file; true when it is done.
+    fn sendOn(borrow mut this, s: borrow mut RsyncSending<F>) -> bool {
+        let block = if (s.sums.count > 0) s.sums.block as usize else 0;
+        let ahead = this.dataLength - truncate<usize>(s.at - this.dataAt);
+        if (!s.ended && ahead <= block) {
+            this.literal(mut s, s.at);
+            this.readOn(mut s, block);
+        }
+        let end = this.dataAt + this.dataLength as u64;
+        if (block > 0) {
+            if (this.search(mut s)) {
+                return false;
+            }
+            if (!s.ended) {
+                return false;
+            }
+            this.searchEnd(mut s, end);
+        }
+        this.literal(mut s, end);
+        s.at = end;
+        if (!s.ended) {
+            return false;
+        }
+        this.endRun(mut s);
+        this.endData(mut s);
+        if (this.options.compress) {
+            this.wire.plain.push(0);
+            // The next file begins anew.
+            match (this.deflater.asBorrowMut()) {
+                Some(d) => {
+                    this.packed.clear();
+                    d.finish(mut this.packed);
+                }
+                null => {}
+            }
+        } else {
+            little(mut this.wire.plain, 0);
+        }
+        var digest = s.digest.finish();
+        // So that the client sees it, and asks once more.
+        if (s.bad) { digest = [0u8; 16]; }
+        this.wire.plain.extend(digest[..]);
+        return true;
+    }
+
+    /// Fills `data` from the file, beginning at `s.at`.
+    fn readOn(borrow mut this, s: borrow mut RsyncSending<F>, block: usize) {
+        let from = truncate<usize>(s.at - this.dataAt);
+        let left = this.dataLength - from;
+        this.data.copyWithin(from, 0, left);
+        this.dataAt = s.at;
+        this.dataLength = left;
+        let room = block + RSYNC_CHUNK;
+        if (this.data.length < room) { this.data.resize(room, 0); }
+        while (this.dataLength < room && !s.ended) {
+            let most = saturatingTruncate<usize>(s.size - s.read).min(room - this.dataLength);
+            let to = this.dataLength + most;
+            match (this.files.readAt(mut s.file, s.read, mut this.data[this.dataLength..to])) {
+                Ok(n) => {
+                    s.digest.update(this.data[this.dataLength..this.dataLength + n]);
+                    this.dataLength += n;
+                    s.read += n as u64;
+                    // A file that has become shorter ends where it does now; what has been added to one is left for later.
+                    s.ended = n == 0 || s.read == s.size;
+                }
+                Err(e) => {
+                    this.unreadable(s.index, e);
+                    s.bad = true;
+                    s.ended = true;
+                }
+            }
+        }
+    }
+
+    /// Looks for a block of the client's in `data`, at every place from `s.at` on. True when it found one, or has to go on
+    /// later; false when what is left is no longer than a block.
+    fn search(borrow mut this, s: borrow mut RsyncSending<F>) -> bool {
+        let block = s.sums.block as usize;
+        let data = this.data[..this.dataLength];
+        var i = truncate<usize>(s.at - this.dataAt);
+        let stop = i + RSYNC_CHUNK;
+        var found: u32? = null;
+        var low = s.low;
+        var high = s.high;
+        var rolling = s.rolling;
+        while (i + block <= data.length && i < stop) {
+            if (!rolling) {
+                let sum = weakSum(data[i..i + block]);
+                low = sum & 0xFFFF;
+                high = sum >> 16;
+                rolling = true;
+            }
+            let weak = (low & 0xFFFF) | (high << 16);
+            if (s.sums.heads[s.sums.slot(weak)] != 0) {
+                found = s.look(weak, data[i..i + block], this.dataAt + i as u64, this.seed, this.options.inPlace);
+                if (found.isSome() || s.isWasteful()) {
+                    break;
+                }
+            }
+            if (i + block == data.length) {
+                break;
+            }
+            let old = signed(data[i]);
+            low = low.wrappingSub(old).wrappingAdd(signed(data[i + block]));
+            high = high.wrappingSub(old.wrappingMul(s.sums.block)).wrappingAdd(low);
+            i += 1;
+        }
+        s.low = low;
+        s.high = high;
+        s.rolling = rolling;
+        s.at = this.dataAt + i as u64;
+        if (s.isWasteful()) { s.sums.count = 0; }
+        match (found) {
+            Some(k) => {
+                this.literal(mut s, s.at);
+                this.take(mut s, k, block);
+                return true;
+            }
+            null => {}
+        }
+        let left = data.length - i;
+        if (s.at - s.from >= RSYNC_CHUNK as u64) { this.literal(mut s, s.at); }
+        return left > block || (left == block && !s.ended && s.at > this.dataAt);
+    }
+
+    /// The client's last block may be shorter: it can only be at the end.
+    fn searchEnd(borrow mut this, s: borrow mut RsyncSending<F>, end: u64) {
+        let rest = s.sums.rest as usize;
+        if (rest == 0 || s.sums.count == 0 || end - s.at < rest as u64) {
+            return;
+        }
+        let k = s.sums.count - 1;
+        let place = end - rest as u64;
+        let bytes = this.data[this.dataLength - rest..this.dataLength];
+        if (weakSum(bytes) != s.sums.weak[k as usize] || !s.sums.isStrong(k, strongSum(bytes, this.seed)[..]) ||
+            (this.options.inPlace && (k as u64) * (s.sums.block as u64) < place)) {
+            return;
+        }
+        this.literal(mut s, place);
+        this.take(mut s, k, rest);
+    }
+
+    /// Sends the bytes from `s.from` to `to` as they are.
+    fn literal(borrow mut this, s: borrow mut RsyncSending<F>, to: u64) {
+        while (s.from < to) {
+            let from = truncate<usize>(s.from - this.dataAt);
+            let n = saturatingTruncate<usize>(to - s.from).min(RSYNC_HISTORY);
+            s.from += n as u64;
+            if (!this.options.compress) {
+                little(mut this.wire.plain, truncate<u32>(n));
+                this.wire.plain.extend(this.data[from..from + n]);
+                continue;
+            }
+            this.endRun(mut s);
+            if (this.deflater.isNull()) {
+                this.deflater = Some(Deflater.create(DeflateFormat.Raw, this.options.level)!);
+            }
+            let d = this.deflater.asBorrowMut()!;
+            this.packed.clear();
+            if (this.history.length > 0) {
+                // The client's decoder has the blocks in its window: this encoder gets them too, and what it makes of them
+                // is dropped. It ends on a whole byte, before and after.
+                let last = this.history.length - this.history.length.min(RSYNC_HISTORY);
+                d.update(this.history[last..], mut this.packed);
+                d.flush(mut this.packed);
+                this.packed.clear();
+                this.history.clear();
+            }
+            d.update(this.data[from..from + n], mut this.packed);
+            s.deflated = true;
+            this.sendPacked(0);
+        }
+    }
+
+    /// Sends what the encoder has made, but for its last `kept` bytes.
+    fn sendPacked(borrow mut this, kept: usize) {
+        let all = this.packed.length - kept;
+        var from: usize = 0;
+        while (from < all) {
+            let n = (all - from).min(RSYNC_PIECE);
+            this.wire.plain.push(truncate<u8>(0x40 | (n >> 8)));
+            this.wire.plain.push(truncate<u8>(n));
+            this.wire.plain.extend(this.packed[from..from + n]);
+            from += n;
+        }
+        this.packed.clear();
+    }
+
+    /// Ends the compressed data before a block, or before the end. Its last four bytes are always the same, and left out.
+    fn endData(borrow mut this, s: borrow mut RsyncSending<F>) {
+        if (!s.deflated) {
+            return;
+        }
+        s.deflated = false;
+        this.packed.clear();
+        this.deflater.asBorrowMut()!.flush(mut this.packed);
+        this.sendPacked(4);
+    }
+
+    /// Tells the client to take its block `k`, which is the `length` bytes at `s.from`.
+    fn take(borrow mut this, s: borrow mut RsyncSending<F>, k: u32, length: usize) {
+        let from = truncate<usize>(s.from - this.dataAt);
+        s.from += length as u64;
+        s.at = s.from;
+        s.rolling = false;
+        s.likely = k + 1;
+        if (!this.options.compress) {
+            little(mut this.wire.plain, 0xFFFFFFFF - k);
+            return;
+        }
+        if (this.history.length + length > 4 * RSYNC_HISTORY) {
+            let last = this.history.length - this.history.length.min(RSYNC_HISTORY);
+            let left = this.history.length - last;
+            this.history.copyWithin(last, 0, left);
+            this.history.truncate(left);
+        }
+        // A decoder of this protocol is shown a long block in pieces that all begin where the block does. That was a mistake
+        // once, and now it is the protocol.
+        var left = length;
+        while (left > 0) {
+            let piece = left.min(0xFFFF);
+            this.history.extend(this.data[from..from + piece]);
+            left -= piece;
+        }
+        match (s.run) {
+            Some(first) => {
+                if (k == s.runEnd + 1 && k - first < 0xFFFF) {
+                    s.runEnd = k;
+                    return;
+                }
+            }
+            null => {}
+        }
+        this.endRun(mut s);
+        this.endData(mut s);
+        s.run = Some(k);
+        s.runEnd = k;
+    }
+
+    /// Writes the blocks in a row that `take` has gathered.
+    fn endRun(borrow mut this, s: borrow mut RsyncSending<F>) {
+        let first = s.run ?? { return; };
+        s.run = null;
+        let more = s.runEnd - first;
+        let near = first >= s.last && first - s.last < 64;
+        if (near) {
+            this.wire.plain.push(truncate<u8>((if (more > 0) 0xC0u32 else 0x80) | (first - s.last)));
+        } else {
+            this.wire.plain.push(if (more > 0) 0x21 else 0x20);
+            little(mut this.wire.plain, first);
+        }
+        if (more > 0) { this.shorter(more); }
+        s.last = s.runEnd;
+    }
+}
+
+impl RsyncSums {
+    /// Makes the table of the weak checksums. The last block is not in it if it is shorter.
+    fn sort(borrow mut this) {
+        if (this.count == 0) {
+            return;
+        }
+        var slots: usize = 1024;
+        while (slots < this.count as usize && slots < 1 << 22) { slots = slots * 2; }
+        this.heads.resize(slots, 0);
+        this.next.resize(this.count as usize, 0);
+        // From the last to the first, so that the first is found first.
+        var k = this.count - (if (this.rest > 0) 1u32 else 0);
+        while (k > 0) {
+            let slot = this.slot(this.weak[k as usize - 1]);
+            this.next[k as usize - 1] = this.heads[slot];
+            this.heads[slot] = k;
+            k -= 1;
+        }
+    }
+
+    fn slot(borrow this, weak: u32) -> usize => ((weak ^ (weak >> 15)) as usize) & (this.heads.length - 1);
+
+    fn isStrong(borrow this, k: u32, digest: Slice<u8>) -> bool {
+        let n = this.strong as usize;
+        return this.digests[k as usize * n..(k as usize + 1) * n] == digest[..n];
+    }
+}
+
+impl<F: RsyncFiles> RsyncSending<F> {
+    /// Whether the search has done too much work for nothing: a client can choose its blocks so. The rest goes as it is.
+    fn isWasteful(borrow this) -> bool => this.wasted > 64 * 1024 * 1024 + 2 * this.size;
+
+    /// The client's block that has these bytes; the one after the last if it does, since most are in a row.
+    fn look(
+        borrow mut this,
+        weak: u32,
+        bytes: Slice<u8>,
+        at: u64,
+        seed: u32,
+        inPlace: bool,
+    ) -> u32? {
+        var digest: [u8; 16]? = null;
+        let whole = this.sums.count - (if (this.sums.rest > 0) 1u32 else 0);
+        var k = this.likely;
+        var next = this.sums.heads[this.sums.slot(weak)];
+        var tries: u32 = 0;
+        if (k >= whole) {
+            if (next == 0) {
+                return null;
+            }
+            k = next - 1;
+            next = this.sums.next[k as usize];
+        }
+        loop {
+            // With --inplace the client has written over what comes before this place in its file.
+            if (this.sums.weak[k as usize] == weak && !(inPlace && (k as u64) * (this.sums.block as u64) < at)) {
+                let d = digest ?? strongSum(bytes, seed);
+                digest = Some(d);
+                if (this.sums.isStrong(k, d[..])) {
+                    return Some(k);
+                }
+            }
+            tries += 1;
+            if (next == 0 || tries > RSYNC_MOST_ALIKE) {
+                break;
+            }
+            k = next - 1;
+            next = this.sums.next[k as usize];
+        }
+        if (digest.isSome()) { this.wasted += bytes.length as u64; }
+        return null;
+    }
+}
+
+fn signed(c: u8) -> u32 => if (c < 128) c as u32 else (c as u32).wrappingSub(256);
+
+fn strongSum(bytes: Slice<u8>, seed: u32) -> [u8; 16] {
+    var last = [0u8; 4];
+    last[..].writeLE(0, seed);
+    var d = Md4.create();
+    d.update(bytes);
+    d.update(last[..]);
+    return d.finish();
+}

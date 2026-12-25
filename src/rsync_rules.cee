@@ -1,9 +1,9 @@
-// rsync's filter rules (its manual, "FILTER RULES"), as the receiving side needs them: which files here `--delete` leaves
-// alone. Rules come from the client, and from files in the folders themselves (`dir-merge`, `-F`). A rule that is not
+// rsync's filter rules (its manual, "FILTER RULES"). For the receiving side: which files here `--delete` leaves alone. For
+// the sending side: which files here are not sent. Rules come from the client, and from files in the folders themselves (`dir-merge`, `-F`). A rule that is not
 // understood is an error, since leaving it out could delete what it protects.
 
 struct RsyncRule {
-    /// Such a file may go (`include`, `risk`), or stays (`exclude`, `protect`).
+    /// Such a file may go (`include`, `risk`), or stays (`exclude`, `protect`); is sent (`show`), or not (`hide`).
     include: bool;
     pattern: Vector<u8>;
     /// The pattern begins at the folder the rule is for.
@@ -69,11 +69,14 @@ public struct RsyncRules {
     folders: Vector<RsyncFolderRules>;
     /// `--delete-excluded`: only rules that name the receiving side protect.
     deleteExcluded: bool;
+    /// This side sends.
+    sending: bool;
 
-    public fn create(deleteExcluded: bool) -> RsyncRules => RsyncRules {
+    public fn create(deleteExcluded: bool, sending: bool) -> RsyncRules => RsyncRules {
         items: Vector<RsyncRuleItem>.create(),
         folders: Vector<RsyncFolderRules>.create(),
         deleteExcluded: deleteExcluded,
+        sending: sending,
     };
 
     /// Takes one rule as the client sends it: a letter with its modifiers, a blank, and the pattern.
@@ -101,7 +104,7 @@ public struct RsyncRules {
                 }
             }
             // With --delete-excluded too: it may have rules that name this side.
-            if (m.receiver || !m.sender) {
+            if (if (this.sending) m.sender || !m.receiver else m.receiver || !m.sender) {
                 this.items.push(RsyncRuleItem.Merge(RsyncMerge {
                     name: copyOf(name),
                     inherited: !m.alone,
@@ -115,7 +118,7 @@ public struct RsyncRules {
             }
             return Ok();
         }
-        match (this.parsed(text, false)?) {
+        match (this.parsed(text, false, false)?) {
             Some(r) => { this.items.push(RsyncRuleItem.Rule(r)); }
             null => {}
         }
@@ -123,10 +126,11 @@ public struct RsyncRules {
     }
 
     fn concerns(borrow this, m: borrow RsyncModifiers) -> bool =>
-        m.receiver || (!m.sender && !this.deleteExcluded);
+        if (this.sending) m.sender || !m.receiver else m.receiver || (!m.sender && !this.deleteExcluded);
 
-    /// A rule but for `dir-merge`; null for one that says nothing here. `receiver`: it is from a file for this side.
-    fn parsed(borrow this, text: Slice<u8>, receiver: bool) -> Result<RsyncRule?, String> {
+    /// A rule but for `dir-merge`; null for one that says nothing here. `sender` and `receiver`: it is from
+    /// a file for that side.
+    fn parsed(borrow this, text: Slice<u8>, sender: bool, receiver: bool) -> Result<RsyncRule?, String> {
         let blank = blankIn(text) ?? { return Err(wrongRule()); };
         let head = text[..blank];
         var kind: u8 = 0;
@@ -150,12 +154,18 @@ public struct RsyncRules {
         if (m.include.isSome() || m.itself || m.alone || m.words || blank + 1 == text.length) {
             return Err(wrongRule());
         }
-        if (receiver && !m.sender) { m.receiver = true; }
+        if (!m.sender && !m.receiver) {
+            m.sender = sender;
+            m.receiver = receiver;
+        }
         if (kind == 'H' || kind == 'S') {
             m.sender = true;
             m.receiver = false;
         }
-        if (kind == 'P' || kind == 'R') { m.receiver = true; }
+        if (kind == 'P' || kind == 'R') {
+            m.receiver = true;
+            m.sender = false;
+        }
         return Ok(this.ruleOf(kind == '+' || kind == 'S' || kind == 'R', m, text[blank + 1..]));
     }
 
@@ -255,11 +265,12 @@ public struct RsyncRules {
             match (m.include) {
                 Some(include) => {
                     var plain = modifiersOf(line[..0])?;
+                    plain.sender = m.sender;
                     plain.receiver = m.receiver;
                     made = this.ruleOf(include, plain, line);
                 }
                 null => {
-                    match (this.parsed(line, m.receiver)) {
+                    match (this.parsed(line, m.sender, m.receiver)) {
                         Ok(r) => { made = r; }
                         Err(_) => {
                             var e = String.create();
@@ -282,8 +293,8 @@ public struct RsyncRules {
         return Ok(cleared);
     }
 
-    /// Whether `path`, in the folder entered last, stays when the client has no such file. `root` is the target's length
-    /// in it; `perishing`: the folder itself goes.
+    /// Whether `path`, in the folder entered last, stays when the client has no such file; or, for the sending side, is not
+    /// sent. `root` is the length of the target, or of what the names begin after; `perishing`: the folder itself goes.
     public fn keeps(borrow this, path: Slice<u8>, root: usize, folder: bool, perishing: bool) -> bool {
         var k: usize = 0;
         for (item in this.items.view()) {
@@ -357,7 +368,7 @@ fn modifiersOf(letters: Slice<u8>) -> Result<RsyncModifiers, String> {
             'e' => { m.itself = true; }
             'n' => { m.alone = true; }
             'w' => { m.words = true; }
-            'C' => { return Err(String.from("-C with --delete is not supported")); }
+            'C' => { return Err(String.from("-C is not supported")); }
             _ => { return Err(wrongRule()); }
         }
     }
