@@ -26,6 +26,8 @@ need no rsync on the server:
   186 MB of text took 1.0 s and not 4.7 s.
 - **After a small change in a file of 200 MB,** 28 to 142 KB cross the line, either way.
 
+- **Linux needs kernel 5.6 or later.** On an older one, such as Ubuntu 20.04's or RHEL 8's, rsync reports errors and copies
+  nothing.
 - **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
   `git-shell` as its shell, and a key or password to log in with, can copy both ways once this line is there. A `Match`
   block with `ForceCommand` prevents it.
@@ -79,7 +81,8 @@ In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, bec
 - **Speed**, to a laptop 460 ms away: 100 files of 4 KB up in 4.4 s, with `scp -r` 198 s; down in 6.2 s, with `scp -r`
   206 s. 8 MB went up in 8.0 s, and after a change of 4 KB in 2.9 s.
 
-`tools/rsync_windows_check.py` tests it from a Mac or Linux with a Windows computer that it can reach by SSH.
+`tools/rsync_windows_check.py` tests it from a Mac or Linux with a Windows computer that it can reach by SSH; with
+`--account`, as a user there who is no administrator.
 
 ## In short
 

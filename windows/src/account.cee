@@ -102,6 +102,7 @@ struct Profile {
 struct Account {
     name: String;
     sid: String;
+    /// Empty for one that has never signed in here: Windows makes the folder then, or in `loadProfile`.
     home: String;
     administrator: bool;
     /// The user is the one this program runs as, so nothing needs a token.
@@ -120,17 +121,9 @@ struct Account {
         return Account.of(name, token, false);
     }
 
-    /// Safety: the buffers' sizes are given, in UTF-16 units.
     fn of(name: StringView, token: Owned, same: bool) -> Account? {
         let sid = tokenUser(token) ?? { return null; };
-        var room = Vector<u16>.create();
-        room.resize(1024, 0);
-        var count: CULong = 1024;
-        let at = room.viewMut().ptr;
-        if (unsafe { GetUserProfileDirectoryW(token.h, at, borrow mut count as *mut CULong) } == 0) {
-            return null;
-        }
-        let home = textOf(room.view());
+        let home = homeOf(token) ?? String.create();
         let administrator = isAdministrator(token);
         return Account {
             name: String.from(name),
@@ -143,15 +136,21 @@ struct Account {
         };
     }
 
-    /// `%h`, `%u`, `%U` and `%%` in a path, which is under the home directory unless it is absolute.
+    /// `%h`, `%u`, `%U` and `%%` in a path, which is under the home directory unless it is absolute. Null for one under a
+    /// home that is not there: it would be at the top of the drive, where others can put a file.
     fn expand(borrow this, pattern: StringView) -> String? {
-        let path = expandTokens(expandData(pattern).view(), [
+        let tokens = [
             Token { letter: 'h', value: this.home.view() },
             Token { letter: 'u', value: this.name.view() },
             Token { letter: 'U', value: this.sid.view() },
-        ][..]) ?? { return null; };
+        ];
+        let first: usize = if (this.home.length == 0) 1 else 0;
+        let path = expandTokens(expandData(pattern).view(), tokens[first..]) ?? { return null; };
         if (isWhole(path.view())) {
             return path;
+        }
+        if (this.home.length == 0) {
+            return null;
         }
         var out = this.home.clone();
         out.append("\\");
@@ -177,7 +176,8 @@ struct Account {
         return text;
     }
 
-    /// Loads the user's registry, which their programs expect. Without it they still run.
+    /// Loads the user's registry, which their programs expect. Without it they still run. At a user's first login this
+    /// makes their home.
     /// Safety: `PROFILEINFOW`'s 56 bytes, with its size and the name first; the name lives through the call.
     fn loadProfile(borrow mut this) {
         if (this.same || !this.profile.handle.isNull()) {
@@ -196,8 +196,31 @@ struct Account {
         };
         if (unsafe { LoadUserProfileW(this.token.h, borrow mut info as *mut ProfileInfo as *mut PROFILEINFOW) } != 0) {
             this.profile.handle = info.profile;
+        } else {
+            let why = lastError();
+            var line = String.create();
+            line.format($"no profile for {this.name}: error {why}");
+            logLine(line.view());
+        }
+        match (homeOf(this.token)) {
+            Some(home) => { this.home = home; }
+            // Programs have to begin somewhere.
+            null => { if (this.home.length == 0) { this.home = expandData("__PROGRAMDATA__"); } }
         }
     }
+}
+
+/// Where a user's own files are; null if there is no such folder yet.
+/// Safety: the buffer's size is given, in UTF-16 units.
+fn homeOf(token: borrow Owned) -> String? {
+    var room = Vector<u16>.create();
+    room.resize(1024, 0);
+    var count: CULong = 1024;
+    let at = room.viewMut().ptr;
+    if (unsafe { GetUserProfileDirectoryW(token.h, at, borrow mut count as *mut CULong) } == 0) {
+        return null;
+    }
+    return Some(textOf(room.view()));
 }
 
 /// `PROFILEINFOW`.
