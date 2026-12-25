@@ -338,15 +338,10 @@ impl<F: RsyncFiles> RsyncSender<F> {
     fn isLeftOut(borrow this, path: Slice<u8>) -> bool =>
         this.walks.length > 0 && this.rules.keeps(path, this.roots[this.root].length, false, false);
 
-    /// A file has been deleted here since it was seen. But if the topmost folder is gone too, or is another one, its disk has
-    /// been taken away, and the client must not delete its copy.
+    /// A file has been deleted here since it was seen. But if that is while its folder is read, and the topmost folder is gone
+    /// too, or is another one, its disk has been taken away, and the client must not delete its copy.
     fn gone(borrow mut this, name: Slice<u8>) {
-        let top = borrow this.walks[0];
-        let there = match (this.files.follow(top.path.view())) {
-            Ok(s) => s.inode == top.inode && s.device == top.device,
-            Err(_) => false,
-        };
-        if (!there) {
+        if (this.walks.length > 0 && !this.isThere(this.walks[0])) {
             this.missing("look at", name, IoError.NotFound);
             return;
         }
@@ -356,6 +351,11 @@ impl<F: RsyncFiles> RsyncSender<F> {
         m.format($"file has vanished: \"{shown}\"\n");
         this.wire.message(RSYNC_INFO, m.view().bytes(), false);
     }
+
+    fn isThere(borrow this, w: borrow RsyncWalk) -> bool => match (this.files.follow(w.path.view())) {
+        Ok(s) => s.inode == w.inode && s.device == w.device,
+        Err(_) => false,
+    };
 
     /// Begins to read a folder.
     fn open(borrow mut this, path: Vector<u8>, name: Vector<u8>, s: FileStatus) -> Result<void, RsyncStop> {
