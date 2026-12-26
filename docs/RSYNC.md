@@ -29,9 +29,10 @@ need no rsync on the server:
 - **Linux needs kernel 5.6 or later.** On an older one, such as Ubuntu 20.04's or RHEL 8's, rsync reports errors and copies
   nothing.
 - **On CosmoOS it does not work yet** (tried with 0.1.5). An upload to a new folder stops with an error, and a download
-  finds nothing. CeeSafe's library opens folders with `openat2`, and is built without that where there is no
-  `linux/openat2.h`, as there. It then opens them in a way in which they cannot be listed. A test build that opened them
-  for reading copied both ways, so what is missing is a CeeSafe with that mended.
+  finds nothing. There is no `linux/openat2.h` there, so CeeSafe's library opens the folders of a path one by one, with
+  `O_PATH`. Two things are in the way:
+  - CosmoOS refuses every `open` with `O_PATH`.
+  - Before ceesafec 0.95.124 the library also tries to list a folder that it has opened so, which Linux refuses too.
 - **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
   `git-shell` as its shell, and a key or password to log in with, can copy both ways once this line is there. A `Match`
   block with `ForceCommand` prevents it.
