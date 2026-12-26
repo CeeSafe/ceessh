@@ -70,6 +70,9 @@ In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, bec
 
 - **Paths:** `pc:/C:/Users/me/x`, `pc:C:/Users/me/x`, `pc:x` and `pc:~/x` from the user's own folder. `pc:'C:\x'` works for
   uploads from rsync 3.2.4 and later; write `/`. What is on another computer (`\\server\share`) is not reached.
+- **Windows 10** needs a ceessh later than 0.1.6: up to that one every copy ends with "a part of its path is a link". To
+  the call that follows no links, Windows 10 counts the letter of the drive as one, and Windows 11 does not. Now the top
+  of the drive is opened first and the rest is named from there. Tried on Windows 10 22H2.
 - **Permissions and owners** of Unix do not exist there. Only the read-only mark is kept: a file arrives as 0644 or 0444, a
   folder as 0755. When you download with `-a` to Unix and want the usual permissions, add `--no-perms`.
 - **Who may open a file** stays as it was when the file is replaced, so a key that only you may read stays so. A new file

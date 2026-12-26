@@ -124,6 +124,15 @@ fn stopped() -> IoError {
     };
 }
 
+/// How many units of `\??\C:\name` name the top of the drive: 7, or 0 for a path that is not of a drive.
+fn driveUnits(path: borrow Wide) -> usize {
+    let u = path.units.view();
+    // `\`, `?` and `:`; the last unit is the zero that ends the text.
+    let drive =
+        u.length >= 8 && u[0] == 0x5C && u[1] == 0x3F && u[2] == 0x3F && u[3] == 0x5C && u[5] == 0x3A && u[6] == 0x5C;
+    return if (drive) 7 else 0;
+}
+
 /// The text of a path for the system.
 fn wideOf(path: borrow String) -> Result<Wide, IoError> {
     let w = Wide.of(path.view());
@@ -243,9 +252,23 @@ impl RsyncDisk {
         }
         let call =
             this.opener as extern "C" fn(*mut *mut void, u32, *ObjectAttributes, *mut IoStatus, *mut void, u32, u32, u32, u32, *mut void, u32,) -> i32;
-        let bytes = truncate<u16>((path.units.length - 1) * 2);
-        let name = SystemText { length: bytes, room: bytes, units: path.ptr() };
         let none = 0 as *mut void;
+        // On Windows 10 the letter of a drive is itself a link to this call: with DONT_REPARSE, `\??\C:\x` ends as
+        // "a link on the way" for every x. Windows 11 lets the letter pass. So the top of the drive is opened first, as
+        // the system finds it, and the names below it are given from there: no link among them is followed.
+        let drive = if (follow) 0usize else driveUnits(path);
+        // The top itself has no name below the letter, and is no link.
+        let isTop = drive != 0 && path.units.length == drive + 1;
+        let below = if (isTop) 0usize else drive;
+        var top = Owned.none();
+        if (below != 0) {
+            var letter = Vector<u16>.create();
+            for (i in 0..below) { letter.push(path.units[i]); }
+            letter.push(0);
+            top = this.reach(Wide { units: letter }, READ_LOOKS, OPEN_IT, FOLDER_ONLY, true)?;
+        }
+        let bytes = truncate<u16>((path.units.length - 1 - below) * 2);
+        let name = SystemText { length: bytes, room: bytes, units: path.units.view()[below..].ptr };
         // SECURITY_DESCRIPTOR_RELATIVE: revision 1; a list, which takes nothing from the folder; it is at 20, has 8 bytes,
         // and no rule in it.
         var nobody = wordsOf(32);
@@ -253,9 +276,9 @@ impl RsyncDisk {
         nobody[2] = 0x0008000200000014;
         let attributes = ObjectAttributes {
             length: 48,
-            root: none,
+            root: top.h,
             name: borrow name as *SystemText,
-            flags: if (follow) NO_CASE else NO_CASE | DONT_REPARSE,
+            flags: if (follow || isTop) NO_CASE else NO_CASE | DONT_REPARSE,
             descriptor: if (closed) nobody.viewMut().ptr as *mut void else none,
             quality: none,
         };
