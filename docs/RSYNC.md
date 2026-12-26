@@ -26,13 +26,12 @@ need no rsync on the server:
   186 MB of text took 1.0 s and not 4.7 s.
 - **After a small change in a file of 200 MB,** 28 to 142 KB cross the line, either way.
 
-- **Linux needs kernel 5.6 or later.** On an older one, such as Ubuntu 20.04's or RHEL 8's, rsync reports errors and copies
-  nothing.
-- **On CosmoOS it does not work yet** (tried with 0.1.5). An upload to a new folder stops with an error, and a download
-  finds nothing. There is no `linux/openat2.h` there, so CeeSafe's library opens the folders of a path one by one, with
-  `O_PATH`. Two things are in the way:
-  - CosmoOS refuses every `open` with `O_PATH`.
-  - Before ceesafec 0.95.124 the library also tries to list a folder that it has opened so, which Linux refuses too.
+- **Linux before kernel 5.6,** such as Ubuntu 20.04's or RHEL 8's, needs ceessh 0.1.6 or later: with an earlier one rsync
+  reports errors and copies nothing. Those kernels have no `openat2`, so CeeSafe's library, from ceesafec 0.95.124 on, opens
+  the folders of a path one by one. Tried on a newer kernel with that call blocked, not on such a system.
+- **CosmoOS** needs ceessh 0.1.6 or later too, and a CosmoOS of 26 December 2026 or later (`0b58a871`): before, it refused
+  every `open` with `O_PATH`, which that way of opening folders uses. Its package is still 0.1.5, with which an upload to a
+  new folder stops with an error, and a download finds nothing.
 - **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
   `git-shell` as its shell, and a key or password to log in with, can copy both ways once this line is there. A `Match`
   block with `ForceCommand` prevents it.
