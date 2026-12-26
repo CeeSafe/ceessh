@@ -1,8 +1,8 @@
 # rsync built into ceessh
 
 Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **Steps 1
-to 3 are built: uploads and downloads, on Linux, macOS and Windows.** The next section says what they do; the rest is the
-plan, corrected where the work showed it wrong.
+to 4 are built: uploads and downloads, on Linux, macOS, Windows and CosmoOS.** The next section says what they do; the
+rest is the plan, corrected where the work showed it wrong.
 
 ## What works now
 
@@ -29,9 +29,9 @@ need no rsync on the server:
 - **Linux before kernel 5.6,** such as Ubuntu 20.04's or RHEL 8's, needs ceessh 0.1.6 or later: with an earlier one rsync
   reports errors and copies nothing. Those kernels have no `openat2`, so CeeSafe's library, from ceesafec 0.95.124 on, opens
   the folders of a path one by one. Tried on a newer kernel with that call blocked, not on such a system.
-- **CosmoOS** needs ceessh 0.1.6 or later too, and a CosmoOS of 26 December 2026 or later (`0b58a871`): before, it refused
-  every `open` with `O_PATH`, which that way of opening folders uses. Its package is still 0.1.5, with which an upload to a
-  new folder stops with an error, and a download finds nothing.
+- **CosmoOS** has it from its ceessh 0.1.6 package on (`f13788d2`, 26 December 2026): its boot test copies a tree there
+  and back three times with each rsync of the host. Before, CosmoOS refused every `open` with `O_PATH`, which that way
+  of opening folders uses (until `0b58a871`), and its package was 0.1.5, which lacks the same change as on old kernels.
 - **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
   `git-shell` as its shell, and a key or password to log in with, can copy both ways once this line is there. A `Match`
   block with `ForceCommand` prevents it.
@@ -231,7 +231,7 @@ MD4 and rsync's short block checksums are weak. They detect damage; SSH is what 
 | 1 | **Uploads, Linux and macOS**, with `--delete`, rules and `-z`. **Done.** | both clients give the same result as with a real rsync |
 | 2 | **Downloads, Linux and macOS**, with wildcards. **Done.** | the same, the other way |
 | 3 | **Windows**, both ways, beginning with the trial of `NtCreateFile`. **Done.** | the same tests pass on the PC |
-| 4 | **CosmoOS** and a release | its boot test copies a folder both ways, changes it, copies again |
+| 4 | **CosmoOS** and a release. **Done.** | its boot test copies a folder both ways, changes it, copies again |
 | 5 | **Accounts limited to one folder**: `internal-rsync -d DIR`, and `-R` for reading only | tests that try to get out fail to |
 
 Unix comes first although it needs this least, because there a real rsync can do the same job beside it for
