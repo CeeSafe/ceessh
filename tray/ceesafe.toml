@@ -1,6 +1,6 @@
 [package]
 name = "ceessh_tray"
-version = "0.1.6"
+version = "0.1.7"
 kind = "executable"
 sources = ["src"]
 ceesafec = ">=0.95.124"
