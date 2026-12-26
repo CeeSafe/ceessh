@@ -417,7 +417,8 @@ def random_rules(bed, args):
         want = bed.send(client, ["-r", "--delete", *source_rules], [f"{source}/"], two, ok=None, reference=True)
         a, b = (tree(p, times=False, modes=False) for p in (one, two))
         ruled = {os.fsencode(p.name) for p in two.iterdir() if (p / ".rules").exists()}
-        if b"Unknown filter rule" in want.stderr and got.returncode and not any(p.split(b"/")[1] in ruled for p in set(b) - set(a)):
+        unknown = b"Unknown filter rule" in want.stderr or b"invalid modifier in filter rule" in want.stderr
+        if unknown and got.returncode and not any(p.split(b"/")[1] in ruled for p in set(b) - set(a)):
             # rsync ends at such a rule in a file; here the deleting does, with that folder and all others that have one whole.
             remove(top)
             continue

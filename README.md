@@ -33,7 +33,7 @@ unix/out/ceesshd -D -e -f /tmp/ceesshd.conf     # -D stays in the foreground, -e
 ```
 
 With `Subsystem rsync internal-rsync` it answers `rsync` itself, both ways, with no rsync on this side:
-[docs/RSYNC.md](docs/RSYNC.md). That works on Linux (kernel 5.6 or later), macOS and Windows, but not on CosmoOS yet.
+[docs/RSYNC.md](docs/RSYNC.md). That works on Linux, macOS and Windows, but not with CosmoOS's package yet.
 
 `ceesshd -S` is the SFTP server alone, for another SSH server to run in place of OpenSSH's `sftp-server`.
 
