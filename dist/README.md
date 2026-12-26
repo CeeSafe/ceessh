@@ -1,10 +1,11 @@
 # ceessh, as generated C
 
-`ceessh-0.1.5.tar.gz` builds `ceesshd` with a C compiler alone, for systems without this `ceesafec`. CosmoOS's port
+`ceessh-0.1.6.tar.gz` builds `ceesshd` with a C compiler alone, for systems without this `ceesafec`. CosmoOS's port
 fetches it from here, by commit and SHA-256. `VERSION` in it names the commit it was made from.
 
 | Archive | Made from | SHA-256 |
 |---|---|---|
+| `ceessh-0.1.6.tar.gz` | a6427334c16b4758ddd34bdda45d58529276563a | `04622bdf528f02c30d7cb4ce9f4e5dcf67b01de3063514790d6fed42d324a9d3` |
 | `ceessh-0.1.5.tar.gz` | 7b942112957241a74e855904a0762de2b71373b9 | `4cae634f58f5f932b2ab742bc648d778d29c7c2abaf91e79bded89f6d10a0b9b` |
 | `ceessh-0.1.3.tar.gz` | d3470815cafd9ddeae8f505131e9ba1d82255759 | `c907e2c33bf55a690aaa9638ca899ad762dccc6e40ff28a1230b51771b7634e5` |
 | `ceessh-0.1.2.tar.gz` | 11602ac2298d3f0f51aa628a1109b3ac5d8243bb | `c68fdbe2687ab12ad3e7dd34d6d6a5a2c8d59cf99125a38fe9aba49e5dffb733` |
