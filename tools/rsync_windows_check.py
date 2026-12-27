@@ -245,12 +245,22 @@ class Bed:
         same(status, 0, f"{line}: {text}")
         return text
 
+    def login(self, command):
+        """A key for a login that runs this command, whatever the client asks for."""
+        self.count += 1
+        key = f"login{self.count}"
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.dir / key)])
+        with open(self.dir / "key.pub", "a") as f:
+            f.write(f'command="{command}" ' + (self.dir / f"{key}.pub").read_text())
+        self.put(f"{self.base}\\key.pub", (self.dir / "key.pub").read_bytes())
+        return key
+
     def ssh(self, key="key"):
         return ["ssh", "-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o",
                 "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "HostName=127.0.0.1", "-l", self.user, "-p", str(self.port),
                 "-i", str(self.dir / key)]
 
-    def shell(self, key="key"): return " ".join([*self.ssh(key), "-o", f"ControlPath={self.mux}/m"])
+    def shell(self, key="key"): return " ".join([*self.ssh(key), "-o", "ControlPath=" + (f"{self.mux}/m" if key == "key" else "none")])
 
     def stop(self):
         if self.agent:
@@ -295,12 +305,12 @@ class Bed:
         path = f"{self.top}\\{name}{self.count}"
         return path, slashes(path)
 
-    def send(self, client, options, sources, target, ok=0, reference=False, **kw):
-        there = ["-e", str(self.dir / "here"), f"--rsync-path={self.reference} --protocol=29"] if reference else ["-e", self.shell()]
+    def send(self, client, options, sources, target, ok=0, reference=False, key="key", **kw):
+        there = ["-e", str(self.dir / "here"), f"--rsync-path={self.reference} --protocol=29"] if reference else ["-e", self.shell(key)]
         return run([client, *options, *there, *map(str, sources), f"x:{target}"], ok=ok, **{"timeout": 180, **kw})
 
-    def get(self, client, options, sources, target, ok=0, reference=False, **kw):
-        there = ["-e", str(self.dir / "here"), f"--rsync-path={self.reference} --protocol=29"] if reference else ["-e", self.shell()]
+    def get(self, client, options, sources, target, ok=0, reference=False, key="key", **kw):
+        there = ["-e", str(self.dir / "here"), f"--rsync-path={self.reference} --protocol=29"] if reference else ["-e", self.shell(key)]
         return run([client, *options, *there, *(f"x:{s}" for s in sources), str(target)], ok=ok, **{"timeout": 180, **kw})
 
 
@@ -903,8 +913,8 @@ def lost_connections(bed, args):
         for options, wait in ((["-a"], 2), (["-a"], 6), (["-a", "--partial"], 7), (["-a", "--inplace"], 6)):
             win, target = bed.far()
             bed.put(win + "\\big", b"old", 1_500_000_000)
-            # A connection of its own, which goes with its client.
-            p = subprocess.Popen([client, *options, "--bwlimit=1000", "-W", "-e", " ".join(bed.ssh()), f"{s}/", f"x:{target}"],
+            # A connection of its own, which goes with its client. So slow that the file is not whole by then on a fast line.
+            p = subprocess.Popen([client, *options, "--bwlimit=600", "-W", "-e", " ".join(bed.ssh()), f"{s}/", f"x:{target}"],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(wait + 1)
             subprocess.run(["pkill", "-9", "-P", str(p.pid)], check=False)
@@ -974,6 +984,85 @@ def many_small_files(bed, args):
     times.append(time.time() - t)
     compare(local(back), local(s), "many, back", folder_times=False)
     print(f"  {args.files} files: {times[0]:.1f} s, again {times[1]:.1f} s, back {times[2]:.1f} s")
+
+
+@check
+def one_folder(bed, args):
+    """`internal-rsync -d` and `-R` in a key's `command=`."""
+    top, _ = bed.far("cage")
+    cage = top + "\\in"
+    bed.put(cage + "\\d\\f", b"inside")
+    bed.put(cage + "\\d\\e\\g", b"deep")
+    for name in ("secret", "in2"):
+        bed.put(f"{top}\\{name}\\f", b"SECRET")
+    bed.put(top + "\\.rsync-filter", b"- *\n")
+    out = []
+    if bed.links:
+        bed.command(f'mklink /J "{cage}\\junction" "{top}\\secret"')
+        bed.command(f'mklink /J "{cage}\\good" "{cage.upper()}\\d"')
+        out += ["junction"]
+    if bed.symlinks:
+        for name, target in (("rel", "..\\secret"), ("abs", top + "\\secret"), ("up", ".."), ("beside", top + "\\in2")):
+            bed.ask("link", f"{cage}\\{name}", target=target, folder=True)
+            out.append(name)
+    key, reader = bed.login(f"internal-rsync -d {slashes(cage)[1:]}"), bed.login(f"internal-rsync -R -d '{cage}'")
+    around = [f"{top}\\secret", f"{top}\\in2"]
+    before = [bed.ask("tree", p) for p in around] + [bed.command(f'dir /b /a "{top}"')]
+
+    def unchanged(what): same([bed.ask("tree", p) for p in around] + [bed.command(f'dir /b /a "{top}"')], before, what)
+
+    s = bed.folder("s")
+    write(s / "f", b"new")
+    write(s / "z z/g", b"new")
+    for client in args.client:
+        for name in ("/new", "new", "~/new", "d/../new", "NEW"):
+            bed.send(client, ["-rt", "--delete"], [f"{s}/"], name, key=key)
+            compare(there(bed, cage + "\\new"), local(s), name, folder_times=False)
+            t = bed.folder("t")
+            bed.get(client, ["-rt"], [f"{name}/"], t, key=reader)
+            compare(local(t), local(s), name, folder_times=False)
+            bed.ask("remove", cage + "\\new")
+        wanted = [("d/", "-r", ["e", "e/g", "f"]), ("d/*", "-r", ["e", "e/g", "f"]), ("/d/f", "-rF", ["f"])]
+        for name, options, want in wanted + ([("good/", "-r", ["e", "e/g", "f"])] if bed.links else []):
+            t = bed.folder("t")
+            bed.get(client, [options], [name], t, key=reader)
+            same(unix.names_in(t), want, name)
+        ways = ["../", "../secret/", "../secret/f", "/../secret/f", "d/../../secret/f", "../*", f"{slashes(top)}/secret/f", f"{slashes(top)[1:]}/secret/f",
+                "'..\\secret\\f'", "'d\\..\\..\\secret\\f'", "'/..\\secret'", "C:/", "/C:/", "'//localhost/C$/'", "d/f:x", f"~{bed.user}/"]
+        for name in ways + [f"{o}/{x}" for o in out for x in ("", "f", "secret/f", "*")]:
+            for options in ("-r", "-rL"):
+                t = bed.folder("t")
+                got = bed.get(client, [options], [name], t, key=key, ok=None)
+                assert b"SECRET" not in got.stdout + got.stderr and got.returncode, (name, options, got)
+                same([p for p in unix.names_in(t) if (t / p).is_file()], [], name)
+        t = bed.folder("t")
+        bed.get(client, ["-rL"], ["/"], t, key=reader, ok=None)
+        for p in t.rglob("*"):
+            assert not p.is_file() or b"SECRET" not in p.read_bytes(), p
+        same((t / "d/f").read_bytes(), b"inside")
+        for name in ["../", "../new/", "../secret/", "d/../../secret/", f"{slashes(top)}/secret/", "C:/new/", "'..\\secret\\'", "'..\\new'", "d/f:x"] + [
+                f"{o}/{x}" for o in out for x in ("", "new/")]:
+            got = bed.send(client, ["-rt", "--delete"], [f"{s}/"], name, key=key, ok=None)
+            assert got.returncode, (name, got)
+            unchanged(name)
+        got = bed.send(client, ["-r"], [f"{s}/"], "d/", key=reader, ok=None)
+        assert got.returncode and b"may only download" in got.stderr, got
+        same(bed.read(cage + "\\d\\f"), b"inside")
+    # Nothing but rsync, on a terminal either.
+    for k in (key, reader):
+        for words in (["x", "echo SHELL"], ["x"], ["-tt", "x", "echo SHELL"], ["-tt", "x"], ["-tt", "x", "rsync --server --sender -r . /"], ["-s", "x", "sftp"],
+                      ["x", "rsync --server --daemon ."], ["x", "rsync --server -r . x & echo SHELL"]):
+            got = run([*bed.ssh(k), *words], ok=None, stdin=subprocess.DEVNULL)
+            said = got.stdout + got.stderr
+            assert got.returncode and b"SHELL" not in said.replace(b"& echo SHELL", b"") and b"Microsoft" not in said, (words, got)
+    # The whole drive, whose top has no name; and what cannot be kept to.
+    t = bed.folder("t")
+    bed.get(args.client[0], ["-r"], ["/Windows/win.ini"], t, key=bed.login("internal-rsync -R -d C:/"))
+    same(unix.names_in(t), ["win.ini"])
+    for command in (f"internal-rsync -d {slashes(cage)[1:]}/none", f"internal-rsync -d {slashes(cage)[1:]} -Q", "internal-rsync -d"):
+        got = bed.get(args.client[0], ["-r"], ["/"], bed.folder("t"), key=bed.login(command), ok=None)
+        assert got.returncode and b"of this login" in got.stderr or b"settings for rsync" in got.stderr, (command, got)
+    unchanged("at the end")
 
 
 def main():

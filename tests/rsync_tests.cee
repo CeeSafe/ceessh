@@ -375,3 +375,60 @@ fn pathsOnWindows() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// What runs for `asked` with these lines of configuration, and a key with this `command=`.
+fn chosen(lines: StringView, command: StringView, asked: String?) -> Program {
+    var source = ConfigSource.create();
+    for (line in lines.split("|")) { source.addOption(line)!; }
+    let config = Config.from(source, null)!;
+    var grant = Grant.everything();
+    grant.command.append(command);
+    return programFor(config, grant, asked);
+}
+
+@test
+fn whoAnswersRsync() -> Result<void, TestFailure> {
+    let upload = "rsync --server -r . x";
+    let on = "Subsystem rsync internal-rsync";
+    let plain = chosen(on, "", Some(String.from(upload)));
+    Check.isTrue(plain.rsync && !plain.onlyRsync && plain.rsyncOptions.length == 0, "plain")?;
+    let limited = chosen("Subsystem rsync internal-rsync -R -d /x", "", Some(String.from(upload)));
+    Check.isTrue(limited.rsync && !limited.onlyRsync, "limited")?;
+    Check.equalText("-R -d /x", limited.rsyncOptions.view())?;
+    for (other in ["Subsystem rsync internal-rsyncd", "Subsystem rsync /bin/x", "Subsystem sftp internal-sftp"]) {
+        Check.isTrue(!chosen(other, "", Some(String.from(upload))).rsync, other)?;
+    }
+    // A login that is for rsync only gets nothing else, whatever it asks for, and also without the subsystem's line.
+    for (asked in [upload, "rsync --server --daemon", "sh", "internal-sftp", "/usr/bin/rsync --server -r . x"]) {
+        let byKey = chosen("Port 22", "internal-rsync -d /x", Some(String.from(asked)));
+        Check.isTrue(byKey.rsync && byKey.onlyRsync && !byKey.sftp, asked)?;
+        Check.equalText(asked, (byKey.command ?? String.create()).view())?;
+        // The configuration's command comes before the key's.
+        let byBoth = chosen("ForceCommand internal-rsync -d /y", "internal-rsync -d /x", Some(String.from(asked)));
+        Check.isTrue(byBoth.onlyRsync, asked)?;
+        Check.equalText("-d /y", byBoth.rsyncOptions.view())?;
+    }
+    let shell = chosen(on, "internal-rsync", null);
+    Check.isTrue(shell.onlyRsync && shell.command.isSome(), "a shell")?;
+    Check.isTrue(!chosen(on, "internal-sftp", Some(String.from(upload))).rsync, "sftp only")?;
+    return Ok();
+}
+
+@test
+fn limitsOfRsync() -> Result<void, TestFailure> {
+    let Ok(none) = RsyncLimits.read("", "/home/me", "me") else { return Check.fail("none"); };
+    Check.isTrue(none.folder.isNull() && !none.readOnly, "none")?;
+    for (pair in ["-d /x -R|/x", "-R -d '/a b'|/a b", "-R -d %d/%u|/home/me/me", "-R -d 100%%|100%"]) {
+        let h = pair.splitOnce("|")!;
+        let Ok(l) = RsyncLimits.read(h.left, "/home/me", "me") else { return Check.fail(h.left); };
+        Check.isTrue(l.readOnly, h.left)?;
+        Check.equalText(h.right, (l.folder ?? String.create()).view())?;
+    }
+    // Never without the limit that was meant.
+    for (bad in ["-d", "-R -d", "-d ''", "-d /x -d /y", "-W", "/x", "-d /x y", "-d '/x", "-d %h", "-r", "-dR /x"]) {
+        Check.isTrue(RsyncLimits.read(bad, "/home/me", "me").isErr(), bad)?;
+    }
+    Check.isTrue(RsyncLimits.read("-d %d/x", "", "me").isErr(), "no home")?;
+    Check.isTrue(RsyncLimits.read("-d /x/%u", "/home/me", "").isErr(), "no name")?;
+    return Ok();
+}

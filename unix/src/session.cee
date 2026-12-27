@@ -530,8 +530,8 @@ fn startProgram(
     let closed = if (account.user != 0) readText("/etc/nologin") else null;
     let own = under(account.home.view(), ".ssh/rc");
     var rc: StringView = "";
-    // On a terminal rsync cannot work, whoever answers.
-    let rsync = program.rsync && place.terminal.isNull();
+    // On a terminal rsync cannot work, whoever answers; but a login that is for nothing else must not get the shell.
+    let rsync = program.rsync && (place.terminal.isNull() || program.onlyRsync);
     if (!subsystem && !program.sftp && !rsync) {
         if (config.flag("permituserrc") && grant.userRc && File.status(own.view()).isOk()) {
             rc = own.view();
@@ -633,7 +633,11 @@ fn startProgram(
         }
         if (rsync) {
             closeOthers();
-            serveRsync(program.command.asBorrow()!.view());
+            serveRsync(
+                if (tty >= 0) "" else program.command.asBorrow()!.view(),
+                program.rsyncOptions.view(),
+                program.onlyRsync,
+            );
         }
         unsafe {
             if (rc.length > 0 || told.length > 0) {

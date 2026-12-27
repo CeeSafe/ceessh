@@ -889,40 +889,80 @@ impl RsyncFiles for RsyncDisk {
 
 fn withoutSlash(path: Slice<u8>) -> Slice<u8> => if (path.endsWith("/".bytes())) path[..path.length - 1] else path;
 
-/// The options of the client's command, with the files that its wildcards stand for; or what to tell it.
-fn rsyncOptions(command: StringView) -> Result<RsyncOptions, String> {
-    let words = rsyncWords(command.bytes(), (name) => WindowsFiles {}.home(name))?;
-    let all = rsyncExpand(RsyncDisk.create(true), words[2..])?;
+/// The options of the client's command, with the files that its wildcards stand for; or what to tell it. In a `cage` a
+/// home folder is not known: `~` is the one folder there is.
+fn rsyncOptions<F: RsyncFiles>(command: StringView, files: F, cage: bool) -> Result<RsyncOptions, String> {
+    let words = rsyncWords(command.bytes(), (name) => if (cage) cageHome(name) else WindowsFiles {}.home(name))?;
+    let all = rsyncExpand(files, words[2..])?;
     var o = RsyncOptions.read(all.view())?;
     o.target = windowsSlashes(o.target.view());
     for (i in 0..o.sources.length) { o.sources[i] = windowsSlashes(o.sources[i].view()); }
     return Ok(o);
 }
 
-/// Runs the client's `rsync --server …`, which `isRsync` has recognised.
-fn serveRsync(command: StringView) -> never {
-    match (rsyncOptions(command)) {
-        Err(refusal) => {
-            // The protocol has not begun: the client shows what comes here, and then the status.
-            var line = String.create();
-            line.format($"ceessh: {refusal}\n");
-            Console.writeError(line.view());
-            Process.exit(1);
-        }
-        Ok(o) => {
-            var seed = [0u8; 4];
-            let _ = Random.fill(mut seed[..]);
-            let number = o.seed ?? seed[..].readLE<u32>(0);
-            // Often enough for a client that waits only so long. (macOS's does not say how long.)
-            let quiet = if (o.timeout == 0) 5u64 else (o.timeout / 3).max(1).min(5);
-            if (o.download) {
-                let rate = o.rate;
-                let disk = RsyncDisk.create(o.copyLinks || o.copyFolderLinks);
-                converse(RsyncSender.create(disk, o, number), quiet, rate);
-            }
-            converse(RsyncReceiver.create(RsyncDisk.create(false), o, number), quiet, 0);
-        }
+/// Tells the client why nothing is done, before the protocol has begun: it shows what comes here, and then the status.
+fn refuseRsync(why: StringView) -> never {
+    var line = String.create();
+    line.format($"ceessh: {why}\n");
+    Console.writeError(line.view());
+    Process.exit(1);
+}
+
+/// The one folder of an `internal-rsync -d`.
+fn cageOf(folder: StringView, follows: bool) -> RsyncCage<RsyncDisk> =>
+    match (RsyncCage.create(RsyncDisk.create(false), windowsSlashes(folder.bytes()).view(), follows)) {
+        Ok(c) => c,
+        Err(_) => { refuseRsync("the folder of this login cannot be used"); }
+    };
+
+/// Answers the client's `rsync --server …`, or with `only` whatever it asked for, within what `options`, the words after
+/// `internal-rsync`, allow.
+fn serveRsync(command: StringView, options: StringView, only: bool) -> never {
+    if (only && !isRsync(command)) {
+        refuseRsync("this login is for rsync only");
     }
+    // Not from the environment, of which a client may set a part.
+    let own = ownToken();
+    let home = match (borrow own) {
+        Some(t) => homeOf(t) ?? String.create(),
+        null => String.create(),
+    };
+    let user = currentUser();
+    let limits = match (RsyncLimits.read(options, home.view(), user.view())) {
+        Ok(l) => l,
+        Err(_) => { refuseRsync("the server's settings for rsync cannot be read"); }
+    };
+    let read = match (borrow limits.folder) {
+        Some(f) => rsyncOptions(command, cageOf(f.view(), true), true),
+        null => rsyncOptions(command, RsyncDisk.create(true), false),
+    };
+    let o = match (read) {
+        Ok(o) => o,
+        Err(refusal) => { refuseRsync(refusal.view()); }
+    };
+    match (limits.refusal(o)) {
+        Some(why) => { refuseRsync(why.view()); }
+        null => {}
+    }
+    let follows = o.copyLinks || o.copyFolderLinks;
+    match (borrow limits.folder) {
+        Some(f) => { exchange(cageOf(f.view(), follows), o); }
+        null => { exchange(RsyncDisk.create(follows), o); }
+    }
+}
+
+/// The protocol, from its first byte to its last.
+fn exchange<F: RsyncFiles>(files: F, o: RsyncOptions) -> never {
+    var seed = [0u8; 4];
+    let _ = Random.fill(mut seed[..]);
+    let number = o.seed ?? seed[..].readLE<u32>(0);
+    // Often enough for a client that waits only so long. (macOS's does not say how long.)
+    let quiet = if (o.timeout == 0) 5u64 else (o.timeout / 3).max(1).min(5);
+    if (o.download) {
+        let rate = o.rate;
+        converse(RsyncSender.create(files, o, number), quiet, rate);
+    }
+    converse(RsyncReceiver.create(files, o, number), quiet, 0);
 }
 
 /// One of the three streams, which `startProgram` made for this: a read or write goes on by itself.

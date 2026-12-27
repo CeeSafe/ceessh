@@ -105,6 +105,15 @@ class Bed:
         self.process.wait()
         shutil.rmtree(self.mux, ignore_errors=True)
 
+    def login(self, command):
+        """A key for a login that runs this command, whatever the client asks for."""
+        self.count += 1
+        key = f"login{self.count}"
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.dir / key)])
+        with open(self.dir / "keys", "a") as f:
+            f.write(f'command="{command}" ' + (self.dir / f"{key}.pub").read_text())
+        return key
+
     def folder(self, name="d"):
         self.count += 1
         p = self.dir / f"{name}{self.count}"
@@ -580,9 +589,9 @@ def random_download_rules(bed, args):
 class Raw:
     """A client whose every byte is chosen here."""
 
-    def __init__(self, bed, options, target, version=29, own=False, command="rsync --server"):
+    def __init__(self, bed, options, target, version=29, own=False, command="rsync --server", key="key"):
         # `own`: a connection for this one alone, which then ends with it.
-        self.p = subprocess.Popen([*bed.ssh(), "-o", "ControlPath=" + ("none" if own else f"{bed.mux}/m"), "x", f"{command} {options} . {target}"],
+        self.p = subprocess.Popen([*bed.ssh(key), "-o", "ControlPath=" + ("none" if own or key != "key" else f"{bed.mux}/m"), "x", f"{command} {options} . {target}"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.data, self.messages = b"", []
         self.send(struct.pack("<i", version))
@@ -1812,6 +1821,212 @@ def a_small_change_in_a_big_download(bed, args):
             assert came < 400_000, o
             same((u / "f").read_bytes() == data, True)
             print(f"         {client} {' '.join(z)} 200 MB: {came} bytes came, {time.time() - begun:.1f} s")
+
+
+class Cage:
+    """A new folder `inside` for limited logins, with links that lead out of it, and secrets around it."""
+
+    def __init__(self, bed):
+        self.around = bed.folder("cage")
+        self.inside = self.around / "in"
+        self.keep = bed.folder("kept")
+        write(self.inside / "d/f", b"inside")
+        write(self.inside / "d/e/g", b"deep")
+        write(self.around / "secret/f", b"SECRET")
+        write(self.around / "in2/f", b"SECRET")
+        write(self.around / ".rsync-filter", b"- *\n")
+        for name, target in {"abs": self.around / "secret", "rel": "../secret", "file": "../secret/f", "up": "..", "chain": "d/../rel",
+                             "beside": self.around / "in2", "sly": f"{self.inside}/../secret", "none": "../nothing", "good": self.inside / "d",
+                             "near": "d/e/../f", "loop": "loop"}.items():
+            (self.inside / name).symlink_to(target)
+        self.key = bed.login(f"internal-rsync -d {self.inside}")
+        self.reader = bed.login(f"internal-rsync -R -d '{self.inside}'")
+        self.before = self.outside()
+
+    def outside(self):
+        return {name: tree(self.around / name) for name in os.listdir(self.around) if name != "in"}
+
+    def swap(self):
+        """`d` becomes a link that leads out."""
+        if not (self.inside / "d").is_symlink():
+            (self.inside / "d").rename(self.keep / "d")
+            (self.inside / "d").symlink_to("../secret")
+
+
+def no_secret(folder, r, what):
+    assert b"SECRET" not in r.stdout + r.stderr, (what, r)
+    for p in folder.rglob("*"):
+        assert p.is_symlink() or not p.is_file() or b"SECRET" not in p.read_bytes(), (what, p)
+
+
+@check
+def one_folder(bed, args):
+    """`internal-rsync -d`: the folder is `/`, for every way to name what is in it."""
+    r = random.Random(args.seed)
+    for client in bed.clients:
+        for name, where in {"/new": "new", "new": "new", "~/new": "new", "/d/../new": "new", "./new": "new", "good/new": "d/new", "d/e/new": "d/e/new"}.items():
+            cage, s = Cage(bed), bed.folder("s")
+            make_tree(r, s)
+            write(s / "z z/f", b"x")
+            for turn in range(3):
+                loosen(s)
+                bed.send(client, ["-a", "--delete"], [f"{s}/"], name, key=cage.key)
+                same(differences(tree(cage.inside / where), tree(s)), "", name)
+                for key in (cage.key, cage.reader):
+                    t = bed.folder("t")
+                    bed.get(client, ["-a"], [f"{name}/"], t, key=key)
+                    same(differences(tree(t), tree(s)), "", name)
+                write(s / "z z/f", bytes(r.randrange(256) for _ in range(3000 + turn)))
+                write(s / f"more{r.random()}", b"x")
+            same(cage.outside(), cage.before)
+        cage = Cage(bed)
+        d = ["d", "d/e", "d/e/g", "d/f"]
+        for name, options, want in (("d", "-r", d), ("/d", "-r", d), ("~/d", "-r", d), ("d/*", "-r", ["e", "e/g", "f"]), ("/d/[f]", "-r", ["f"]),
+                                    ("good/", "-r", ["e", "e/g", "f"]), ("near", "-rL", ["near"]), ("goo*", "-rL", ["good", "good/e", "good/e/g", "good/f"]),
+                                    (f"{cage.inside}/d/f", "-r", None)):
+            t = bed.folder("t")
+            got = bed.get(client, [options], [name], t, key=cage.reader, ok=None)
+            same(names_in(t), want or [], name)
+            assert (got.returncode == 0) == (want is not None), (name, got)
+
+
+@check
+def nothing_outside_one_folder(bed, args):
+    s = bed.folder("s")
+    write(s / "f", b"new")
+    write(s / "g", b"new")
+    for client in bed.clients:
+        cage = Cage(bed)
+        for name in ("..", "../", "../secret/", "../secret/f", "/../secret/f", "/../../", "d/../../secret/", f"{cage.around}/secret/", f"{cage.around}/secret/f",
+                     "abs/", "abs/f", "rel/", "rel/f", "up/", "up/secret/f", "up/in/d/f", "chain/f", "sly/f", "beside/f", "../in2/f", "*/f", "../*", "up/*",
+                     "rel/*", "/*/../../secret/f", "loop/f", f"~{getpass.getuser()}/", "~/../secret/f"):
+            for options in ("-a", "-rL", "-rk"):
+                t = bed.folder("t")
+                no_secret(t, bed.get(client, [options], [name], t, key=cage.key, ok=None), (name, options))
+        for options in ("-aL", "-ak"):
+            # All links, those that lead out among them.
+            t = bed.folder("t")
+            no_secret(t, bed.get(client, [options], ["/"], t, key=cage.reader, ok=None), options)
+            same((t / "good/f").read_bytes(), b"inside")
+        for name in ("..", "../", "../new", "../new/", "../secret/", "../secret/f", "/../secret/", "abs/", "abs/f", "abs/new/", "rel/", "rel/new/", "up/", "up/new",
+                     "up/secret/", "chain/", "sly/", "beside/", "none/", "none/new", "d/../../secret/", "d/../../new/"):
+            for options in (["-a"], ["-a", "--delete"], ["-r", "--inplace"]):
+                for sources in ([f"{s}/"], [s / "f"]):
+                    r = bed.send(client, options, sources, name, key=cage.key, ok=None)
+                    assert r.returncode, (name, options, r)
+                    same(cage.outside(), cage.before, name)
+        same((cage.inside / "d/f").read_bytes(), b"inside")
+        # What is outside looks like what is not there.
+        for way in ("../secret/", "rel/", "abs/"):
+            # (The client adds its process number.)
+            told = {re.sub(rb"\(\d+\)", b"", bed.get(client, ["-r"], [way + n], bed.folder("t"), key=cage.key, ok=None).stderr.replace(n.encode(), b"N"))
+                    for n in ("f/", "gone/")}
+            same(len(told), 1, repr(told))
+
+
+@check
+def links_put_in_the_way_in_one_folder(bed, args):
+    """A folder that becomes a link to the outside during a transfer: also with `-L`, where links are followed."""
+    for options in ("-r", "-rL"):
+        cage = Cage(bed)
+        c = RawGet(bed, options, "/d/", key=cage.key)
+        same(c.entries()[0], [(".", True), ("f", False), ("e", True), ("e/g", False)])
+        cage.swap()
+        c.ask(1)
+        c.send(-1, -1, -1)
+        same(c.take(12), b"\xff" * 12, options)
+        c.take(20)
+        c.send(-1)
+        status, said = c.end()
+        assert status == 23 and b"SECRET" not in said, (options, status, said)
+    for own in (True, False):
+        cage = Cage(bed)
+        c = Raw(bed, "-rtl", "/", key=cage.key)
+        if own:
+            # The client's own link, then files through it.
+            c.send(FOLDER, Raw.entry("n", b"../secret", 0o120777, link=b"../secret"), Raw.entry("n/f", b"new"), Raw.entry("n/h", b"new"), END)
+        else:
+            c.send(FOLDER, Raw.entry("d/f", b"new"), Raw.entry("d/h", b"new"), END)
+        rounds = 0
+        while rounds < 4:
+            i, head = c.asked()
+            if i == -1:
+                rounds += 1
+                if rounds < 4:
+                    c.send(-1)
+                continue
+            if not own:
+                cage.swap()
+            c.answer(i, head, struct.pack("<i", 3) + b"new\0\0\0\0", b"new")
+        same(c.end()[0], 23)
+        same(cage.outside(), cage.before)
+
+
+@check
+def rules_around_one_folder(bed, args):
+    """Files of rules above the folder do not count, and none is read through a link that leads out."""
+    s = bed.folder("s")
+    write(s / "f", b"f")
+    for client in bed.clients:
+        cage = Cage(bed)
+        for key in (cage.key, cage.reader):
+            t = bed.folder("t")
+            bed.get(client, ["-r", "-F"], ["d/"], t, key=key)
+            same(names_in(t), ["e", "e/g", "f"])
+        write(cage.inside / "n/old", b"old")
+        bed.send(client, ["-r", "-F", "--delete"], [f"{s}/"], "n/", key=cage.key)
+        same(names_in(cage.inside / "n"), ["f"])
+        (cage.inside / "d/.rsync-filter").symlink_to("../../secret/f")
+        t = bed.folder("t")
+        r = bed.get(client, ["-r", "-F"], ["d/"], t, key=cage.key, ok=None)
+        assert r.returncode, r
+        no_secret(t, r, "rules")
+
+
+@check
+def rsync_and_nothing_else(bed, args):
+    """A login for rsync gets no shell and no other program, on a terminal either."""
+    cage, only = Cage(bed), bed.login("internal-rsync")
+    for key in (cage.key, cage.reader, only):
+        for words in (["x", "echo", "SHELL"], ["x"], ["x", "rsync --server --daemon ."], ["x", "sh -c 'echo SHELL'"], ["x", "/usr/bin/rsync --server -r . x"],
+                      ["x", "internal-sftp"], ["x", "internal-rsync"], ["x", "rsync --server -r . x; echo SHELL"], ["x", "rsync --server -r . $(echo SHELL)"],
+                      ["-s", "x", "sftp"], ["-s", "x", "rsync"]):
+            for terminal in ([], ["-tt"]):
+                r = run([*bed.ssh(key), *terminal, *words], ok=None, stdin=subprocess.DEVNULL)
+                assert r.returncode and b"SHELL" not in r.stdout + r.stderr, (words, r)
+        r = run([*bed.ssh(key), "-tt", "x", "rsync --server --sender -r . /"], ok=1, stdin=subprocess.DEVNULL)
+        assert b"for rsync only" in r.stdout, r
+    # Without a folder it is all of the user's files.
+    t = bed.folder("t")
+    bed.send(bed.clients[0], ["-a"], [bed.dir / "key.pub"], f"{t}/", key=only)
+    same(names_in(t), ["key.pub"])
+
+
+@check
+def only_downloads(bed, args):
+    s = bed.folder("s")
+    write(s / "f", b"f")
+    for client in bed.clients:
+        cage = Cage(bed)
+        before = tree(cage.around)
+        for options in (["-r"], ["-r", "--delete"], ["-r", "--inplace"], ["-rn"]):
+            r = bed.send(client, options, [f"{s}/"], "d/", key=cage.reader, ok=None)
+            assert r.returncode and b"may only download" in r.stderr, r
+        bed.get(client, ["-r", "--remove-source-files"], ["d/"], bed.folder("t"), key=cage.reader, ok=None)
+        same(tree(cage.around), before)
+
+
+@check
+def limits_that_cannot_be_kept(bed, args):
+    """A folder that is not there, or an option that is not known: nothing runs, rather than without a limit."""
+    s = bed.folder("s")
+    write(s / "f", b"x")
+    for command, words in ((f"internal-rsync -d {s}/none", b"folder of this login cannot be used"), (f"internal-rsync -d {s}/f", b"folder of this login"),
+                           (f"internal-rsync -d {s} -Q", b"settings for rsync cannot be read"), ("internal-rsync -d", b"settings for rsync"),
+                           ("internal-rsync -d %x", b"settings for rsync")):
+        t = bed.folder("t")
+        r = bed.get(bed.clients[0], ["-r"], ["/"], t, key=bed.login(command), ok=None)
+        assert r.returncode and words in r.stderr and not names_in(t), (command, r)
 
 
 def main():
