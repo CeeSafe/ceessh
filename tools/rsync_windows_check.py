@@ -643,39 +643,61 @@ def files_in_the_place_of_links_and_back(bed, args):
 def folders_swapped_for_junctions(bed, args):
     """While files are sent into a folder and fetched from it, a program there changes it for a junction and back."""
     need_links(bed)
-    seconds = 20
     for client in bed.clients:
         for up in (True, False):
-            out, _ = bed.far("outside")
-            for i in range(30):
-                bed.put(f"{out}\\f{i}", b"outside")
-            win, target = bed.far()
-            bed.ask("folder", win + "\\d")
-            bed.command(f'mklink /J "{win}\\j" "{out}"')
-            s = bed.folder()
-            for i in range(60):
-                write(s / f"d/f{i}", b"mine %d" % i)
-            bed.send(client, ["-a"], [f"{s}/"], target)
-            before = there(bed, out)
-            bed.ask("swap", win + "\\d", other=win + "\\j")
-            end, times, n = time.time() + seconds, 0, 0
-            back = bed.folder()
-            while time.time() < end or (not up and n == 0 and time.time() < end + 60):
-                times += 1
-                if up:
-                    for i in range(60):
-                        write(s / f"d/f{i}", b"mine %d %d" % (i, times))
-                    bed.send(client, ["-rI", "--delete"] if times % 2 else ["-rI", "--inplace"], [f"{s}/d"], target, ok=None)
-                else:
-                    bed.get(client, ["-rI"], [f"{target}/d"], back, ok=None)
-                    for p in (back / "d").glob("*") if (back / "d").is_dir() else []:
-                        if p.is_file() and not p.is_symlink():
-                            n += 1
-                            same(p.read_bytes()[:4], b"mine", f"{client}: {p.name} comes from outside")
-            swaps = bed.ask("unswap", win + "\\d")
-            compare(there(bed, out), before, f"{client}: outside, after {swaps} swaps")
-            if swaps < 20 or (not up and n == 0):
-                raise AssertionError(f"nothing was tried: {swaps} swaps, {times} runs, {n} files")
+            swapping(bed, client, up)
+
+
+@check
+def folders_swapped_in_one_folder(bed, args):
+    """The same for a login that is limited to the folder around it, also with `-L`, where links are followed."""
+    need_links(bed)
+    for client in bed.clients:
+        for up, options in ((True, "-rI"), (False, "-rI"), (False, "-rIL")):
+            swapping(bed, client, up, options, limited=True)
+
+
+def swapping(bed, client, up, options="-rI", limited=False):
+    out, _ = bed.far("outside")
+    for i in range(30):
+        bed.put(f"{out}\\f{i}", b"outside")
+    win, target = bed.far()
+    bed.ask("folder", win + "\\d")
+    bed.command(f'mklink /J "{win}\\j" "{out}"')
+    s = bed.folder()
+    for i in range(60):
+        write(s / f"d/f{i}", b"mine %d" % i)
+    bed.send(client, ["-a"], [f"{s}/"], target)
+    key = "key"
+    if limited:
+        key, target = bed.login(f"internal-rsync -d {target[1:]}"), ""
+    before = there(bed, out)
+    swaps = times = n = good = 0
+    # The two may stand in each other's way for a whole round.
+    for _ in range(4):
+        bed.ask("swap", win + "\\d", other=win + "\\j")
+        end, back = time.time() + 20, bed.folder()
+        while time.time() < end or (not up and n == 0 and time.time() < end + 60):
+            times += 1
+            if up:
+                for i in range(60):
+                    write(s / f"d/f{i}", b"mine %d %d" % (i, times))
+                r = bed.send(client, [options, "--delete" if times % 2 else "--inplace"], [f"{s}/d"], f"{target}/", ok=None, key=key)
+            else:
+                r = bed.get(client, [options], [f"{target}/d"], back, ok=None, key=key)
+                for p in (back / "d").glob("*") if (back / "d").is_dir() else []:
+                    if p.is_file() and not p.is_symlink():
+                        n += 1
+                        same(p.read_bytes()[:4], b"mine", f"{client} {options}: {p.name} comes from outside")
+            assert b"outside" not in r.stderr.replace(out.encode(), b""), r.stderr
+            good += r.returncode == 0
+        swaps += bed.ask("unswap", win + "\\d")
+        compare(there(bed, out), before, f"{client} {options}: outside, after {swaps} swaps")
+        # Few copies end whole meanwhile, and a download need not: what came of it was looked at.
+        if swaps >= 20 and (good if up else n):
+            print(f"  {Path(client).parent} {'up' if up else 'down'} {options}{' limited' if limited else ''}: {swaps} swaps, {times} runs, {good} of them whole, {n} files looked at", flush=True)
+            return
+    raise AssertionError(f"nothing was tried: {swaps} swaps, {times} runs, {good} whole, {n} files")
 
 
 @check
