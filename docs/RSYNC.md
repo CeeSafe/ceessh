@@ -2,7 +2,7 @@
 
 Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **All
 five steps are built: uploads and downloads, on Linux, macOS, Windows and CosmoOS, and logins limited to one folder
-(not in a release yet, and not tried on CosmoOS).** The next section says what they do; the
+(not tried on CosmoOS).** The next section says what they do; the
 rest is the plan, corrected where the work showed it wrong.
 
 ## What works now
@@ -94,7 +94,7 @@ In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, bec
 
 ### A login for one folder
 
-`internal-rsync` can also be all that a login may do, in `authorized_keys` or after `ForceCommand` in the configuration:
+From ceessh 0.1.8 on, `internal-rsync` can also be all that a login may do, in `authorized_keys` or after `ForceCommand` in the configuration:
 
     command="internal-rsync -d /srv/backup/laptop",restrict ssh-ed25519 AAAA… laptop
 
@@ -118,6 +118,7 @@ In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, bec
 What it does not do:
 
 - **Forwarding is another matter:** `restrict` for a key, or `DisableForwarding yes`, turns it off.
+- **An earlier ceessh does not know these lines.** With `internal-rsync` as its command such a login can do nothing there.
 - **On the `Subsystem` line the same options are no protection:** `Subsystem rsync internal-rsync -d DIR` limits the rsync
   built in here, but such a user still has a shell and SFTP.
 - **Do not give a home folder to write to** (`-d %d` without `-R`): who can write `.ssh/authorized_keys` or `.profile` there
