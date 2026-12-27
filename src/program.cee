@@ -5,33 +5,75 @@ public struct Program {
     public command: String?;
     /// The SFTP server in this program (`internal-sftp`), not a command for the user's shell.
     public sftp: bool;
-    /// The client's own `rsync --server` for an upload, which this program answers itself (`internal-rsync`).
+    /// The client's own `rsync --server`, which this program answers itself (`internal-rsync`).
     public rsync: bool;
+    /// The session may be for nothing but that. `command` is then what the client asked for, whatever it is, or empty for a
+    /// shell; and it must not reach one, on a terminal either.
+    public onlyRsync: bool;
+    /// What the administrator wrote after `internal-rsync`: its limits.
+    public rsyncOptions: String;
     /// What the client asked for when something else runs, for `SSH_ORIGINAL_COMMAND`.
     public replaced: String?;
+
+    fn of(command: String?, replaced: String?) -> Program => Program {
+        command: command,
+        sftp: false,
+        rsync: false,
+        onlyRsync: false,
+        rsyncOptions: String.create(),
+        replaced: replaced,
+    };
 }
 
 /// The program for a session whose client asked for `asked` (null for a shell).
 public fn programFor(config: borrow Config, grant: borrow Grant, asked: String?) -> Program {
     if (grant.newPassword) {
         let words = "echo 'Your password has expired: change it now, and then log in again.' >&2; exec passwd";
-        return Program { command: Some(String.from(words)), sftp: false, rsync: false, replaced: null };
+        return programOf(Some(String.from(words)), null);
     }
     let forced = config.text("forcecommand") ?? grant.command.view();
     if (forced.length == 0) {
         var own = programOf(asked, null);
-        own.rsync = match (borrow own.command) {
-            Some(c) => !own.sftp && isRsync(c.view()) &&
-                (subsystemCommand(config, "rsync") ?? String.create()).view() == "internal-rsync",
+        let isOurs = match (borrow own.command) {
+            Some(c) => !own.sftp && isRsync(c.view()),
             null => false,
         };
+        if (isOurs) {
+            match (internalRsync(subsystemCommand(config, "rsync") ?? String.create())) {
+                Some(options) => {
+                    own.rsync = true;
+                    own.rsyncOptions = options;
+                }
+                null => {}
+            }
+        }
         return own;
+    }
+    match (internalRsync(forced)) {
+        Some(options) => {
+            let wanted = match (borrow asked) { Some(c) => c.clone(), null => String.create() };
+            var own = Program.of(Some(wanted), asked);
+            own.rsync = true;
+            own.onlyRsync = true;
+            own.rsyncOptions = options;
+            return own;
+        }
+        null => {}
     }
     return programOf(Some(String.from(forced)), asked);
 }
 
+/// The options of `internal-rsync`; null for another command.
+fn internalRsync(command: StringView) -> String? {
+    let text = command.trim();
+    if (text == "internal-rsync") {
+        return Some(String.create());
+    }
+    return if (text.startsWith("internal-rsync ")) Some(String.from(text[15..])) else null;
+}
+
 /// `rsync --server …`, as a client asks for it. Its daemon's protocol, `--daemon`, is for the rsync that is installed.
-fn isRsync(command: StringView) -> bool {
+public fn isRsync(command: StringView) -> bool {
     var n = 0;
     for (word in command.split(" ")) {
         if ((n == 0 && word != "rsync") || (n == 1 && word != "--server") || word == "--daemon") {
@@ -55,11 +97,13 @@ fn programOf(command: String?, replaced: String?) -> Program {
                     Some(h) => String.from(h.right),
                     null => String.create(),
                 };
-                return Program { command: Some(options), sftp: true, rsync: false, replaced: replaced };
+                var own = Program.of(Some(options), replaced);
+                own.sftp = true;
+                return own;
             }
-            return Program { command: Some(c), sftp: false, rsync: false, replaced: replaced };
+            return Program.of(Some(c), replaced);
         }
-        null => { return Program { command: null, sftp: false, rsync: false, replaced: replaced }; }
+        null => { return Program.of(null, replaced); }
     }
 }
 

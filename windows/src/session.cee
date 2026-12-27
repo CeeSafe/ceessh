@@ -416,11 +416,14 @@ fn commandLine(program: borrow Program, terminal: bool, file: borrow mut String)
         }
         return Some(line);
     }
-    if (program.rsync && !terminal) {
+    if (program.rsync && (!terminal || program.onlyRsync)) {
+        // On a terminal rsync cannot work; but a login that is for nothing else must not get the shell.
         file = programPath();
         quoted(mut line, file.view());
-        line.append(" -R ");
-        quoted(mut line, program.command.asBorrow()!.view());
+        line.append(if (program.onlyRsync) " -R only " else " -R also ");
+        quoted(mut line, program.rsyncOptions.view());
+        line.append(" ");
+        quoted(mut line, if (terminal) "" else program.command.asBorrow()!.view());
         return Some(line);
     }
     file = shellPath();

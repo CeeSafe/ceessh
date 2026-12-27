@@ -1,7 +1,8 @@
 # rsync built into ceessh
 
-Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **Steps 1
-to 4 are built: uploads and downloads, on Linux, macOS, Windows and CosmoOS.** The next section says what they do; the
+Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **All
+five steps are built: uploads and downloads, on Linux, macOS, Windows and CosmoOS, and logins limited to one folder
+(not in a release yet, and not tried on CosmoOS).** The next section says what they do; the
 rest is the plan, corrected where the work showed it wrong.
 
 ## What works now
@@ -90,6 +91,38 @@ In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, bec
 
 `tools/rsync_windows_check.py` tests it from a Mac or Linux with a Windows computer that it can reach by SSH; with
 `--account`, as a user there who is no administrator.
+
+### A login for one folder
+
+`internal-rsync` can also be all that a login may do, in `authorized_keys` or after `ForceCommand` in the configuration:
+
+    command="internal-rsync -d /srv/backup/laptop",restrict ssh-ed25519 AAAA… laptop
+
+    Match User mirror
+        ForceCommand internal-rsync -R -d /srv/www
+        DisableForwarding yes
+
+- **`-d DIR`:** this folder is all there is. For the client it is `/`, and also `~` and where paths begin that have no
+  slash in front: `rsync -a x/ host:/x` writes to `DIR/x`. `%d` stands for the user's home folder, `%u` for the user's name,
+  and a folder with blanks needs quotes. DIR itself may be reached through links.
+- **`-R`:** only downloads.
+- **Without either,** the login is for rsync only, with all files that the user may reach.
+- **Anything else is refused:** a shell, a terminal, SFTP, another command, and the rsync that is installed
+  (`--rsync-path`). The `Subsystem` line is not needed for this.
+- **`..` and links that lead out of the folder are refused,** also with `-L`. A link that stays within it works. The answer
+  is the same whether or not there is something at the other end. Links are copied as they are, wherever they lead, so
+  another program that follows them may leave the folder.
+- **An option that is not known, or a folder that is not there,** stops every transfer of that login; the reason is in the
+  server's log on Unix.
+
+What it does not do:
+
+- **Forwarding is another matter:** `restrict` for a key, or `DisableForwarding yes`, turns it off.
+- **On the `Subsystem` line the same options are no protection:** `Subsystem rsync internal-rsync -d DIR` limits the rsync
+  built in here, but such a user still has a shell and SFTP.
+- **Do not give a home folder to write to** (`-d %d` without `-R`): who can write `.ssh/authorized_keys` or `.profile` there
+  can get a full login.
+- **Limits are for the login, not the disk:** hard links and mounted disks in the folder are part of it.
 
 ## In short
 
@@ -217,6 +250,7 @@ rsync's own release notes list what went wrong there: 3.4.0, 3.4.3, 3.5.0 (33 pr
 | Checksums made to collide, so that each byte costs a long search | A limit on the blocks compared at each position, and on the work done for nothing in a file: after that, the rest is sent as it is |
 | Compressed data that grows without end | Unpacked in pieces, straight to the disk: it can fill the user's disk, as any upload can, not the memory |
 | Lists that fill the memory | Limits: 10 million files, 1 GB of names, 1 MB of rules, 200,000 users and groups |
+| A folder that a login is limited to (`-d`), left through `..` or a link | The part that does the protocol is given that folder as `/` and never sees a path above it. Links are resolved one name at a time, only within the folder; the call that then opens the file follows none. |
 | Rules that name a file to read (`merge`), and errors that repeat its text | Read only below the target; errors give file and line, not the text |
 | Control characters in names, shown in logs | Escaped, as for SFTP |
 
@@ -235,7 +269,7 @@ MD4 and rsync's short block checksums are weak. They detect damage; SSH is what 
 | 2 | **Downloads, Linux and macOS**, with wildcards. **Done.** | the same, the other way |
 | 3 | **Windows**, both ways, beginning with the trial of `NtCreateFile`. **Done.** | the same tests pass on the PC |
 | 4 | **CosmoOS** and a release. **Done.** | its boot test copies a folder both ways, changes it, copies again |
-| 5 | **Accounts limited to one folder**: `internal-rsync -d DIR`, and `-R` for reading only | tests that try to get out fail to |
+| 5 | **Accounts limited to one folder**: `internal-rsync -d DIR`, and `-R` for reading only. **Done.** | tests that try to get out fail to |
 
 Unix comes first although it needs this least, because there a real rsync can do the same job beside it for
 comparison.

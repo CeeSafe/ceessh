@@ -33,7 +33,8 @@ unix/out/ceesshd -D -e -f /tmp/ceesshd.conf     # -D stays in the foreground, -e
 ```
 
 With `Subsystem rsync internal-rsync` it answers `rsync` itself, both ways, with no rsync on this side:
-[docs/RSYNC.md](docs/RSYNC.md). That works on Linux, macOS, Windows and CosmoOS.
+[docs/RSYNC.md](docs/RSYNC.md). That works on Linux, macOS, Windows and CosmoOS. A login can be limited to it, to one
+folder and to reading: [how](docs/RSYNC.md#a-login-for-one-folder).
 
 `ceesshd -S` is the SFTP server alone, for another SSH server to run in place of OpenSSH's `sftp-server`.
 

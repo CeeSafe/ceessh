@@ -1003,7 +1003,7 @@ fn little(out: borrow mut Vector<u8>, value: u32) {
 /// `EBUSY`, which is the same number everywhere.
 public const IN_USE: i32 = 16;
 
-fn ioWords(e: IoError) -> StringView<static> => match (e) {
+public fn ioWords(e: IoError) -> StringView<static> => match (e) {
     IoError.NotFound => "no such file or folder",
     IoError.PermissionDenied => "permission denied",
     IoError.AlreadyExists => "it is there already",

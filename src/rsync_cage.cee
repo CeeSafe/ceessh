@@ -1,0 +1,267 @@
+// An rsync that is limited to one folder, or to reading: `internal-rsync -d DIR -R`.
+
+/// What the administrator allows, from the words after `internal-rsync`.
+public struct RsyncLimits {
+    /// The one folder that there is, as the configuration names it; null for all files.
+    public folder: String?;
+    public readOnly: bool;
+
+    /// `home` and `user` stand for `%d` and `%u`; one that is empty is not known, and no folder can be named with it. An
+    /// error is for the log: anything not understood must not run without its limit.
+    public fn read(options: StringView, home: StringView, user: StringView) -> Result<RsyncLimits, String> {
+        var tokens = Vector<Token>.create();
+        if (home.length > 0) { tokens.push(Token { letter: 'd', value: home }); }
+        if (user.length > 0) { tokens.push(Token { letter: 'u', value: user }); }
+        let words = commandWords(options, tokens.view()) ?? {
+            return Err(String.from("internal-rsync: a quote or a % in its options cannot be read"));
+        };
+        var limits = RsyncLimits { folder: null, readOnly: false };
+        var i: usize = 0;
+        while (i < words.length) {
+            let word = words[i].view();
+            i += 1;
+            if (word == "-R") {
+                limits.readOnly = true;
+            } else if (word == "-d" && limits.folder.isNull() && i < words.length && words[i].length > 0) {
+                limits.folder = Some(words[i].clone());
+                i += 1;
+            } else {
+                var why = String.create();
+                why.format($"internal-rsync: the option {word} is not known, is there twice, or needs a folder");
+                return Err(why);
+            }
+        }
+        return Ok(limits);
+    }
+
+    /// What to tell a client that asks for more than it may.
+    public fn refusal(borrow this, options: borrow RsyncOptions) -> String? =>
+        if (this.readOnly && !options.download) Some(String.from("this login may only download")) else null;
+}
+
+/// What `~` is in there. Of the other users nothing is told, not even whether they exist.
+public fn cageHome(name: StringView) -> Vector<u8>? => if (name.length == 0) Some(copyOf("/".bytes())) else null;
+
+/// The files of one folder, which is `/` here, for the engine and the client alike: nothing above it can be named, and no
+/// link leads out of it. Links are resolved here, one name at a time, and only within the folder, so that not even an
+/// error tells what is outside. The files behind it follow none, so that a link put there meanwhile leads nowhere.
+public struct RsyncCage<F: RsyncFiles> {
+    files: F;
+    /// The folder's own path without links; empty if it is the topmost one.
+    top: Vector<u8>;
+    /// Paths may have links in them: those that a client gave, and a download's of what links lead to.
+    follows: bool;
+}
+
+impl<F: RsyncFiles> RsyncCage<F> {
+    /// `files` must follow no links.
+    public fn create(files: F, folder: Slice<u8>, follows: bool) -> Result<RsyncCage<F>, IoError> {
+        var top = files.real(folder)?;
+        if (!(files.status(top.view())?.kind is FileKind.Directory)) {
+            return Err(IoError.NotDirectory);
+        }
+        if (top.view() == "/".bytes()) { top.clear(); }
+        return Ok(RsyncCage<F> { files: files, top: top, follows: follows });
+    }
+
+    /// The real path of one that has no links in it.
+    fn outer(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> {
+        var out = this.top.clone();
+        for (name in path.split("/".bytes())) {
+            if (name.length == 0 || name == ".".bytes()) {
+                continue;
+            }
+            if (name == "..".bytes()) {
+                return Err(IoError.InvalidInput);
+            }
+            out.push('/');
+            out.extend(name);
+        }
+        if (out.length == 0) { out.push('/'); }
+        return Ok(out);
+    }
+
+    /// The path in here without links, `.` and `..`. The last name need not exist; `last`: if it is a link, that is
+    /// followed too.
+    fn resolved(borrow this, path: Slice<u8>, last: bool) -> Result<Vector<u8>, IoError> {
+        var done = Vector<u8>.create();
+        var rest = copyOf(path);
+        var links = 0;
+        loop {
+            var from: usize = 0;
+            while (from < rest.length && rest[from] == '/') { from += 1; }
+            if (from == rest.length) {
+                break;
+            }
+            var to = from;
+            while (to < rest.length && rest[to] != '/') { to += 1; }
+            let name = copyOf(rest[from..to]);
+            rest = copyOf(rest[to..]);
+            if (name.view() == ".".bytes()) {
+                continue;
+            }
+            if (name.view() == "..".bytes()) {
+                if (done.length == 0) {
+                    return Err(IoError.PermissionDenied);
+                }
+                done.truncate(parentLength(done.view()));
+                continue;
+            }
+            let before = done.length;
+            done.push('/');
+            done.extend(name.view());
+            if (rest.length == 0 && !last) {
+                break;
+            }
+            let there = this.outer(done.view())?;
+            let kind = match (this.files.status(there.view())) {
+                Ok(s) => s.kind,
+                Err(IoError.NotFound) if (rest.length == 0) => { break; }
+                Err(e) => { return Err(e); }
+            };
+            if (kind is FileKind.SymbolicLink) {
+                links += 1;
+                if (links > 40) {
+                    return Err(IoError.SymbolicLink);
+                }
+                var target = this.files.readLink(there.view())?;
+                done.truncate(before);
+                if (target.view().startsWith("/".bytes())) {
+                    // A path of the whole computer: good if it leads in here.
+                    if (!this.isWithin(target.view())) {
+                        return Err(IoError.PermissionDenied);
+                    }
+                    done.clear();
+                    target = copyOf(target[this.top.length..]);
+                }
+                target.extend(rest.view());
+                rest = target;
+            } else if (rest.length > 0 && !(kind is FileKind.Directory)) {
+                return Err(IoError.NotDirectory);
+            }
+        }
+        if (done.length == 0) { done.push('/'); }
+        return Ok(done);
+    }
+
+    /// Whether a real path begins with the folder's own.
+    fn isWithin(borrow this, path: Slice<u8>) -> bool {
+        let n = this.top.length;
+        if (path.length < n || (path.length > n && path[n] != '/')) {
+            return false;
+        }
+        // On a Windows drive `A` and `a` are one name.
+        let drive = n > 2 && this.top[2] == ':';
+        for (i in 0..n) {
+            let a = path[i];
+            let b = this.top[i];
+            if (a != b && !(drive && (a | 0x20) == (b | 0x20) && (a | 0x20) >= 'a' && (a | 0x20) <= 'z')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The real path to act on.
+    fn at(borrow this, path: Slice<u8>, last: bool) -> Result<Vector<u8>, IoError> =>
+        if (this.follows) this.outer(this.resolved(path, last)?.view()) else this.outer(path);
+}
+
+impl<F: RsyncFiles> RsyncFiles for RsyncCage<F> {
+    type Open = F.Open;
+
+    fn real(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> => this.resolved(path, true);
+
+    fn follow(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> =>
+        this.files.status(this.outer(this.resolved(path, true)?.view())?.view());
+
+    fn status(borrow this, path: Slice<u8>) -> Result<FileStatus, IoError> =>
+        this.files.status(this.at(path, false)?.view());
+
+    fn names(borrow this, path: Slice<u8>) -> Result<Vector<RsyncName>, IoError> =>
+        this.files.names(this.at(path, true)?.view());
+
+    fn text(borrow this, path: Slice<u8>, limit: usize) -> Result<Vector<u8>, IoError> =>
+        this.files.text(this.at(path, true)?.view(), limit);
+
+    fn open(borrow this, path: Slice<u8>) -> Result<F.Open, IoError> => this.files.open(this.at(path, true)?.view());
+
+    fn write(
+        borrow this,
+        path: Slice<u8>,
+        fresh: bool,
+        permissions: u32,
+        over: Slice<u8>,
+    ) -> Result<F.Open, IoError> =>
+        this.files.write(this.outer(path)?.view(), fresh, permissions, this.outer(over)?.view());
+
+    fn readAt(borrow this, file: borrow mut F.Open, at: u64, into: SliceMut<u8>) -> Result<usize, IoError> =>
+        this.files.readAt(file, at, into);
+
+    fn writeAt(borrow this, file: borrow mut F.Open, at: u64, bytes: Slice<u8>) -> Result<void, IoError> =>
+        this.files.writeAt(file, at, bytes);
+
+    fn setLength(borrow this, file: borrow mut F.Open, length: u64) -> Result<void, IoError> =>
+        this.files.setLength(file, length);
+
+    fn remove(borrow this, path: Slice<u8>) -> Result<void, IoError> => this.files.remove(this.outer(path)?.view());
+
+    fn removeFolder(borrow this, path: Slice<u8>) -> Result<void, IoError> =>
+        this.files.removeFolder(this.outer(path)?.view());
+
+    fn makeFolder(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        this.files.makeFolder(this.outer(path)?.view(), permissions);
+
+    fn rename(borrow this, from: Slice<u8>, to: Slice<u8>) -> Result<void, IoError> =>
+        this.files.rename(this.outer(from)?.view(), this.outer(to)?.view());
+
+    fn readLink(borrow this, path: Slice<u8>) -> Result<Vector<u8>, IoError> =>
+        this.files.readLink(this.at(path, false)?.view());
+
+    /// The link says what the client's says, wherever that leads: it is not followed out of here.
+    fn makeLink(borrow this, target: Slice<u8>, path: Slice<u8>, folder: bool) -> Result<void, IoError> =>
+        this.files.makeLink(target, this.outer(path)?.view(), folder);
+
+    fn setOwner(borrow this, path: Slice<u8>, user: u32?, group: u32?) -> Result<void, IoError> =>
+        this.files.setOwner(this.outer(path)?.view(), user, group);
+
+    fn setPermissions(borrow this, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        this.files.setPermissions(this.outer(path)?.view(), permissions);
+
+    fn setModified(borrow this, path: Slice<u8>, seconds: i64) -> Result<void, IoError> =>
+        this.files.setModified(this.outer(path)?.view(), seconds);
+
+    fn statusOf(borrow this, file: borrow F.Open) -> Result<FileStatus, IoError> => this.files.statusOf(file);
+
+    fn setOwnerOf(
+        borrow this,
+        file: borrow F.Open,
+        path: Slice<u8>,
+        user: u32?,
+        group: u32?,
+    ) -> Result<void, IoError> => this.files.setOwnerOf(file, this.outer(path)?.view(), user, group);
+
+    fn setPermissionsOf(borrow this, file: borrow F.Open, path: Slice<u8>, permissions: u32) -> Result<void, IoError> =>
+        this.files.setPermissionsOf(file, this.outer(path)?.view(), permissions);
+
+    fn setModifiedOf(borrow this, file: borrow F.Open, seconds: i64) -> Result<void, IoError> =>
+        this.files.setModifiedOf(file, seconds);
+
+    fn userNumber(borrow this, name: Slice<u8>) -> u32? => this.files.userNumber(name);
+
+    fn groupNumber(borrow this, name: Slice<u8>) -> u32? => this.files.groupNumber(name);
+
+    fn userName(borrow this, id: u32) -> Vector<u8> => this.files.userName(id);
+
+    fn groupName(borrow this, id: u32) -> Vector<u8> => this.files.groupName(id);
+
+    fn deviceNumber(borrow this, number: u64) -> (u32, u32) => this.files.deviceNumber(number);
+
+    fn isRoot(borrow this) -> bool => this.files.isRoot();
+
+    fn hasGroup(borrow this, group: u32) -> bool => this.files.hasGroup(group);
+
+    fn mask(borrow this) -> u32 => this.files.mask();
+
+    fn kept(borrow this, permissions: u32, folder: bool) -> u32 => this.files.kept(permissions, folder);
+}
