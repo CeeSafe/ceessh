@@ -97,6 +97,8 @@ ceessh is licensed under either of the Apache License, Version 2.0 ([LICENSE-APA
 ([LICENSE-MIT](LICENSE-MIT)), at your option. Unless you state otherwise, a contribution you submit for inclusion is
 licensed as above, without any additional terms.
 
+The settings window contains CeeUI, and work of others in it: [settings/NOTICES.txt](settings/NOTICES.txt).
+
 `tests/vectors/p521.txt` and `mlkem768.txt` are taken from Project Wycheproof, which is under the Apache License, Version
 2.0. The keys in `tests/vectors/files` were made for the tests and open nothing.
 

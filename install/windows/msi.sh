@@ -13,12 +13,16 @@ out=$(cd "$5" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/unix/ceesafe.toml")
+# The notices are of the CeeUI that is in the program.
+rev=$(sed -n 's/^ceeui = .*rev = "\([0-9a-f]*\)".*/\1/p' "$root/settings/ceesafe.toml")
+[ -n "$rev" ] && grep -q "$rev" "$root/settings/NOTICES.txt" ||
+    { echo "msi: settings/NOTICES.txt is not of the CeeUI in settings/ceesafe.toml: renew it" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$server" "$work/ceesshd.exe"
 cp "$tray" "$work/ceessh-tray.exe"
 cp "$settings" "$work/ceessh-settings.exe"
-cp "$here/setup.ps1" "$here/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" "$work/"
+cp "$here/setup.ps1" "$here/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" "$root/settings/NOTICES.txt" "$work/"
 msi="$out/ceessh-$version-$arch.msi"
 
 rm -f "$msi"

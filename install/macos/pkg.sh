@@ -16,6 +16,10 @@ out=$(cd "$4" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/unix/ceesafe.toml")
+# The notices are of the CeeUI that is in the program.
+rev=$(sed -n 's/^ceeui = .*rev = "\([0-9a-f]*\)".*/\1/p' "$root/settings/ceesafe.toml")
+[ -n "$rev" ] && grep -q "$rev" "$root/settings/NOTICES.txt" ||
+    { echo "pkg: settings/NOTICES.txt is not of the CeeUI in settings/ceesafe.toml: renew it" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 umask 022
@@ -23,17 +27,20 @@ export COPYFILE_DISABLE=1
 
 top=$work/root
 app=$top/Applications/ceessh.app/Contents
-mkdir -p "$top/opt/ceessh" "$app/MacOS" "$top/Library/LaunchDaemons" "$top/Library/LaunchAgents" "$top/private/etc/paths.d"
+mkdir -p "$top/opt/ceessh" "$app/MacOS" "$app/Resources" "$top/Library/LaunchDaemons" "$top/Library/LaunchAgents" "$top/private/etc/paths.d"
 install -m 755 "$server" "$top/opt/ceessh/ceesshd"
 install -m 755 "$root/install/ceesshctl" "$top/opt/ceessh/ceesshctl"
-install -m 644 "$root/install/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" "$top/opt/ceessh/"
+install -m 644 "$root/install/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" \
+    "$root/settings/NOTICES.txt" "$top/opt/ceessh/"
 install -m 755 "$tray" "$app/MacOS/ceessh"
 sed "s/VERSION/$version/" "$here/Info.plist" > "$app/Info.plist"
+install -m 644 "$here/ceessh.icns" "$app/Resources/"
 # The settings app is one of its own, inside the menu bar's, which has no window and no place in the Dock.
 form="$app/Helpers/ceessh Settings.app"
-mkdir -p "$form/Contents/MacOS"
+mkdir -p "$form/Contents/MacOS" "$form/Contents/Resources"
 install -m 755 "$settings" "$form/Contents/MacOS/ceessh-settings"
 sed "s/VERSION/$version/" "$here/Settings.plist" > "$form/Contents/Info.plist"
+install -m 644 "$here/ceessh.icns" "$form/Contents/Resources/"
 install -m 644 "$here/com.ceesafe.ceesshd.plist" "$top/Library/LaunchDaemons/"
 install -m 644 "$here/com.ceesafe.ceessh.tray.plist" "$top/Library/LaunchAgents/"
 echo /opt/ceessh > "$top/private/etc/paths.d/ceessh"
