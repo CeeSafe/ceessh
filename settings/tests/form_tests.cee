@@ -135,3 +135,50 @@ fn windowsIsShownAsItIs() {
     let there = at(given, "PermitRootLogin");
     assert(choiceValue(given.entries[there].field.choices, given.entries[there].choice) == "prohibit-password");
 }
+
+/// The first value counts: the file's own before an `Include` stays the user's to change.
+@test
+fn whatStandsBeforeAnIncludeIsNotLocked() {
+    let folder = TestFolder.create();
+    let inner = folder.write("inner", "PasswordAuthentication yes\nMaxSessions 3\nAllowUsers b\n");
+    var text = String.from("PasswordAuthentication no\nAllowUsers a\nInclude ");
+    text.append(inner.view());
+    text.append("\nMaxSessions 4\n");
+    let form = readForm(folder.write("c", text.view()).view(), false);
+    let passwords = borrow form.entries[at(form, "PasswordAuthentication")];
+    assert(passwords.locked.length == 0 && !passwords.on);
+    assert(form.entries[at(form, "MaxSessions")].locked.view().startsWith("Set to 3 in "));
+    // These add up, so both count.
+    assert(form.entries[at(form, "AllowUsers")].locked.length > 0);
+}
+
+@test
+fn wildcardsStandInFoldersToo() {
+    if (isWindows()) {
+        return;
+    }
+    let folder = TestFolder.create();
+    for (name in ["x1", "x2", "y1"]) { assert(Directory.create(folder.file(name).view()).isOk()); }
+    folder.write("x2/s.conf", "MaxSessions 7\n");
+    folder.write("y1/s.conf", "MaxSessions 8\n");
+    var text = String.from("Include ");
+    text.append(folder.file("x*/s.conf").view());
+    let form = readForm(folder.write("c", text.view()).view(), false);
+    assert(form.entries[at(form, "MaxSessions")].locked.view().startsWith("Set to 7 in "));
+}
+
+/// A list that is too long for its field is not cut by saving something else.
+@test
+fn longValuesStayWhole() {
+    let folder = TestFolder.create();
+    var text = String.from("DenyUsers");
+    for (_ in 0..400) { text.append(" somebody"); }
+    text.append("\nPort 22\n");
+    var form = readForm(folder.write("c", text.view()).view(), false);
+    assert(form.entries[at(form, "DenyUsers")].locked.length > 0);
+    assert(form.changes() == 0);
+    let port = at(form, "Port");
+    form.entries[port].text = LongText.of("23");
+    let now = form.proposed();
+    assert(now.length == text.length && now.view().endsWith(" somebody\nPort 23\n"));
+}

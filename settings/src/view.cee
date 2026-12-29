@@ -152,7 +152,20 @@ impl<region r> WindowApp for App<r> {
     VStack {
         HStack {
             sidebar(mut ui, app.form, app.group, mut act);
-            groupView(mut ui, mut app.form, app.group);
+            if (busy) {
+                // No fields: what is typed now would not be in the file that is being saved.
+                VStack {
+                    ProgressView();
+                    Text("Saving. The system asks for an administrator's permission.").foregroundColor(Color.secondary);
+                }
+                    .spacing(14.0)
+                    .center()
+                    .justify(Justify.Center)
+                    .maxWidth()
+                    .maxHeight();
+            } else {
+                groupView(mut ui, mut app.form, app.group);
+            }
         }
             .spacing(0.0)
             .alignTop()
@@ -345,7 +358,6 @@ impl<region r> WindowApp for App<r> {
     let n = app.form.changes();
     HStack {
         if (busy) {
-            ProgressView();
             Text("Saving…");
         } else if (app.note.length > 0 && (n == 0 || app.noteIsBad)) {
             Text(app.note.view()).foregroundColor(if (app.noteIsBad) Color.red else Color.primary).maxWidth();

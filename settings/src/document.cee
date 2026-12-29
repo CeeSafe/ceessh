@@ -41,30 +41,31 @@ impl Document {
         return out;
     }
 
-    /// What the main section's `Include` lines name.
-    fn includes(borrow this) -> Vector<String> {
+    /// The files that the `Include` in line `at` names.
+    fn included(borrow this, at: usize) -> Vector<String> {
         var out = Vector<String>.create();
-        for (i in 0..this.mainEnd()) {
-            let line = this.lines[i].view();
-            if (keywordIn(line).view() != "include") { continue; }
-            var words = Vector<String>.create();
-            if (splitWords(line, mut words).isOk()) {
-                for (k in 1..words.length) { out.push(words[k].clone()); }
-            }
+        var words = Vector<String>.create();
+        if (splitWords(this.lines[at].view(), mut words).isErr()) {
+            return out;
+        }
+        for (k in 1..words.length) {
+            for (f in filesLike(words[k].view()).view()) { out.push(f.clone()); }
         }
         return out;
     }
 
+    /// Whether line `at` sets `f`.
+    fn sets(borrow this, at: usize, f: borrow Field) -> bool {
+        let line = this.lines[at].view();
+        return keywordIn(line).view() == lowerAscii(f.keyword).view() &&
+            (f.kind != Kind.Subsystem || subsystemIn(line).view() == f.choices);
+    }
+
     /// The main section's lines that set `f`.
     fn linesOf(borrow this, f: borrow Field) -> Vector<usize> {
-        let name = lowerAscii(f.keyword);
         var out = Vector<usize>.create();
         for (i in 0..this.mainEnd()) {
-            let line = this.lines[i].view();
-            if (keywordIn(line).view() == name.view() &&
-                (f.kind != Kind.Subsystem || subsystemIn(line).view() == f.choices)) {
-                out.push(i);
-            }
+            if (this.sets(i, f)) { out.push(i); }
         }
         return out;
     }

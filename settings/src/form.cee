@@ -49,11 +49,12 @@ impl<region r> Entry<r> {
         _ => true,
     };
 
-    fn changed(borrow this) -> bool => match (this.field.kind) {
+    /// One that is locked never is: its field may not even hold the whole value.
+    fn changed(borrow this) -> bool => this.locked.length == 0 && (match (this.field.kind) {
         Kind.Flag | Kind.Subsystem => this.on != this.wasOn,
         Kind.Choice => this.choice != this.wasChoice,
         _ => this.text.view().trim() != this.wasText.view(),
-    };
+    });
 
     /// The value for the file.
     fn value(borrow this) -> String => match (this.field.kind) {
@@ -177,30 +178,49 @@ fn readForm(path: StringView, windows: bool) -> Form<static> {
     form.rules = document.matchLines();
     let usual = Config.defaults();
     for (f in allFields(windows).view()) { form.entries.push(entryOf(f, config, usual, document, windows)); }
-    form.lockIncluded(document, 0);
+    var settled = Vector<bool>.create();
+    for (_ in 0..form.entries.length) { settled.push(false); }
+    form.lockIncluded(document, null, mut settled, 0);
     return form;
 }
 
 impl<region r> Form<r> {
-    /// What an included file sets is changed there: the first value of a setting is the one that counts.
-    fn lockIncluded(borrow mut this, document: borrow Document, depth: u32) {
-        if (depth == 16) {
-            return;
-        }
-        for (pattern in document.includes().view()) {
-            for (file in filesLike(pattern.view()).view()) {
-                let text = readText(file.view()) ?? { continue; };
-                let inner = Document.of(text.view());
-                for (i in 0..this.entries.length) {
-                    let there = inner.value(this.entries[i].field) ?? { continue; };
-                    if (this.entries[i].locked.length > 0) { continue; }
-                    var why = String.create();
-                    let shown = there.view();
-                    let name = file.view();
-                    why.format($"Set to {shown} in {name}: change it there.");
-                    this.entries[i].locked = why;
+    /// Goes through the main section in the server's order. The first value of a setting counts, so one that an included
+    /// file gives first is changed there; settings that add up are too, wherever one of them stands.
+    fn lockIncluded(
+        borrow mut this,
+        document: borrow Document,
+        file: StringView?,
+        settled: borrow mut Vector<bool>,
+        depth: u32,
+    ) {
+        for (at in 0..document.mainEnd()) {
+            let line = document.lines[at].view();
+            let name = keywordIn(line);
+            if (name.length == 0) {
+                continue;
+            }
+            if (name.view() == "include") {
+                if (depth == 16) { continue; }
+                for (path in document.included(at).view()) {
+                    let text = readText(path.view()) ?? { continue; };
+                    this.lockIncluded(Document.of(text.view()), Some(path.view()), mut settled, depth + 1);
                 }
-                this.lockIncluded(inner, depth + 1);
+                continue;
+            }
+            for (i in 0..this.entries.length) {
+                let f = this.entries[i].field;
+                if (settled[i] || !document.sets(at, f)) { continue; }
+                if (file is Some(path)) {
+                    let shown = document.value(f) ?? String.create();
+                    let value = shown.view();
+                    var why = String.create();
+                    why.format($"Set to {value} in {path}: change it there.");
+                    this.entries[i].locked = why;
+                    settled[i] = true;
+                } else if (f.kind != Kind.More && f.kind != Kind.Each) {
+                    settled[i] = true;
+                }
             }
         }
     }

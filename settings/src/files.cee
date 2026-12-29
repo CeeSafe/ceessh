@@ -74,24 +74,49 @@ fn wholePath(path: StringView) -> String {
     return out;
 }
 
-/// The files an `Include` names. As on the server, but wildcards stand in the last part of a path alone.
+/// The files an `Include` names, in the server's order: on Windows wildcards stand in the last part of a path alone, and
+/// elsewhere in any part.
 fn filesLike(pattern: StringView) -> Vector<String> {
-    var out = Vector<String>.create();
     let whole = wholePath(pattern);
     let text = whole.view();
-    let slash = (text.lastIndexOf("/") ?? 0).max(text.lastIndexOf("\\") ?? 0);
-    let part = text[slash + 1..];
-    if (part.indexOf("*").isNull() && part.indexOf("?").isNull()) {
-        // Not File.status, which Windows does not have.
-        if (File.open(text).isOk()) { out.push(whole.clone()); }
-        return out;
+    let slash = (text.lastIndexOf("/") ?? 0).max(if (isWindows()) text.lastIndexOf("\\") ?? 0 else 0);
+    var found = Vector<String>.create();
+    if (isWindows()) {
+        found.push(String.from(text[..slash + 1]));
+        found = namesUnder(found, text[slash + 1..], "");
+    } else {
+        found.push(String.create());
+        for (part in text[1..].split("/")) { found = namesUnder(found, part, "/"); }
     }
-    let Ok(names) = Directory.list(text[..slash + 1]) else { return out; };
-    for (n in names.view()) {
-        if (matches(part, n.view()) && (!n.view().startsWith(".") || part.startsWith("."))) {
-            var path = String.from(text[..slash + 1]);
-            path.append(n.view());
-            out.push(path);
+    found.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+    var out = Vector<String>.create();
+    for (f in found.view()) {
+        // Not File.status, which Windows does not have.
+        if (File.open(f.view()).isOk()) { out.push(f.clone()); }
+    }
+    return out;
+}
+
+/// What `part` names in each of `folders`, there or not if it has no wildcard.
+fn namesUnder(folders: borrow Vector<String>, part: StringView, mark: StringView) -> Vector<String> {
+    let plain = part.indexOf("*").isNull() && part.indexOf("?").isNull();
+    var out = Vector<String>.create();
+    for (folder in folders.view()) {
+        var before = folder.clone();
+        before.append(mark);
+        if (plain) {
+            before.append(part);
+            out.push(before);
+            continue;
+        }
+        let Ok(names) = Directory.list(before.view()) else { continue; };
+        for (n in names.view()) {
+            // A pattern finds a hidden file only by its dot, as in a shell.
+            if (matches(part, n.view()) && (!n.view().startsWith(".") || part.startsWith("."))) {
+                var path = before.clone();
+                path.append(n.view());
+                out.push(path);
+            }
         }
     }
     return out;
