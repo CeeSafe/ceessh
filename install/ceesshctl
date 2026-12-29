@@ -28,6 +28,39 @@ say() { echo "ceesshctl: $*"; }
 fail() { echo "ceesshctl: $*" >&2; exit 1; }
 needRoot() { [ "$(id -u)" = 0 ] || fail "run with sudo"; }
 
+# The TCP ports that the configuration names, 22 without one, each with where ceessh listens on it: an IPv4 address,
+# `v6` for one of IPv6, or `any` for all addresses and for a name.
+ports() {
+    "$server" -T -f "$config" 2>/dev/null | awk '
+        function where(a) {
+            if (a ~ /^(\*|0\.0\.0\.0|\[?::\]?)$/) return "any"
+            return a ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ ? a : a ~ /:/ ? "v6" : "any"
+        }
+        $1 == "port" { port[++n] = $2 + 0 }
+        $1 == "listenaddress" {
+            named = 1
+            if ($2 ~ /^[^:]*:[0-9]+$/ || $2 ~ /\]:[0-9]+$/) {
+                own = $2; sub(/.*:/, "", own); sub(/:[0-9]+$/, "", $2); print own + 0, where($2)
+            } else bare[where($2)] = 1
+        }
+        END {
+            if (!named) bare["any"] = 1
+            if (!n) port[n = 1] = 22
+            for (w in bare) for (i = 1; i <= n; i++) print port[i], w
+        }'
+}
+
+# Whether something listens on one of them there; $1 may ask for `any`. A server on another address is not in the way,
+# one on all addresses is.
+portTaken() {
+    ports | {
+        while read -r port where; do
+            ! listening "$port" "${1:-$where}" || exit 0
+        done
+        exit 1
+    }
+}
+
 # The system's part: what starts and stops services, and which of them are OpenSSH's.
 if [ -n "$mac" ]; then
     label=com.ceesafe.ceesshd
@@ -54,7 +87,12 @@ if [ -n "$mac" ]; then
     }
     keepOff() { launchctl disable system/$label; }
     restartServer() { launchctl kickstart -k system/$label >/dev/null; }
-    portTaken() { netstat -anp tcp | awk '$NF == "LISTEN" && $4 ~ /[.]22$/ { n = 1 } END { exit !n }'; }
+    listening() {
+        netstat -anp tcp | awk -v p="$1" -v w="$2" '
+            $NF == "LISTEN" && $4 ~ ("[.]" p "$") &&
+                (w == "any" || $4 ~ /^[*]/ || $4 == w "." p || w == "v6" && $1 ~ /6/) { n = 1 }
+            END { exit !n }'
+    }
     # Remote Login, in the system's settings: launchd listens, and starts OpenSSH's server for each connection.
     opensshUnits() { ! loaded com.openssh.sshd || echo "com.openssh.sshd enabled active"; }
     stopUnit() {
@@ -73,8 +111,18 @@ else
     stopServer() { systemctl stop ceesshd.service; }
     keepOff() { systemctl disable ceesshd.service >/dev/null 2>&1; }
     restartServer() { systemctl restart ceesshd.service; }
-    # Whether something listens on TCP port 22 (0x16), by the kernel's tables.
-    portTaken() { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '$2 ~ /:0016$/ && $4 == "0A" { n = 1 } END { exit !n }'; }
+    # By the kernel's tables, in hexadecimal: 127.0.0.1:22 is 0100007F:0016, and an address of IPv6 has 32 digits.
+    listening() {
+        address=$2
+        case "$2" in
+            *.*) address=$(printf '%02X%02X%02X%02X' $(printf '%s\n' "$2" | awk -F. '{ print $4 + 0, $3 + 0, $2 + 0, $1 + 0 }')) ;;
+        esac
+        cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
+            awk -v p="$(printf ':%04X' "$1")" -v w="$address" '
+                $4 == "0A" && $2 ~ (p "$") &&
+                    (w == "any" || $2 ~ /^0+:/ || $2 == w p || w == "v6" && length($2) > 13) { n = 1 }
+                END { exit !n }'
+    }
     # OpenSSH's units that are in use, one line for each: name, enabled or not, active or not. The socket comes first:
     # while it is there it starts the service again.
     opensshUnits() {
@@ -210,7 +258,7 @@ replace() {
     mkdir -p "$state"
     printf '%s\n' "$units" > "$state/replaced"
     printf '%s\n' "$units" | while read -r unit _ _; do stopUnit "$unit" </dev/null; done
-    if startServer && sleep 2 && running && portTaken; then
+    if startServer && sleep 2 && running && portTaken any; then
         say "ceessh serves in place of OpenSSH's server. Try a new login before you close this one;"
         say "'sudo ceesshctl restore' goes back."
         return 0
@@ -252,10 +300,11 @@ configure() {
     exit 6
 }
 
-# 3 when another server has the port: the tray says so.
+# 3 when another server has a port of ceessh's: the tray says so.
 start() {
     if ! running && portTaken; then
-        echo "ceesshctl: port 22 has another SSH server; 'sudo ceesshctl replace' puts ceessh in its place" >&2
+        echo "ceesshctl: another server has port $(ports | cut -d' ' -f1 | sort -un | paste -sd ' ' -). If that is OpenSSH's, 'sudo ceesshctl replace' puts ceessh" \
+            "in its place; or give ceessh another Port in $config" >&2
         exit 3
     fi
     startServer
@@ -283,6 +332,8 @@ case "${1:-}" in
         if [ "${2:-}" = upgrade ]; then
             if [ -z "$mac" ]; then systemctl try-restart ceesshd.service; elif loaded $label; then restartServer; fi
         elif [ -n "$(opensshUnits)" ] || portTaken; then
+            # Or launchd starts it with the machine, again and again. `start` turns it on.
+            [ -z "$mac" ] || keepOff
             say "port 22 has an SSH server already, and it stays. To put ceessh in its place: sudo ceesshctl replace"
         else
             startServer || say "ceessh did not start: see $log"
