@@ -257,6 +257,9 @@ impl RsyncRequest {
         if (here.length > 1) { r.here.push(here); }
         if (there.length > 1) { r.there.push(there); }
         if (r.view.itemized) { r.there.push(String.from("--log-format=%i")); }
+        // What is deleted here is told by the side that deletes.
+        if (r.download && f.letters['v' as usize] > 0) { r.here.push(String.from("-v")); }
+        if (r.download && r.view.itemized) { r.here.push(String.from("--log-format=%i")); }
         for (o in both.view()) {
             r.here.push(o.clone());
             r.there.push(o.clone());
@@ -590,6 +593,7 @@ fn forShell(name: StringView, wild: bool) -> Result<String, String> {
     // Not an option.
     if (name.startsWith("-")) { out.append("./"); }
     var i: usize = 0;
+    var before: u8 = 0;
     for (c in name.bytes()) {
         if (c < 32 || c == 127) {
             return Err(String.from("a name for the server has a control character"));
@@ -597,9 +601,12 @@ fn forShell(name: StringView, wild: bool) -> Result<String, String> {
         let plain = isNameByte(
             c,
         ) || c >= 0x80 || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == '=' ||
-            c == ',' || (c == '~' && i == 0) || (wild && (c == '*' || c == '?' || c == '[' || c == ']'));
+            c == ',' || (c == '~' && i == 0) || (wild && (c == '*' || c == '?' || c == '[' || c == ']')) ||
+            // `[!a]`: any other than these.
+            (wild && before == '[' && (c == '!' || c == '^'));
         if (!plain) { out.append("\\"); }
         out.appendUtf8([c][..]);
+        before = c;
         i += 1;
     }
     return Ok(out);

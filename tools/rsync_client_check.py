@@ -225,6 +225,12 @@ def what_it_shows(bed, server):
     has(out, "deleting")
     same(True, (t / "up/src/gone").exists(), "-n changes nothing")
     same("", bed.good(server, f"-aq {far}\\src {bed.me}:{t}/up/"), "-q")
+    # What a download deletes is told by this side, also if it only would.
+    (t / "src/a.txt").unlink()
+    (t / "src/in/ä.txt").unlink()
+    (t / "src/in").rmdir()
+    for options, line in (("-avn", "deleting src/in/ä.txt\n"), ("-ain", "*deleting   src/in/ä.txt\n"), ("-av", "deleting src/in/\n")):
+        has(bed.good(server, f"{options} --delete {bed.me}:{t}/src {far}"), line)
 
 
 @check
@@ -247,6 +253,9 @@ def ways_to_name_files(bed, server):
     bed.good(server, f'-a "{bed.me}:{t}/src/a b" {bed.me}:{t}/src/*.txt {far}\\got')
     bed.good(server, f"-a {far}\\got\\ {bed.me}:{t}/got")
     same({"a b", "a b/in", "one.txt", "two.txt"}, set(tree(t / "got")), "from the server")
+    bed.good(server, f'-a "{bed.me}:{t}/src/[!ax]*.txt" {far}\\other')
+    bed.good(server, f"-a {far}\\other\\ {bed.me}:{t}/other")
+    same({"one.txt", "two.txt"}, set(tree(t / "other")), "all but some")
 
 
 @check

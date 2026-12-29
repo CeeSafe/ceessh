@@ -459,6 +459,7 @@ fn commandsOfTheClient() -> Result<void, TestFailure> {
     for (pair in [
         "-av x me@pc:y|rsync --server -vrlt . y", "-av me@pc:y x|rsync --server --sender -vrlt . y", "-a C:\\x pc:|rsync --server -rlt . .",
         "-a pc:a$b;c ./|rsync --server --sender -rlt . a\\$b\\;c", "-a pc:*.txt x|rsync --server --sender -rlt . *.txt",
+        "-a pc:[!a]!* x|rsync --server --sender -rlt . [!a]\\!*", "-a pc:[^a]^ x|rsync --server --sender -rlt . [^a]\\^", "-a x pc:[!a]|rsync --server -rlt . \\[\\!a\\]",
         "-a x pc:*|rsync --server -rlt . \\*", "-a x pc:~/y|rsync --server -rlt . ~/y", "-a x pc:-y|rsync --server -rlt . ./-y",
         "-a x pc:C:\\y|rsync --server -rlt . C:\\\\y", "-a x [::1]:y|rsync --server -rlt . y", "-ap x pc:y|rsync --server -rltp . y",
         "-aux x pc:y|rsync --server -rltxu . y", "-aux pc:y x|rsync --server --sender -rltx . y",
