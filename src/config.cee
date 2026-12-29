@@ -45,8 +45,8 @@ const KEYWORDS: [StringView; 101] = [
     "X11DisplayOffset number all 10", "X11UseLocalhost flag all yes", "RDomain only:none all none",
 ];
 
-/// A keyword's names in older configurations.
-fn presentName(name: StringView) -> StringView => match (name) {
+/// A keyword's present name, in lower case, for the names of older configurations.
+public fn presentName(name: StringView) -> StringView => match (name) {
     "pubkeyacceptedkeytypes" => "pubkeyacceptedalgorithms",
     "hostbasedacceptedkeytypes" => "hostbasedacceptedalgorithms",
     "challengeresponseauthentication" | "skeyauthentication" => "kbdinteractiveauthentication",
@@ -1021,8 +1021,8 @@ public fn logLevel(name: StringView) -> u32? {
 }
 
 /// The words of a line, up to a comment: separated by blanks (and one `=` after the first), with `"` or `'` around a word
-/// that holds blanks.
-fn splitWords(line: StringView, words: borrow mut Vector<String>) -> Result<void, String> {
+/// that holds blanks. The error says what is wrong with the line.
+public fn splitWords(line: StringView, words: borrow mut Vector<String>) -> Result<void, String> {
     let text = line.bytes();
     var at: usize = 0;
     loop {

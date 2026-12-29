@@ -1,0 +1,125 @@
+// The form's changes to a configuration's text: what it was asked to change, and nothing else.
+
+import ceessh;
+
+fn fieldFor(keyword: StringView, choices: StringView) -> Field<static> {
+    let all = allFields(false);
+    for (i in 0..all.length) {
+        if (all[i].keyword == keyword && (all[i].kind != Kind.Subsystem || all[i].choices == choices)) { return all[i]; }
+    }
+    panic("no such field");
+}
+
+/// `text` with `keyword` set to `value`.
+fn after(text: StringView, keyword: StringView, value: StringView) -> String {
+    var d = Document.of(text);
+    d.set(fieldFor(keyword, "sftp"), value);
+    return d.text();
+}
+
+fn shows(text: StringView, keyword: StringView) -> String => Document.of(text).value(fieldFor(keyword, "sftp")) ?? String.from("(none)");
+
+const USUAL: StringView = "# About this file.\n#Port 22\n#PasswordAuthentication yes\nSubsystem sftp internal-sftp\n\nMatch Group administrators\n    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys\n    PasswordAuthentication no\n";
+
+@test
+fn unchangedTextStays() {
+    for (t in ["", "\n", "Port 22", USUAL, "Port 22\r\nMatch all\r\n"]) { assert(Document.of(t).text().view() == t); }
+}
+
+@test
+fn aNewLineGoesAfterItsComment() {
+    let t = after(USUAL, "Port", "2222");
+    assert(t.view().startsWith("# About this file.\n#Port 22\nPort 2222\n#PasswordAuthentication yes\n"));
+    assert(t.view().endsWith("    PasswordAuthentication no\n"));
+    // Without one, behind the last setting and before the first Match.
+    let u = after(USUAL, "MaxSessions", "3");
+    assert(!u.view().indexOf("internal-sftp\nMaxSessions 3\n\nMatch Group").isNull());
+    assert(after("", "MaxSessions", "3").view() == "MaxSessions 3\n");
+    assert(after("# Nothing.\n", "MaxSessions", "3").view() == "# Nothing.\nMaxSessions 3\n");
+    assert(after("Match all\n  X11Forwarding no\n", "MaxSessions", "3").view().startsWith("MaxSessions 3\nMatch all\n"));
+}
+
+@test
+fn matchBlocksAreLeftAlone() {
+    // The block's own value is not the main section's, neither to show nor to change.
+    assert(shows(USUAL, "PasswordAuthentication").view() == "(none)");
+    let t = after(USUAL, "PasswordAuthentication", "yes");
+    assert(!t.view().indexOf("#PasswordAuthentication yes\nPasswordAuthentication yes\n").isNull());
+    assert(t.view().endsWith("    PasswordAuthentication no\n"));
+    assert(Document.of(USUAL).matchLines()[0].view() == "Group administrators");
+}
+
+@test
+fn aLineKeepsItsLookAndComment() {
+    assert(after("  port = 22   # the usual\nLogLevel INFO\n", "Port", "2222").view() ==
+        "  port = 2222   # the usual\nLogLevel INFO\n");
+    assert(after("Port 22\r\nLogLevel INFO\r\n", "MaxSessions", "3").view() ==
+        "Port 22\r\nLogLevel INFO\r\nMaxSessions 3\r\n");
+    assert(after("Port 22\r\n", "Port", "1 2").view() == "Port 1\r\nPort 2\r\n");
+}
+
+@test
+fn listsAddUp() {
+    let t = "AllowUsers a b\nPort 22\nAllowUsers c # new\n";
+    assert(shows(t, "AllowUsers").view() == "a b c");
+    assert(after(t, "AllowUsers", "a").view() == "AllowUsers a\nPort 22\n");
+    assert(after(t, "Port", "22 2222").view() == "AllowUsers a b\nPort 22\nPort 2222\nAllowUsers c # new\n");
+    assert(after("HostKey \"/a b/k\"\n", "HostKey", "\"/a b/k\" /c").view() == "HostKey \"/a b/k\"\nHostKey /c\n");
+}
+
+@test
+fn anEmptyValueTakesTheLinesAway() {
+    assert(after("Port 22\nMaxSessions 3\nMaxSessions 4\n", "MaxSessions", "").view() == "Port 22\n");
+    // The first of them counts, so it is the one that changes.
+    assert(after("MaxSessions 3\nMaxSessions 4\n", "MaxSessions", "5").view() == "MaxSessions 5\nMaxSessions 4\n");
+}
+
+@test
+fn valuesAreQuoted() {
+    let t = after("", "Banner", "C:\\Program Files\\b.txt");
+    assert(t.view() == "Banner \"C:\\Program Files\\b.txt\"\n");
+    assert(shows(t.view(), "Banner").view() == "C:\\Program Files\\b.txt");
+    assert(shows("ForceCommand echo '#1' # and this\n", "ForceCommand").view() == "echo '#1' # and this");
+}
+
+@test
+fn subsystemsAreApart() {
+    let rsync = fieldFor("Subsystem", "rsync");
+    var d = Document.of("Subsystem sftp sftp-server.exe\nMatch all\n");
+    d.set(rsync, "internal-rsync");
+    assert(d.text().view() == "Subsystem sftp sftp-server.exe\nSubsystem rsync internal-rsync\nMatch all\n");
+    d.set(fieldFor("Subsystem", "sftp"), "");
+    assert(d.text().view() == "Subsystem rsync internal-rsync\nMatch all\n");
+}
+
+@test
+fn olderNamesAreKnown() {
+    let t = "ChallengeResponseAuthentication no\n";
+    assert(shows(t, "KbdInteractiveAuthentication").view() == "no");
+    assert(after(t, "KbdInteractiveAuthentication", "yes").view() == "ChallengeResponseAuthentication yes\n");
+}
+
+/// Every setting of the form is one the server has, and a menu's values are all good.
+@test
+fn theServerKnowsEverySetting() {
+    let usual = Config.defaults();
+    let all = allFields(false);
+    for (i in 0..all.length) {
+        let f = borrow all[i];
+        assert(f.group < GROUPS);
+        if (f.kind == Kind.Subsystem) { continue; }
+        let _ = usual.words(lowerAscii(f.keyword).view());
+        if (f.kind != Kind.Choice) { continue; }
+        for (n in 0..choiceNames(f.choices).length) {
+            var line = String.from(f.keyword);
+            line.append(" ");
+            line.append(choiceValue(f.choices, n));
+            var source = ConfigSource.create();
+            assert(source.addOption(line.view()).isOk());
+            assert(Config.from(source, null).isOk());
+        }
+        let name = lowerAscii(f.keyword);
+        let given = usual.words(name.view());
+        assert(!choiceAt(f.choices, given[0].view()).isNull());
+    }
+}

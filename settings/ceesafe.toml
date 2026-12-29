@@ -1,0 +1,19 @@
+[package]
+name = "ceessh_settings"
+version = "0.1.8"
+kind = "executable"
+sources = ["src"]
+tests = ["tests"]
+# Newer than the server's: CeeUI's window needs it.
+ceesafec = ">=0.95.127"
+out-of-memory = "panic"
+# Windows: linked for the GUI subsystem, so it opens no console window (CeeSafe ADR 0151).
+windowed = true
+# Asking for an administrator's rights, and the service; stubs elsewhere.
+c = ["c/settings_win.c", "../tray/c/tray_win.c"]
+
+[dependencies]
+ceessh = { path = ".." }
+ceeui = { git = "https://github.com/CeeSafe/CeeUI.git", rev = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5", dir = "ceeui" }
+ceeui_fonts = { git = "https://github.com/CeeSafe/CeeUI.git", rev = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5", dir = "ceeui-fonts" }
+ceeui_desktop = { git = "https://github.com/CeeSafe/CeeUI.git", rev = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5", dir = "ceeui-desktop" }

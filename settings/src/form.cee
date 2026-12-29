@@ -1,0 +1,383 @@
+// The form's state: what each setting is in the file and what it has become, and the text that the changes make. What a
+// value may be, the server's own reader says.
+
+import ceessh;
+import ceeui;
+
+const LONG_TEXT: usize = 2048;
+
+/// A field's text, with room for a list of algorithms.
+struct LongText {
+    store: [u8; 2048];
+    length: usize;
+
+    fn of(text: StringView) -> LongText {
+        var t = LongText { store: [0u8; 2048], length: text.length.min(LONG_TEXT) };
+        let from = text.bytes();
+        for (i in 0..t.length) { t.store[i] = from[i]; }
+        return t;
+    }
+
+    fn view(borrow this) -> StringView => StringView.fromUtf8(this.store[0..this.length]) ?? "";
+}
+
+impl FieldStorage for LongText {
+    fn binding(borrow mut this) -> FieldBinding =>
+        FieldBinding { bytes: borrow mut this.store[..], length: borrow mut this.length, edit: null };
+}
+
+/// A setting as the form has it.
+struct Entry<region r> {
+    field: Field<r>;
+    on: bool;
+    choice: usize;
+    text: LongText;
+    wasOn: bool;
+    wasChoice: usize;
+    wasText: String;
+    /// What counts while the field is empty.
+    usual: String;
+    /// Why it cannot be changed here; empty if it can.
+    locked: String;
+    /// What the server says about the value; empty if it is good.
+    problem: String;
+}
+
+impl<region r> Entry<r> {
+    fn isText(borrow this) -> bool => match (this.field.kind) {
+        Kind.Flag | Kind.Choice | Kind.Subsystem => false,
+        _ => true,
+    };
+
+    /// One that is locked never is: its field may not even hold the whole value.
+    fn changed(borrow this) -> bool => this.locked.length == 0 && (match (this.field.kind) {
+        Kind.Flag | Kind.Subsystem => this.on != this.wasOn,
+        Kind.Choice => this.choice != this.wasChoice,
+        _ => this.text.view().trim() != this.wasText.view(),
+    });
+
+    /// The value for the file.
+    fn value(borrow this) -> String => match (this.field.kind) {
+        Kind.Flag => String.from(if (this.on) "yes" else "no"),
+        Kind.Subsystem => {
+            var out = String.from(if (this.on) "internal-" else "");
+            if (this.on) { out.append(this.field.choices); }
+            out
+        }
+        Kind.Choice => String.from(choiceValue(this.field.choices, this.choice)),
+        _ => String.from(this.text.view().trim()),
+    };
+
+    /// The change in words: `Port: 22 → 2222`.
+    fn change(borrow this) -> String {
+        var out = String.from(this.field.title);
+        out.append(": ");
+        match (this.field.kind) {
+            Kind.Flag | Kind.Subsystem => { out.append(if (this.on) "off → on" else "on → off"); }
+            Kind.Choice => {
+                let names = choiceNames(this.field.choices);
+                out.append(names[this.wasChoice]);
+                out.append(" → ");
+                out.append(names[this.choice]);
+            }
+            _ => {
+                out.append(if (this.wasText.length > 0) this.wasText.view() else this.usual.view());
+                out.append(" → ");
+                let now = this.text.view().trim();
+                out.append(if (now.length > 0) now else this.usual.view());
+            }
+        }
+        return out;
+    }
+
+    /// Asks the server's reader about the value.
+    fn check(borrow mut this) {
+        this.problem = String.create();
+        if (!this.isText() || !this.changed()) {
+            return;
+        }
+        let value = this.value();
+        if (value.length == 0) {
+            return;
+        }
+        var d = Document.of("");
+        d.set(this.field, value.view());
+        var source = ConfigSource.create();
+        for (l in d.lines.view()) {
+            if (source.addOption(l.view()) is Err(e)) {
+                this.problem = aboutThis(e);
+                return;
+            }
+        }
+        if (Config.from(source, null) is Err(e)) { this.problem = aboutThis(e); }
+    }
+}
+
+/// What the server's reader says of a line, `Port is not a port`, for the field that has the name already.
+fn aboutThis(e: borrow ConfigError) -> String {
+    var out = String.from("This ");
+    out.append(match (e.message.view().splitOnce(" ")) { Some(h) => h.right, null => e.message.view() });
+    return out;
+}
+
+/// The configuration's files, with `text` in place of the main one's.
+struct Overlay<region r> {
+    path: StringView<r>;
+    text: StringView<r>;
+}
+
+impl<region r> ConfigFiles for Overlay<r> {
+    fn read(borrow this, path: StringView) -> String? =>
+        if (path == this.path) Some(String.from(this.text)) else readText(path);
+
+    fn matching(borrow this, pattern: StringView) -> Vector<String> => filesLike(pattern);
+}
+
+/// The configuration that `text` makes in the place of the file `path`.
+fn configOf(path: StringView, text: StringView) -> Result<Config, ConfigError> {
+    var source = ConfigSource.create();
+    source.addFile(Overlay { path: path, text: text }, path)?;
+    return Config.from(source, null);
+}
+
+struct Form<region r> {
+    path: String;
+    windows: bool;
+    /// The file's text as it was read.
+    original: String;
+    entries: Vector<Entry<r>>;
+    /// The conditions of the `Match` blocks.
+    rules: Vector<String>;
+    /// Why the file cannot be shown; empty if it can.
+    broken: String;
+}
+
+fn readForm(path: StringView, windows: bool) -> Form<static> {
+    var form = Form {
+        path: String.from(path),
+        windows: windows,
+        original: String.create(),
+        entries: Vector<Entry<static>>.create(),
+        rules: Vector<String>.create(),
+        broken: String.create(),
+    };
+    form.original = readText(path) ?? {
+        form.broken = String.from("The file cannot be read: ");
+        form.broken.append(path);
+        return form;
+    };
+    let config = match (configOf(path, form.original.view())) {
+        Ok(c) => c,
+        Err(e) => {
+            form.broken = String.from("The server cannot use this file. Mend it in a text editor first. ");
+            form.broken.append(e.text().view());
+            return form;
+        }
+    };
+    let document = Document.of(form.original.view());
+    form.rules = document.matchLines();
+    let usual = Config.defaults();
+    for (f in allFields(windows).view()) { form.entries.push(entryOf(f, config, usual, document, windows)); }
+    var settled = Vector<bool>.create();
+    for (_ in 0..form.entries.length) { settled.push(false); }
+    form.lockIncluded(document, null, mut settled, 0);
+    return form;
+}
+
+impl<region r> Form<r> {
+    /// Goes through the main section in the server's order. The first value of a setting counts, so one that an included
+    /// file gives first is changed there; settings that add up are too, wherever one of them stands.
+    fn lockIncluded(
+        borrow mut this,
+        document: borrow Document,
+        file: StringView?,
+        settled: borrow mut Vector<bool>,
+        depth: u32,
+    ) {
+        for (at in 0..document.mainEnd()) {
+            let line = document.lines[at].view();
+            let name = keywordIn(line);
+            if (name.length == 0) {
+                continue;
+            }
+            if (name.view() == "include") {
+                if (depth == 16) { continue; }
+                for (path in document.included(at).view()) {
+                    let text = readText(path.view()) ?? { continue; };
+                    this.lockIncluded(Document.of(text.view()), Some(path.view()), mut settled, depth + 1);
+                }
+                continue;
+            }
+            for (i in 0..this.entries.length) {
+                let f = this.entries[i].field;
+                if (settled[i] || !document.sets(at, f)) { continue; }
+                if (file is Some(path)) {
+                    let shown = document.value(f) ?? String.create();
+                    let value = shown.view();
+                    var why = String.create();
+                    why.format($"Set to {value} in {path}: change it there.");
+                    this.entries[i].locked = why;
+                    settled[i] = true;
+                } else if (f.kind != Kind.More && f.kind != Kind.Each) {
+                    settled[i] = true;
+                }
+            }
+        }
+    }
+
+    fn changes(borrow this) -> usize {
+        var n: usize = 0;
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].changed()) { n += 1; }
+        }
+        return n;
+    }
+
+    /// Whether group `g` has a change, and one with a fault.
+    fn changedIn(borrow this, g: usize) -> bool {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].field.group == g && this.entries[i].changed()) { return true; }
+        }
+        return false;
+    }
+
+    fn faultyIn(borrow this, g: usize) -> bool {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].field.group == g && this.entries[i].problem.length > 0) { return true; }
+        }
+        return false;
+    }
+
+    /// The first group with a fault.
+    fn faulty(borrow this) -> usize? {
+        for (g in 0..GROUPS) {
+            if (this.faultyIn(g)) { return Some(g); }
+        }
+        return null;
+    }
+
+    /// The file's text with the changes.
+    fn proposed(borrow this) -> String {
+        var d = Document.of(this.original.view());
+        for (i in 0..this.entries.length) {
+            let e = borrow this.entries[i];
+            if (e.changed()) { d.set(e.field, e.value().view()); }
+        }
+        return d.text();
+    }
+
+    /// Why the changes cannot be saved; null if they can.
+    fn refusal(borrow this) -> String? {
+        let text = this.proposed();
+        match (configOf(this.path.view(), text.view())) {
+            Err(e) => { return Some(e.text()); }
+            Ok(c) => {
+                if (c.waysIn().length == 0) { return Some(String.from("Nobody could sign in with these settings.")); }
+            }
+        }
+        return null;
+    }
+
+    /// What to know before saving.
+    fn warnings(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (i in 0..this.entries.length) {
+            let e = borrow this.entries[i];
+            if (!e.changed()) { continue; }
+            let set = e.value().length > 0;
+            let text = match (e.field.keyword) {
+                "Port" =>
+                    if (this.windows) "Windows Firewall lets clients in on port 22 only: allow another port there yourself. Clients must name the new port."
+                        else "Clients must name the new port.",
+                "ListenAddress" | "AddressFamily" => "Clients can no longer connect to an address that is left out.",
+                "PasswordAuthentication" => if (e.on) "" else "Passwords stop working. Be sure that a key works first.",
+                "PubkeyAuthentication" => if (e.on) "" else "Keys stop working.",
+                "AuthenticationMethods" => if (set) "Whoever cannot do what this asks for cannot sign in." else "",
+                "AllowUsers" | "AllowGroups" => if (set) "Everyone who is not on the list is shut out." else "",
+                "DenyUsers" | "DenyGroups" =>
+                    if (set) "Those on the list are shut out, you too if you are on it." else "",
+                "PermitEmptyPasswords" => if (e.on) "Anyone can sign in to an account that has no password." else "",
+                "ChrootDirectory" | "ForceCommand" =>
+                    if (set) "This holds for everyone, you too: no one gets an ordinary shell." else "",
+                "AuthorizedKeysFile" => "Keys that are only in the files used so far stop working.",
+                _ => "",
+            };
+            if (text.length > 0) { out.push(String.from(text)); }
+        }
+        return out;
+    }
+}
+
+/// A menu's place for a value, which may be written in another way than the menu has it.
+fn choiceOf(f: borrow Field, value: StringView) -> usize? => choiceAt(f.choices, match (value) {
+    "all" => "yes",
+    "DEBUG1" | "debug1" => "DEBUG",
+    other => other,
+});
+
+fn entryOf<region r>(
+    f: Field<r>, config: borrow Config, usual: borrow Config, document: borrow Document,
+    windows: bool,
+) -> Entry<r> {
+    var e = Entry {
+        field: f,
+        on: false,
+        choice: 0,
+        text: LongText.of(""),
+        wasOn: false,
+        wasChoice: 0,
+        wasText: String.create(),
+        usual: String.create(),
+        locked: String.create(),
+        problem: String.create(),
+    };
+    let name = lowerAscii(f.keyword);
+    match (f.kind) {
+        Kind.Flag => { e.on = config.flag(name.view()); }
+        Kind.Subsystem => { e.on = !document.value(f).isNull(); }
+        Kind.Choice => {
+            let words = config.words(name.view());
+            // While nothing is said about administrators, Windows' server takes their passwords too.
+            let open = windows && f.keyword == "PermitRootLogin" && !config.has(name.view());
+            match (choiceOf(f, if (open) "yes" else words[0].view())) {
+                Some(c) => { e.choice = c; }
+                null => {
+                    e.locked = String.from("Set in the file to ");
+                    e.locked.append(words[0].view());
+                }
+            }
+        }
+        _ => {
+            let text = document.value(f) ?? String.create();
+            if (text.length > LONG_TEXT) { e.locked = String.from("Too long to show here: change it in the file."); }
+            e.text = LongText.of(text.view());
+            e.wasText = text;
+            e.usual = usualText(f, usual.words(name.view()));
+        }
+    }
+    e.wasOn = e.on;
+    e.wasChoice = e.choice;
+    return e;
+}
+
+/// What an empty field shows.
+fn usualText(f: borrow Field, words: Slice<String>) -> String {
+    match (f.keyword) {
+        "Port" => { return String.from("22"); }
+        "HostKey" => { return String.from("The usual ones"); }
+        "ListenAddress" => { return String.from("All"); }
+        "AllowUsers" | "AllowGroups" => { return String.from("Everyone"); }
+        "Ciphers" | "KexAlgorithms" | "MACs" | "HostKeyAlgorithms" | "PubkeyAcceptedAlgorithms" => {
+            return String.from("The server's choice");
+        }
+        "PermitOpen" | "PermitListen" | "AuthenticationMethods" => { return String.from("Any"); }
+        "RekeyLimit" => { return String.from("As the cipher needs it"); }
+        _ => {}
+    }
+    var out = String.create();
+    for (w in words) {
+        if (out.length > 0) { out.append(" "); }
+        out.append(w.view());
+    }
+    return if (out.length == 0 || out.view() == "none") String.from("None") else out;
+}

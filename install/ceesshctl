@@ -17,6 +17,9 @@ usage: ceesshctl start|stop|restart|status
        ceesshctl replace     serve port 22 in place of OpenSSH's server, with its configuration
        ceesshctl restore     give OpenSSH's server its place back
        ceesshctl uninstall   (macOS) remove ceessh
+       ceesshctl configure FILE OLD NEW
+                             put FILE in the configuration's place: for the settings window, which names the
+                             SHA-256 of the configuration it read and of FILE
 END
     exit 2
 }
@@ -216,6 +219,39 @@ replace() {
     fail "ceessh did not start, and OpenSSH's server has its place back: see $log"
 }
 
+sumOf() {
+    if [ -n "$mac" ]; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1
+}
+
+# Whether the server is up for three seconds on end, within half a minute.
+staysUp() {
+    up=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        if running; then up=$((up + 1)); else up=0; fi
+        [ "$up" -lt 4 ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# The exit code tells the settings window what became of it: 3, one of the files is not the one it knows; 4, the server
+# refuses the new one; 5, it could not be written; 6, the server did not run with it, and the old one is back.
+configure() {
+    new=$config.new
+    trap 'rm -f "$new"' EXIT
+    cat "$1" > "$new" || exit 5
+    [ "$(sumOf "$new")" = "$3" ] && [ "$(sumOf "$config")" = "$2" ] || exit 3
+    "$server" -t -f "$new" || exit 4
+    cp -p "$config" "$config.before-settings" || exit 5
+    # In place, so that it keeps its owner and permissions.
+    cat "$new" > "$config" || { cat "$config.before-settings" > "$config"; exit 5; }
+    running || return 0
+    if restartServer && staysUp; then return 0; fi
+    cat "$config.before-settings" > "$config"
+    restartServer || true
+    exit 6
+}
+
 # 3 when another server has the port: the tray says so.
 start() {
     if ! running && portTaken; then
@@ -229,6 +265,7 @@ case "${1:-}" in
     start) needRoot; start ;;
     stop) needRoot; stopServer ;;
     restart) needRoot; "$server" -t -f "$config"; restartServer ;;
+    configure) needRoot; [ $# = 4 ] || usage; configure "$2" "$3" "$4" ;;
     status) if running; then say "ceessh runs"; else say "ceessh does not run"; exit 1; fi ;;
     replace) needRoot; replace ;;
     restore) needRoot; [ -s "$state/replaced" ] || fail "OpenSSH's server is not replaced"; giveBack; say "OpenSSH's server is back" ;;

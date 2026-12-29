@@ -1,14 +1,15 @@
 #!/bin/sh
 # Makes ceessh's .msi from the programs for one machine type. Needs wixl (msitools).
 #
-#   install/windows/msi.sh <ceesshd.exe> <ceessh-tray.exe> <x64|arm64> <out folder>
+#   install/windows/msi.sh <ceesshd.exe> <ceessh-tray.exe> <ceessh-settings.exe> <x64|arm64> <out folder>
 set -eu
-usage="usage: msi.sh <ceesshd.exe> <ceessh-tray.exe> <x64|arm64> <out folder>"
+usage="usage: msi.sh <ceesshd.exe> <ceessh-tray.exe> <ceessh-settings.exe> <x64|arm64> <out folder>"
 server=${1:?$usage}
 tray=${2:?$usage}
-arch=${3:?$usage}
-mkdir -p "${4:?$usage}"
-out=$(cd "$4" && pwd)
+settings=${3:?$usage}
+arch=${4:?$usage}
+mkdir -p "${5:?$usage}"
+out=$(cd "$5" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/unix/ceesafe.toml")
@@ -16,6 +17,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$server" "$work/ceesshd.exe"
 cp "$tray" "$work/ceessh-tray.exe"
+cp "$settings" "$work/ceessh-settings.exe"
 cp "$here/setup.ps1" "$here/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" "$work/"
 msi="$out/ceessh-$version-$arch.msi"
 

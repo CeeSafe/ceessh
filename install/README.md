@@ -4,7 +4,7 @@
 |---|---|---|---|
 | Debian, Ubuntu (x86-64, ARM64) | `ceessh_VERSION_ARCH.deb` | `linux/packages.sh` (needs dpkg-deb, rpmbuild) | `ceesshctl`, systemd |
 | Fedora and its kin (x86-64, ARM64) | `ceessh-VERSION-1.ARCH.rpm` | the same | the same |
-| Windows 10 1809 and later (x64, ARM64) | `ceessh-VERSION-ARCH.msi` | `windows/msi.sh` (needs wixl) | the icon in the notification area |
+| Windows 10 1809 and later (x64, ARM64) | `ceessh-VERSION-ARCH.msi` | `windows/build.sh` (needs zig), `windows/msi.sh` (needs wixl) | the icon in the notification area |
 | macOS 13 and later (Apple and Intel) | `ceessh-VERSION.pkg` | `macos/build.sh`, `macos/pkg.sh` (on a Mac) | the icon in the menu bar, `ceesshctl` |
 
 **An SSH server that has port 22 keeps it.** Installing ceessh beside one leaves it as it is; taking its place is a step
@@ -32,6 +32,8 @@ is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\Prog
 - **The icon** runs without an administrator's rights. The Windows installer gives the user who installs the rights to
   start and stop this one service; the macOS one lets that user run `ceesshctl start` and `ceesshctl stop` as root
   without a password, and nothing else. Quit leaves the server as it is.
+- **Settings** (the icon's "Settings...") runs without those rights too, and asks for an administrator each time it saves:
+  Windows runs `ceessh-settings --install` as one, macOS `ceesshctl configure`. The Linux packages do not have the window.
 - **Windows' server** can be made on Linux or macOS (`tools/windows.sh`), with ceesafec 0.95.124 or later.
 - **Signing.** `SIGN_APP`, `SIGN_PKG` and `NOTARIZE=1` are for `macos/pkg.sh`. The Windows and Linux packages are not
   signed.
@@ -39,5 +41,6 @@ is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\Prog
 ## Not tried yet
 
 - macOS: installing the `.pkg`, and the server as root (it has served the user who runs it).
+- Saving in the settings window with a real administrator's prompt, on Windows and macOS.
 - Windows: the ARM64 `.msi`, and removing ceessh. "Open log" in the tray needs an administrator, which the tray is not.
 - Linux: the x86-64 `.rpm`.

@@ -1,0 +1,3 @@
+// The icon of ceessh-tray.exe and ceessh-settings.exe: of the file, its shortcut and its windows. tray/assets/make.py
+// draws it.
+1 ICON "ceessh.ico"

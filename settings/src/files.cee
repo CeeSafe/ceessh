@@ -1,0 +1,123 @@
+// The files of the configuration.
+
+import ceessh;
+
+fn isWindows() -> bool {
+    if (cfg("target.windows")) {
+        return true;
+    }
+    return false;
+}
+
+fn readBytes(path: StringView) -> Vector<u8>? {
+    let Ok(var f) = File.open(path) else { return null; };
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let Ok(n) = f.read(mut buffer[..]) else { return null; };
+        if (n == 0) {
+            return Some(out);
+        }
+        out.extend(buffer[..n]);
+        // A configuration is small: what is larger is something else.
+        if (out.length > 1 << 20) {
+            return null;
+        }
+    }
+}
+
+fn readText(path: StringView) -> String? {
+    let bytes = readBytes(path)?;
+    return match (String.fromUtf8(bytes)) {
+        Ok(s) => Some(s),
+        Err(_) => null,
+    };
+}
+
+/// Puts `bytes` in the file in place, so that it keeps its owner and its permissions.
+fn overwrite(path: StringView, bytes: Slice<u8>) -> bool {
+    let Ok(f) = File.openReadWrite(path) else { return false; };
+    return f.writeAt(bytes, 0).isOk() && f.setLength(bytes.length as u64).isOk() && f.syncAll().isOk();
+}
+
+/// The same for a file that may not be there yet.
+fn writeWhole(path: StringView, bytes: Slice<u8>) -> bool {
+    let Ok(var f) = File.create(path) else { return false; };
+    return f.write(bytes).isOk() && f.syncAll().isOk();
+}
+
+fn hexOfSha256(bytes: Slice<u8>) -> String {
+    var out = String.create();
+    for (b in Sha256.of(bytes)[..]) { out.format($"{b:02x}"); }
+    return out;
+}
+
+/// `path` with `__PROGRAMDATA__` in place, and in the folder where the server looks for a file that is not named whole.
+fn wholePath(path: StringView) -> String {
+    let word = "__PROGRAMDATA__";
+    var out = String.create();
+    if (isWindows()) {
+        let data = programData();
+        if (path.startsWith(word)) {
+            out.append(data.view());
+            out.append(path[word.length..]);
+            return out;
+        }
+        if (!(path.startsWith("/") || path.startsWith("\\") || (path.length > 1 && path[1] == ':'))) {
+            out.append(data.view());
+            out.append("\\ssh\\");
+        }
+    } else if (!path.startsWith("/")) {
+        out.append("/etc/ssh/");
+    }
+    out.append(path);
+    return out;
+}
+
+/// The files an `Include` names, in the server's order: on Windows wildcards stand in the last part of a path alone, and
+/// elsewhere in any part.
+fn filesLike(pattern: StringView) -> Vector<String> {
+    let whole = wholePath(pattern);
+    let text = whole.view();
+    let slash = (text.lastIndexOf("/") ?? 0).max(if (isWindows()) text.lastIndexOf("\\") ?? 0 else 0);
+    var found = Vector<String>.create();
+    if (isWindows()) {
+        found.push(String.from(text[..slash + 1]));
+        found = namesUnder(found, text[slash + 1..], "");
+    } else {
+        found.push(String.create());
+        for (part in text[1..].split("/")) { found = namesUnder(found, part, "/"); }
+    }
+    found.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+    var out = Vector<String>.create();
+    for (f in found.view()) {
+        // Not File.status, which Windows does not have.
+        if (File.open(f.view()).isOk()) { out.push(f.clone()); }
+    }
+    return out;
+}
+
+/// What `part` names in each of `folders`, there or not if it has no wildcard.
+fn namesUnder(folders: borrow Vector<String>, part: StringView, mark: StringView) -> Vector<String> {
+    let plain = part.indexOf("*").isNull() && part.indexOf("?").isNull();
+    var out = Vector<String>.create();
+    for (folder in folders.view()) {
+        var before = folder.clone();
+        before.append(mark);
+        if (plain) {
+            before.append(part);
+            out.push(before);
+            continue;
+        }
+        let Ok(names) = Directory.list(before.view()) else { continue; };
+        for (n in names.view()) {
+            // A pattern finds a hidden file only by its dot, as in a shell.
+            if (matches(part, n.view()) && (!n.view().startsWith(".") || part.startsWith("."))) {
+                var path = before.clone();
+                path.append(n.view());
+                out.push(path);
+            }
+        }
+    }
+    return out;
+}

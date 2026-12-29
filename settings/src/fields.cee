@@ -1,0 +1,546 @@
+// What the form shows: the groups, and the settings in each. A setting that does nothing on a system is not shown there.
+// Settings that are not here stay in the file as they are.
+
+/// How a setting is shown, and how its value stands in the file.
+@derive(Equal)
+enum Kind {
+    /// Yes or no: a switch.
+    Flag,
+    /// One of a few values: a menu.
+    Choice,
+    /// One value.
+    Word,
+    /// The rest of the line, written as the file has it.
+    Words,
+    /// Any number of values, on one line or on several, which add up.
+    More,
+    /// The same, each on a line of its own.
+    Each,
+    /// The rest of the line, `#` and all.
+    Line,
+    /// Whether the server answers a subsystem itself: `Subsystem NAME internal-NAME`.
+    Subsystem,
+}
+
+struct Group<region r> {
+    title: StringView<r>;
+    symbol: StringView<r>;
+    /// A line under the title.
+    about: StringView<r>;
+}
+
+struct Field<region r> {
+    group: usize;
+    /// As the file has it.
+    keyword: StringView<r>;
+    title: StringView<r>;
+    hint: StringView<r>;
+    kind: Kind;
+    /// Choice: `value=what is shown`, separated by `|`. Subsystem: its name.
+    choices: StringView<r>;
+    unixOnly: bool;
+}
+
+const GROUPS: usize = 9;
+
+fn groupOf(i: usize) -> Group<static> {
+    return match (i) {
+        0 => Group {
+            title: "Connection",
+            symbol: "network",
+            about: "Where the server listens, and how many may connect at once.",
+        },
+        1 => Group { title: "Signing in", symbol: "key.fill", about: "How people prove who they are." },
+        2 => Group {
+            title: "Who may sign in",
+            symbol: "person.2",
+            about: "Without a list, everyone with an account here may.",
+        },
+        3 => Group {
+            title: "Keys",
+            symbol: "lock.shield",
+            about: "Where the server finds the keys it trusts, and its own.",
+        },
+        4 => Group { title: "Files and commands", symbol: "folder", about: "Copying files, and what a login may run." },
+        5 => Group { title: "Sessions", symbol: "terminal", about: "What a session gets once it is open." },
+        6 => Group {
+            title: "Forwarding",
+            symbol: "arrow.left.arrow.right",
+            about: "Tunnels through this computer to other places.",
+        },
+        7 => Group {
+            title: "Time limits",
+            symbol: "clock",
+            about: "When a quiet connection ends. Times are like 30, 5m or 1h30m.",
+        },
+        _ => Group {
+            title: "Encryption and log",
+            symbol: "lock",
+            about: "Empty is best here, unless a rule asks for something else.",
+        },
+    };
+}
+
+/// The settings of the form, in its order.
+fn allFields(windows: bool) -> Vector<Field<static>> {
+    var out = Vector<Field<static>>.create();
+    var group: usize = 0;
+    out.push(field(group, "Port", "Port", Kind.Each, "", "More than one, separated by blanks, if you like.", false));
+    out.push(
+        field(
+            group,
+            "ListenAddress",
+            "Addresses to listen on",
+            Kind.Each,
+            "",
+            "Empty: all of this computer's addresses.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "AddressFamily",
+            "Internet protocol",
+            Kind.Choice,
+            "any=IPv4 and IPv6|inet=IPv4 only|inet6=IPv6 only",
+            "",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "MaxStartups",
+            "Connections not signed in yet",
+            Kind.Word,
+            "",
+            "start:percent:full. From the first number on some are refused, from the last on all.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "PerSourceMaxStartups",
+            "The same from one address",
+            Kind.Word,
+            "",
+            "A number, or none for no limit.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "UseDNS",
+            "Look up clients' names",
+            Kind.Flag,
+            "",
+            "Needed for rules that name hosts instead of addresses.",
+            true,
+        ),
+    );
+
+    group = 1;
+    out.push(field(group, "PubkeyAuthentication", "Keys", Kind.Flag, "", "The safest way in.", false));
+    out.push(
+        field(
+            group,
+            "PasswordAuthentication",
+            "Passwords",
+            Kind.Flag,
+            "",
+            "Turn this off once your key works: passwords can be guessed.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "KbdInteractiveAuthentication",
+            "Passwords by question and answer",
+            Kind.Flag,
+            "",
+            "Only together with passwords.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "PermitEmptyPasswords",
+            "Accounts with an empty password",
+            Kind.Flag,
+            "",
+            "Leave this off.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "AuthenticationMethods",
+            "Methods needed",
+            Kind.Words,
+            "",
+            "publickey,password asks for both. A blank separates ways of which one is enough.",
+            false,
+        ),
+    );
+    out.push(field(group, "MaxAuthTries", "Tries for each connection", Kind.Word, "", "", false));
+    out.push(field(group, "LoginGraceTime", "Time to sign in", Kind.Word, "", "Like 30 or 2m; 0 is no limit.", false));
+    out.push(field(group, "Banner", "Text shown before signing in", Kind.Word, "", "The path of a text file.", false));
+
+    group = 2;
+    out.push(
+        field(
+            group,
+            "AllowUsers",
+            "Only these users",
+            Kind.More,
+            "",
+            "Separated by blanks. Patterns such as admin* and anna@10.0.0.* work too.",
+            false,
+        ),
+    );
+    out.push(field(group, "DenyUsers", "Not these users", Kind.More, "", "Counts over the list above.", false));
+    out.push(field(group, "AllowGroups", "Only members of these groups", Kind.More, "", "", false));
+    out.push(field(group, "DenyGroups", "No members of these groups", Kind.More, "", "", false));
+    out.push(field(
+        group,
+        "PermitRootLogin",
+        if (windows) "Administrators" else "The user root",
+        Kind.Choice,
+        "yes=May sign in|prohibit-password=Not with a password|forced-commands-only=Only for a key's own command|no=May not sign in",
+        "",
+        false,
+    ));
+
+    group = 3;
+    out.push(
+        field(
+            group,
+            "AuthorizedKeysFile",
+            "Files with a user's keys",
+            Kind.Words,
+            "",
+            if (windows) "Empty: these in the user's folder, and administrators_authorized_keys for administrators."
+                else "Within the user's own folder, unless the path is whole.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "TrustedUserCAKeys",
+            "Trusted certificate authorities",
+            Kind.Word,
+            "",
+            "A file with their public keys.",
+            false,
+        ),
+    );
+    out.push(
+        field(group, "RevokedKeys", "Keys that no longer count", Kind.Word, "", "A file with revoked keys.", false),
+    );
+    out.push(field(group, "RequiredRSASize", "Smallest RSA key, in bits", Kind.Word, "", "", false));
+    out.push(
+        field(group, "StrictModes", "Refuse files that others can change", Kind.Flag, "", "Leave this on.", false),
+    );
+    out.push(
+        field(
+            group,
+            "HostKey",
+            "The server's own keys",
+            Kind.Each,
+            "",
+            "Paths, separated by blanks. Empty: the usual ones.",
+            false,
+        ),
+    );
+
+    group = 4;
+    out.push(field(group, "Subsystem", "Copy files with SFTP and scp", Kind.Subsystem, "sftp", "", false));
+    out.push(
+        field(
+            group,
+            "Subsystem",
+            "Copy folders with rsync",
+            Kind.Subsystem,
+            "rsync",
+            "ceessh answers rsync itself: nothing needs to be installed here.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "ChrootDirectory",
+            "Keep everyone inside this folder",
+            Kind.Word,
+            "",
+            "%u stands for the user's name, %h for their folder.",
+            true,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "ForceCommand",
+            "Run only this command",
+            Kind.Line,
+            "",
+            "For everyone, whatever they ask for. internal-sftp allows files alone.",
+            false,
+        ),
+    );
+
+    group = 5;
+    out.push(field(group, "PermitTTY", "Terminals", Kind.Flag, "", "Off: commands and files only.", false));
+    out.push(field(group, "MaxSessions", "Sessions for each connection", Kind.Word, "", "", false));
+    out.push(
+        field(
+            group,
+            "AcceptEnv",
+            "Variables a client may set",
+            Kind.More,
+            "",
+            "Names or patterns, such as LANG LC_*.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "SetEnv",
+            "Variables for every session",
+            Kind.Words,
+            "",
+            "NAME=value, separated by blanks.",
+            false,
+        ),
+    );
+    out.push(field(group, "PrintMotd", "Show the message of the day", Kind.Flag, "", "", true));
+    out.push(field(group, "PrintLastLog", "Show the last login", Kind.Flag, "", "", true));
+    out.push(field(group, "PermitUserRC", "Run ~/.ssh/rc", Kind.Flag, "", "", true));
+
+    group = 6;
+    out.push(
+        field(
+            group,
+            "AllowTcpForwarding",
+            "Forward ports",
+            Kind.Choice,
+            "yes=Both ways|local=Only from the client|remote=Only to the client|no=No",
+            "",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "PermitOpen",
+            "Places the client may reach",
+            Kind.Words,
+            "",
+            "host:port, separated by blanks.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "PermitListen",
+            "Ports the client may open here",
+            Kind.Words,
+            "",
+            "port or host:port, separated by blanks.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "GatewayPorts",
+            "Who may use ports opened here",
+            Kind.Choice,
+            "no=This computer only|yes=Every computer|clientspecified=As the client says",
+            "",
+            false,
+        ),
+    );
+    out.push(field(group, "AllowAgentForwarding", "Forward the key agent", Kind.Flag, "", "", true));
+    out.push(
+        field(
+            group,
+            "AllowStreamLocalForwarding",
+            "Forward Unix sockets",
+            Kind.Choice,
+            "yes=Both ways|local=Only from the client|remote=Only to the client|no=No",
+            "",
+            true,
+        ),
+    );
+    out.push(field(group, "X11Forwarding", "Forward X11 windows", Kind.Flag, "", "", true));
+    out.push(
+        field(
+            group,
+            "DisableForwarding",
+            "Turn all forwarding off",
+            Kind.Flag,
+            "",
+            "Counts over the settings above.",
+            false,
+        ),
+    );
+
+    group = 7;
+    out.push(
+        field(
+            group,
+            "ClientAliveInterval",
+            "Ask a quiet client if it is there",
+            Kind.Word,
+            "",
+            "After this time without a sign of it. 0: never.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "ClientAliveCountMax",
+            "Questions without an answer",
+            Kind.Word,
+            "",
+            "Then the connection ends.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "UnusedConnectionTimeout",
+            "End an unused connection",
+            Kind.Word,
+            "",
+            "After this time. 0: never.",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "ChannelTimeout",
+            "End what is idle",
+            Kind.Words,
+            "",
+            "Like session=30m, separated by blanks.",
+            false,
+        ),
+    );
+    out.push(field(group, "TCPKeepAlive", "Notice when the network is gone", Kind.Flag, "", "", false));
+    out.push(
+        field(
+            group,
+            "RekeyLimit",
+            "Change the encryption key",
+            Kind.Words,
+            "",
+            "After an amount and a time, like 1G 1h.",
+            false,
+        ),
+    );
+
+    group = 8;
+    out.push(
+        field(
+            group,
+            "Ciphers",
+            "Ciphers",
+            Kind.Word,
+            "",
+            "Names separated by commas. A - before the list takes them away.",
+            false,
+        ),
+    );
+    out.push(field(group, "KexAlgorithms", "Key exchange", Kind.Word, "", "", false));
+    out.push(field(group, "MACs", "Checks for changed data", Kind.Word, "", "", false));
+    out.push(field(group, "HostKeyAlgorithms", "Signatures of this server", Kind.Word, "", "", false));
+    out.push(field(group, "PubkeyAcceptedAlgorithms", "Signatures of users' keys", Kind.Word, "", "", false));
+    out.push(
+        field(
+            group,
+            "Compression",
+            "Compress when a client asks",
+            Kind.Choice,
+            "yes=Yes|delayed=After signing in|no=No",
+            "",
+            false,
+        ),
+    );
+    out.push(
+        field(
+            group,
+            "LogLevel",
+            "How much goes to the log",
+            Kind.Choice,
+            "QUIET=Nothing|FATAL=Only what ends the server|ERROR=Errors|INFO=The usual|VERBOSE=More|DEBUG=For finding faults|DEBUG2=Still more|DEBUG3=Everything",
+            "",
+            false,
+        ),
+    );
+    if (windows) {
+        var i = out.length;
+        while (i > 0) {
+            i -= 1;
+            if (out[i].unixOnly) { let _ = out.remove(i); }
+        }
+    }
+    return out;
+}
+
+fn field<region r>(
+    group: usize,
+    keyword: StringView<r>,
+    title: StringView<r>,
+    kind: Kind,
+    choices: StringView<r>,
+    hint: StringView<r>,
+    unixOnly: bool,
+) -> Field<r> =>
+    Field {
+        group: group,
+        keyword: keyword,
+        title: title,
+        hint: hint,
+        kind: kind,
+        choices: choices,
+        unixOnly: unixOnly,
+    };
+
+/// The values of a Choice, and what is shown for them.
+fn choiceValue(choices: StringView, at: usize) -> StringView {
+    var i: usize = 0;
+    for (c in choices.split("|")) {
+        if (i == at) { return (c.splitOnce("=")!).left; }
+        i += 1;
+    }
+    return "";
+}
+
+fn choiceAt(choices: StringView, value: StringView) -> usize? {
+    var i: usize = 0;
+    for (c in choices.split("|")) {
+        if ((c.splitOnce("=")!).left.equalsIgnoreAsciiCase(value)) { return Some(i); }
+        i += 1;
+    }
+    return null;
+}
+
+fn choiceNames<region r>(choices: StringView<r>) -> Vector<StringView<r>> {
+    var out = Vector<StringView<r>>.create();
+    for (c in choices.split("|")) { out.push((c.splitOnce("=")!).right); }
+    return out;
+}

@@ -1,0 +1,22 @@
+// ceessh-settings: a window with the SSH server's settings in groups, which changes its `sshd_config`. The tray's
+// "Settings" opens it.
+//
+//   ceessh-settings            the configuration of the installed server; saving asks for an administrator
+//   ceessh-settings FILE       another one, saved as the user who runs this
+//   ceessh-settings --install FILE OLD NEW     (Windows) what the first one runs as an administrator: save.cee
+
+import ceeui_desktop;
+
+fn main() -> i32 {
+    let first = Process.argument(1) ?? "";
+    if (first == "--install") {
+        if (!isWindows()) {
+            return NOT_WRITTEN;
+        }
+        return installOnWindows(Process.argument(2) ?? "", Process.argument(3) ?? "", Process.argument(4) ?? "");
+    }
+    let named = first.length > 0;
+    let path = if (named) String.from(first) else usualPath();
+    var app = openApp(path.view(), named);
+    return runApp("SSH server settings", 860, 640, mut app);
+}

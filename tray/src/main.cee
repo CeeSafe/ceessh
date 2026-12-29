@@ -1,5 +1,6 @@
 // ceessh's tray (Windows' notification area) and menu bar (macOS) app: an icon that shows whether the SSH server runs,
-// and a menu to start, stop and restart it, and to open its log and its configuration. The server is the system's
+// and a menu to start, stop and restart it, to change its settings (settings/ is that program), and to open its log and
+// its configuration. The server is the system's
 // service, not this app's: Quit leaves it as it is. After ceevpn's tray app.
 //
 // No prompt for an administrator: on Windows the installer gives the user who installs the rights to start and stop this
@@ -26,6 +27,7 @@ const ITEM_STOP: u32 = 11;
 const ITEM_RESTART: u32 = 12;
 const ITEM_LOG: u32 = 20;
 const ITEM_CONFIG: u32 = 21;
+const ITEM_SETTINGS: u32 = 22;
 const ITEM_QUIT: u32 = 99;
 
 /// How often the app looks at the service.
@@ -41,6 +43,8 @@ struct Install {
     config: String;
     /// macOS: what starts and stops it.
     helper: String;
+    /// The program that changes the configuration; empty where it is not installed.
+    settings: String;
 }
 
 /// The service, as the system reports it.
@@ -79,7 +83,7 @@ fn main() {
             }
         }
         if (shown != Some(state) || shownDetail.view() != detail.view()) {
-            show(mut item, state, detail.view());
+            show(mut item, state, detail.view(), install.settings.length > 0);
             shown = Some(state);
             shownDetail = detail.clone();
         }
@@ -95,6 +99,7 @@ fn main() {
                     detail = control(install, false);
                     if (detail.length == 0) { restarting = RESTART_LOOKS; }
                 }
+                ITEM_SETTINGS => { openSettings(install.settings.view()); }
                 ITEM_LOG => { openTarget(install.log.view()); }
                 ITEM_CONFIG => { openTarget(install.config.view()); }
                 ITEM_QUIT => { return; }
@@ -105,7 +110,7 @@ fn main() {
 }
 
 /// Sets the icon, the tooltip (Windows) and the menu.
-fn show(item: borrow mut StatusItem, state: Service, detail: StringView) {
+fn show(item: borrow mut StatusItem, state: Service, detail: StringView, settings: bool) {
     let line = match (state) {
         Service.Missing => "SSH server: not installed",
         Service.Stopped => "SSH server: stopped",
@@ -146,6 +151,10 @@ fn show(item: borrow mut StatusItem, state: Service, detail: StringView) {
     let _ = menu.addItem(ITEM_RESTART, "Restart", null);
     menu.setEnabled(ITEM_RESTART, state == Service.Running);
     let _ = menu.addSeparator();
+    if (settings) {
+        let _ = menu.addItem(ITEM_SETTINGS, "Settings...", null);
+        menu.setEnabled(ITEM_SETTINGS, installed);
+    }
     let _ = menu.addItem(ITEM_LOG, "Open log", null);
     menu.setEnabled(ITEM_LOG, installed);
     let _ = menu.addItem(ITEM_CONFIG, "Open configuration", null);
@@ -229,6 +238,29 @@ fn openTarget(target: StringView) {
     let _ = Process.spawn("/usr/bin/open", borrow args, borrow ChildOptions.quiet());
 }
 
+/// Safety: tray_open reads the target's bytes during the call only.
+fn openSettings(program: StringView) {
+    if (isWindows()) {
+        let _ = unsafe { tray_open(program.ptr, program.length) };
+        return;
+    }
+    var args = Vector<StringView>.create();
+    args.push(program);
+    let _ = Process.spawn("/usr/bin/open", borrow args, borrow ChildOptions.quiet());
+}
+
+/// The settings program that is installed with this one: beside it on Windows, inside its bundle on macOS.
+fn findSettings() -> String {
+    let Ok(me) = Process.executable() else { return String.create(); };
+    let mark = if (isWindows()) "\\" else "/MacOS/";
+    let at = me.view().lastIndexOf(mark) ?? { return String.create(); };
+    var out = String.from(me.view()[..at]);
+    out.append(if (isWindows()) "\\ceessh-settings.exe" else "/Helpers/ceessh Settings.app");
+    // Windows has no File.status; the macOS one is a folder.
+    let there = if (isWindows()) File.open(out.view()).isOk() else File.status(out.view()).isOk();
+    return if (there) out else String.create();
+}
+
 /// `CEESSH_TRAY_SERVICE` and `CEESSH_TRAY_HELPER` name others, for tests.
 fn findInstall() -> Install {
     if (isWindows()) {
@@ -242,6 +274,7 @@ fn findInstall() -> Install {
             log: log,
             config: config,
             helper: String.create(),
+            settings: findSettings(),
         };
     }
     return Install {
@@ -249,6 +282,7 @@ fn findInstall() -> Install {
         log: String.from("/Library/Logs/ceesshd.log"),
         config: String.from("/etc/ceessh/sshd_config"),
         helper: String.from(Environment.variable("CEESSH_TRAY_HELPER") ?? "/opt/ceessh/ceesshctl"),
+        settings: findSettings(),
     };
 }
 

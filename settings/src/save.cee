@@ -1,0 +1,268 @@
+// Saving, which needs an administrator: the form's program writes the new text to a file of its own, and asks the system
+// to run a second program with an administrator's rights that puts it in place. On Windows that is this program again,
+// with `--install`; on macOS it is `ceesshctl configure`, a script of root's.
+//
+// Both take the new file with the SHA-256 of what is in it and of the configuration it is made from, so that they save
+// what the user saw, or nothing. They have the server check the new file, keep a copy of the old one, restart the server
+// if it runs, and put the old file back if it then does not stay up.
+
+extern "C" {
+    @effects()
+    fn settings_elevate(program: *u8, programLength: usize, arguments: *u8, length: usize) -> i64;
+    @effects()
+    fn settings_poll(process: i64, status: *mut i32) -> i32;
+    @effects()
+    fn settings_run(command: *u8, length: usize) -> i32;
+    @effects()
+    fn settings_program_data(out: *mut u8, room: usize) -> i32;
+    @effects()
+    fn tray_service_state(name: *u8, nameLength: usize) -> i32;
+    @effects()
+    fn tray_service_control(name: *u8, nameLength: usize, start: i32) -> i32;
+}
+
+// How `--install` and `ceesshctl configure` end.
+const SAVED: i32 = 0;
+const CHANGED_MEANWHILE: i32 = 3;
+const SERVER_REFUSES: i32 = 4;
+const NOT_WRITTEN: i32 = 5;
+const PUT_BACK: i32 = 6;
+/// The user, or the system, did not allow it.
+const NOT_ALLOWED: i32 = 100;
+
+const SERVICE: StringView = "ceesshd";
+const HELPER: StringView = "/opt/ceessh/ceesshctl";
+
+fn outcome(status: i32) -> StringView<static> => match (status) {
+    SAVED => "Saved. New connections use the new settings; open ones go on as they are.",
+    CHANGED_MEANWHILE => "Not saved: the file was changed by something else. Open the settings again.",
+    SERVER_REFUSES => "Not saved: the server refuses these settings. Its log says why.",
+    PUT_BACK => "The server did not run with these settings, so the old ones are back.",
+    NOT_ALLOWED => "Not saved: it needs an administrator's permission.",
+    _ => "Not saved: the file could not be written.",
+};
+
+/// Safety: the call writes at most the buffer's length.
+fn programData() -> String {
+    var room = [0u8; 1024];
+    let n = unsafe { settings_program_data(borrow mut room[0] as *mut u8, 1024) };
+    if (n <= 0) {
+        return String.from("C:\\ProgramData");
+    }
+    return String.from(StringView.fromUtf8(room[..truncate<usize>(n)]) ?? "C:\\ProgramData");
+}
+
+/// The server's configuration on this system.
+fn usualPath() -> String {
+    if (isWindows()) {
+        var out = programData();
+        out.append("\\ssh\\sshd_config");
+        return out;
+    }
+    return String.from("/etc/ceessh/sshd_config");
+}
+
+/// A save that is under way.
+struct Saving {
+    folder: String;
+    file: String;
+    /// Windows: the other program's handle.
+    process: i64;
+    /// Elsewhere: what asks for the password, and runs the script.
+    child: ChildProcess?;
+}
+
+/// Begins to save `text` over `original`; how it ended if it did at once.
+fn beginSave(original: StringView, text: StringView) -> Result<Saving, i32> {
+    let Ok(folder) = Directory.temporary() else { return Err(NOT_WRITTEN); };
+    var saving = Saving { folder: folder, file: String.create(), process: 0, child: null };
+    saving.file.append(saving.folder.view());
+    saving.file.append(if (isWindows()) "\\sshd_config" else "/sshd_config");
+    if (!writeWhole(saving.file.view(), text.bytes())) {
+        saving.clean();
+        return Err(NOT_WRITTEN);
+    }
+    let old = hexOfSha256(original.bytes());
+    let new = hexOfSha256(text.bytes());
+    let started = if (isWindows()) saving.startOnWindows(
+        old.view(),
+        new.view(),
+    ) else saving.startElsewhere(old.view(), new.view());
+    if (!started) {
+        saving.clean();
+        return Err(NOT_ALLOWED);
+    }
+    return Ok(saving);
+}
+
+impl Saving {
+    /// Safety: the calls read the texts' bytes during the call only.
+    fn startOnWindows(borrow mut this, old: StringView, new: StringView) -> bool {
+        let Ok(program) = Process.executable() else { return false; };
+        var rest = String.from("--install \"");
+        rest.append(this.file.view());
+        rest.append("\" ");
+        rest.append(old);
+        rest.append(" ");
+        rest.append(new);
+        let p = program.view();
+        let r = rest.view();
+        this.process = unsafe { settings_elevate(p.ptr, p.length, r.ptr, r.length) };
+        return this.process > 0;
+    }
+
+    /// The script's exit code comes as the last line, since `do shell script` makes an error of one that is not 0.
+    fn startElsewhere(borrow mut this, old: StringView, new: StringView) -> bool {
+        var args = Vector<StringView>.create();
+        for (a in [
+            "-e", "on run argv", "-e",
+            "do shell script (quoted form of item 1 of argv) & \" configure \" & (quoted form of item 2 of argv) & \" \" & (item 3 of argv) & \" \" & (item 4 of argv) & \" >/dev/null 2>&1; echo $?\" with prompt \"ceessh wants to save the SSH server's settings.\" with administrator privileges",
+            "-e", "end run", HELPER,
+        ]) {
+            args.push(a);
+        }
+        args.push(this.file.view());
+        args.push(old);
+        args.push(new);
+        var options = ChildOptions.quiet();
+        options.output = ChildStream.Piped;
+        let Ok(child) = Process.spawn("/usr/bin/osascript", borrow args, borrow options) else { return false; };
+        this.child = Some(child);
+        return true;
+    }
+
+    /// How it ended, once it has.
+    /// Safety: the handle is the one `settings_elevate` gave, which is not used again once this has an answer.
+    fn poll(borrow mut this) -> i32? {
+        if (isWindows()) {
+            var status: i32 = 0;
+            if (unsafe { settings_poll(this.process, borrow mut status as *mut i32) } == 0) {
+                return null;
+            }
+            this.clean();
+            return Some(status);
+        }
+        let result = match (borrow mut this.child) {
+            Some(c) => {
+                match (c.poll()) {
+                    Ok(null) => { return null; }
+                    _ => {}
+                }
+                var said = Vector<u8>.create();
+                if (c.takeOutput() is Some(var out)) {
+                    var buffer = [0u8; 256];
+                    loop {
+                        let Ok(n) = out.read(mut buffer[..]) else { break; };
+                        if (n == 0) { break; }
+                        said.extend(buffer[..n]);
+                    }
+                }
+                (StringView.fromUtf8(said.view()) ?? "").trim().parseInt<i32>() ?? NOT_ALLOWED
+            }
+            null => NOT_ALLOWED,
+        };
+        this.clean();
+        return Some(result);
+    }
+
+    fn clean(borrow this) {
+        let _ = File.remove(this.file.view());
+        let _ = Directory.remove(this.folder.view());
+    }
+}
+
+/// Puts `text` in the file `path` as the user who runs this, for a configuration that was named on the command line.
+fn saveHere(path: StringView, original: StringView, text: StringView) -> i32 {
+    let now = readBytes(path) ?? { return NOT_WRITTEN; };
+    if (now.view() != original.bytes()) {
+        return CHANGED_MEANWHILE;
+    }
+    var copy = String.from(path);
+    copy.append(".before-settings");
+    return if (writeWhole(copy.view(), now.view()) && overwrite(path, text.bytes())) SAVED else NOT_WRITTEN;
+}
+
+/// `--install FILE OLD NEW`, on Windows as an administrator: puts FILE in the configuration's place.
+fn installOnWindows(file: StringView, old: StringView, new: StringView) -> i32 {
+    let made = readBytes(file) ?? { return NOT_WRITTEN; };
+    if (hexOfSha256(made.view()).view() != new) {
+        return CHANGED_MEANWHILE;
+    }
+    let path = usualPath();
+    let before = readBytes(path.view()) ?? { return NOT_WRITTEN; };
+    if (hexOfSha256(before.view()).view() != old) {
+        return CHANGED_MEANWHILE;
+    }
+    // The server checks it from a file that only administrators can change.
+    var trial = path.clone();
+    trial.append(".new");
+    let good = writeWhole(trial.view(), made.view()) && serverAccepts(trial.view());
+    let _ = File.remove(trial.view());
+    if (!good) {
+        return SERVER_REFUSES;
+    }
+    var copy = path.clone();
+    copy.append(".before-settings");
+    if (!writeWhole(copy.view(), before.view())) {
+        return NOT_WRITTEN;
+    }
+    if (!overwrite(path.view(), made.view())) {
+        let _ = overwrite(path.view(), before.view());
+        return NOT_WRITTEN;
+    }
+    if (serviceState() != SERVICE_RUNNING) {
+        return SAVED;
+    }
+    if (restarted()) {
+        return SAVED;
+    }
+    let _ = overwrite(path.view(), before.view());
+    let _ = restarted();
+    return PUT_BACK;
+}
+
+/// Whether the server that is installed beside this program can serve the configuration `path`.
+/// Safety: the call reads the command's bytes during the call only.
+fn serverAccepts(path: StringView) -> bool {
+    let Ok(program) = Process.executable() else { return false; };
+    let slash = program.view().lastIndexOf("\\") ?? { return false; };
+    var line = String.from("\"");
+    line.append(program.view()[..slash]);
+    line.append("\\ceesshd.exe\" -t -f \"");
+    line.append(path);
+    line.append("\"");
+    let l = line.view();
+    return unsafe { settings_run(l.ptr, l.length) } == 0;
+}
+
+const SERVICE_STOPPED: i32 = 1;
+const SERVICE_RUNNING: i32 = 4;
+
+/// Safety: the call reads the name's bytes during the call only.
+fn serviceState() -> i32 => unsafe { tray_service_state(SERVICE.ptr, SERVICE.length) };
+
+/// Stops the service and starts it; whether it then stays up for three seconds.
+/// Safety: the calls read the name's bytes during the call only.
+fn restarted() -> bool {
+    if (serviceState() != SERVICE_STOPPED) { let _ = unsafe { tray_service_control(SERVICE.ptr, SERVICE.length, 0) }; }
+    var looks = 0;
+    while (serviceState() != SERVICE_STOPPED && looks < 100) {
+        looks += 1;
+        Thread.sleep(200);
+    }
+    if (unsafe { tray_service_control(SERVICE.ptr, SERVICE.length, 1) } != 0) {
+        return false;
+    }
+    var up = 0;
+    looks = 0;
+    while (up < 15 && looks < 100) {
+        looks += 1;
+        Thread.sleep(200);
+        let state = serviceState();
+        if (state == SERVICE_STOPPED) {
+            return false;
+        }
+        up = if (state == SERVICE_RUNNING) up + 1 else 0;
+    }
+    return up == 15;
+}
