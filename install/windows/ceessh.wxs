@@ -40,6 +40,7 @@
             <File Id="LICENSE_APACHE" Name="LICENSE-APACHE.txt" Source="$(var.Files)/LICENSE-APACHE" />
             <File Id="COPYING" Name="COPYING.txt" Source="$(var.Files)/COPYING" />
             <File Id="COPYING.RUNTIME" Name="COPYING.RUNTIME.txt" Source="$(var.Files)/COPYING.RUNTIME" />
+            <File Id="NOTICES" Name="NOTICES.txt" Source="$(var.Files)/NOTICES.txt" />
           </Component>
         </Directory>
       </Directory>

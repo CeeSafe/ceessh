@@ -14,6 +14,7 @@ c = ["c/settings_win.c", "../tray/c/tray_win.c"]
 
 [dependencies]
 ceessh = { path = ".." }
+# NOTICES.txt has the licences of this commit: renew it with the commit.
 ceeui = { git = "https://github.com/CeeSafe/CeeUI.git", rev = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5", dir = "ceeui" }
 ceeui_fonts = { git = "https://github.com/CeeSafe/CeeUI.git", rev = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5", dir = "ceeui-fonts" }
 ceeui_desktop = { git = "https://github.com/CeeSafe/CeeUI.git", rev = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5", dir = "ceeui-desktop" }

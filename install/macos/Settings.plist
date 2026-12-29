@@ -8,6 +8,8 @@
 	<string>ceessh Settings</string>
 	<key>CFBundleExecutable</key>
 	<string>ceessh-settings</string>
+	<key>CFBundleIconFile</key>
+	<string>ceessh</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
