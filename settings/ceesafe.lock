@@ -1,0 +1,36 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceessh"
+source = "path+.."
+
+[[package]]
+name = "ceetls"
+source = "git+https://github.com/CeeSafe/ceetls"
+commit = "7b73ff159fa31aa0f3a5e2a993e7ec859346dc1c"
+hash = "sha256:1f027d0f284ab898bbb658ce829cdeb40a9cca7d24cbdcc6a652c9143cacf463"
+files = "sha256:b6027e4a167c20182306c0a21716bd722ca612eecd8c39f8f2a6f837bf35fc47"
+
+[[package]]
+name = "ceeui"
+source = "git+https://github.com/CeeSafe/CeeUI.git"
+commit = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5"
+dir = "ceeui"
+hash = "sha256:a30028b447554634b2f61895b88ddb3e84430a19e974d4468bd33a5e7a8da1d0"
+files = "sha256:e4d2d804a27deb181b1743134956ee773abdc2ac6b81c2d34d9502152b083d5b"
+
+[[package]]
+name = "ceeui_desktop"
+source = "git+https://github.com/CeeSafe/CeeUI.git"
+commit = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5"
+dir = "ceeui-desktop"
+hash = "sha256:6caf4ca2b423e653c1a6e080ea8edaf823f88d4c7679e84ea282197e771d1470"
+files = "sha256:49a0e93fa584297ee3a0c680bd91044ab529980204e38f0fe41b90162ad6542a"
+
+[[package]]
+name = "ceeui_fonts"
+source = "git+https://github.com/CeeSafe/CeeUI.git"
+commit = "9f21d7e5edd9b7a39bcc6f438dd39c1c9a814de5"
+dir = "ceeui-fonts"
+hash = "sha256:99aa9f268861ba30f92a7f8d2146515ae3732d464ef63bf9b42f8e7fc0b26433"
+files = "sha256:958cf4010074185beddff555f769e01720bbe9c0610821f2eb0f49447cc325a8"

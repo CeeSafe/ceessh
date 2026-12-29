@@ -1,0 +1,310 @@
+// The configuration's file as text, changed a line at a time: comments, `Match` blocks and whatever the form does not show
+// stay as they are. The form reads and changes the main section alone, which ends at the first `Match`.
+
+import ceessh;
+
+struct Document {
+    /// Without their ends; a line of a Windows file keeps its `\r`.
+    lines: Vector<String>;
+}
+
+impl Document {
+    fn of(text: StringView) -> Document {
+        var lines = Vector<String>.create();
+        for (l in text.split("\n")) { lines.push(String.from(l)); }
+        return Document { lines: lines };
+    }
+
+    fn text(borrow this) -> String {
+        var out = String.create();
+        for (i in 0..this.lines.length) {
+            if (i > 0) { out.append("\n"); }
+            out.append(this.lines[i].view());
+        }
+        return out;
+    }
+
+    /// The line of the first `Match`, or the end.
+    fn mainEnd(borrow this) -> usize {
+        for (i in 0..this.lines.length) {
+            if (keywordIn(this.lines[i].view()).view() == "match") { return i; }
+        }
+        return this.lines.length;
+    }
+
+    /// The conditions of each `Match`, as they stand.
+    fn matchLines(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (l in this.lines.view()) {
+            if (keywordIn(l.view()).view() == "match") { out.push(String.from(valueIn(l.view(), false))); }
+        }
+        return out;
+    }
+
+    /// What the main section's `Include` lines name.
+    fn includes(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (i in 0..this.mainEnd()) {
+            let line = this.lines[i].view();
+            if (keywordIn(line).view() != "include") { continue; }
+            var words = Vector<String>.create();
+            if (splitWords(line, mut words).isOk()) {
+                for (k in 1..words.length) { out.push(words[k].clone()); }
+            }
+        }
+        return out;
+    }
+
+    /// The main section's lines that set `f`.
+    fn linesOf(borrow this, f: borrow Field) -> Vector<usize> {
+        let name = lowerAscii(f.keyword);
+        var out = Vector<usize>.create();
+        for (i in 0..this.mainEnd()) {
+            let line = this.lines[i].view();
+            if (keywordIn(line).view() == name.view() &&
+                (f.kind != Kind.Subsystem || subsystemIn(line).view() == f.choices)) {
+                out.push(i);
+            }
+        }
+        return out;
+    }
+
+    /// What the main section sets `f` to, as the form shows it; null if it does not.
+    fn value(borrow this, f: borrow Field) -> String? {
+        let at = this.linesOf(f);
+        if (at.length == 0) {
+            return null;
+        }
+        let line = this.lines[at[0]].view();
+        match (f.kind) {
+            Kind.More | Kind.Each => {
+                var all = String.create();
+                for (i in at.view()) {
+                    if (all.length > 0) { all.append(" "); }
+                    all.append(valueIn(this.lines[i].view(), false));
+                }
+                return Some(all);
+            }
+            Kind.Words => { return Some(String.from(valueIn(line, false))); }
+            Kind.Line => { return Some(String.from(valueIn(line, true))); }
+            _ => {
+                var words = Vector<String>.create();
+                if (splitWords(line, mut words).isErr()) { return Some(String.from(valueIn(line, false))); }
+                let k: usize = if (f.kind == Kind.Subsystem) 2 else 1;
+                return Some(if (k < words.length) words[k].clone() else String.create());
+            }
+        }
+    }
+
+    /// Sets `f` in the main section to `value`, in the form's words; an empty one takes its lines away, so that the
+    /// server's own default counts.
+    fn set(borrow mut this, f: borrow Field, value: StringView) {
+        let at = this.linesOf(f);
+        let adds = f.kind == Kind.More || f.kind == Kind.Each;
+        var values = Vector<String>.create();
+        if (value.length > 0) {
+            match (f.kind) {
+                Kind.Each => {
+                    // Quotes stay as they are written, so that a path with a blank is one value.
+                    for (part in quotedParts(value).view()) { values.push(part.clone()); }
+                }
+                Kind.Subsystem => {
+                    var v = String.from(f.choices);
+                    v.append(" ");
+                    v.append(value);
+                    values.push(v);
+                }
+                Kind.Words | Kind.More | Kind.Line => { values.push(String.from(value)); }
+                _ => { values.push(quoted(value)); }
+            }
+        }
+        if (at.length > 0) {
+            let first = at[0];
+            var made = Vector<String>.create();
+            for (i in 0..values.length) {
+                made.push(this.changed(first, f, values[i].view(), i == 0));
+            }
+            // Only the first line of a setting counts, unless they add up; with none, all of them go.
+            if (adds || values.length == 0) {
+                var k = at.length;
+                while (k > 0) {
+                    k -= 1;
+                    let _ = this.lines.remove(at[k]);
+                }
+            } else {
+                let _ = this.lines.remove(first);
+            }
+            this.insertAll(first, made);
+            return;
+        }
+        var made = Vector<String>.create();
+        for (v in values.view()) {
+            var l = String.from(f.keyword);
+            l.append(" ");
+            l.append(v.view());
+            l.append(this.lineEnd());
+            made.push(l);
+        }
+        let place = this.placeFor(f);
+        this.insertAll(place, made);
+    }
+
+    fn insertAll(borrow mut this, at: usize, made: Vector<String>) {
+        var i = at;
+        for (l in made.view()) {
+            this.lines.insert(i, l.clone());
+            i += 1;
+        }
+    }
+
+    /// Line `at` with another value; `whole` keeps the comment behind it.
+    fn changed(borrow this, at: usize, f: borrow Field, value: StringView, whole: bool) -> String {
+        let line = this.lines[at].view();
+        let old = valueIn(line, f.kind == Kind.Line);
+        let start = line.length - valueStart(line).length;
+        var out = String.from(line[..start]);
+        out.append(value);
+        if (whole) { out.append(line[start + old.length..]); } else { out.append(this.lineEnd()); }
+        return out;
+    }
+
+    /// Where a new line for `f` goes: after the comment that shows it (`#Port 22`), or behind the main section's last
+    /// setting.
+    fn placeFor(borrow this, f: borrow Field) -> usize {
+        let end = this.mainEnd();
+        let name = lowerAscii(f.keyword);
+        var place: usize? = null;
+        for (i in 0..end) {
+            let t = this.lines[i].view().trim();
+            if (t.startsWith("#") && t.length > 1 && keywordIn(t[1..]).view() == name.view() && t[1] != ' ' &&
+                (f.kind != Kind.Subsystem || subsystemIn(t[1..]).view() == f.choices)) {
+                place = Some(i + 1);
+            }
+        }
+        if (place is Some(p)) {
+            return p;
+        }
+        var i = end;
+        while (i > 0 && keywordIn(this.lines[i - 1].view()).length == 0) { i -= 1; }
+        if (i > 0) {
+            return i;
+        }
+        // Nothing is set yet. The last line of a file that ends with a newline is empty.
+        return if (end == this.lines.length && end > 0 && this.lines[end - 1].length == 0) end - 1 else end;
+    }
+
+    fn lineEnd(borrow this) -> StringView<static> {
+        for (l in this.lines.view()) {
+            if (l.view().endsWith("\r")) { return "\r"; }
+        }
+        return "";
+    }
+}
+
+fn lowerAscii(text: StringView) -> String {
+    var out = String.create();
+    for (c in text.chars()) {
+        out.appendChar(if (c.value >= 'A' as u32 && c.value <= 'Z' as u32) c.value + 32 else c.value);
+    }
+    return out;
+}
+
+fn isBlank(c: u8) -> bool => c == ' ' || c == '\t' || c == '\r';
+
+/// A line's keyword by its present name; empty for a comment or nothing.
+fn keywordIn(line: StringView) -> String {
+    let t = line.trim();
+    if (t.length == 0 || t[0] == '#') {
+        return String.create();
+    }
+    var at: usize = 0;
+    while (at < t.length && !isBlank(t[at]) && t[at] != '=') { at += 1; }
+    let word = t[..at];
+    let bare = if (word.length > 1 && word.startsWith("\"") && word.endsWith("\"")) word[1..word.length - 1] else word;
+    let small = lowerAscii(bare);
+    return String.from(presentName(small.view()));
+}
+
+fn subsystemIn(line: StringView) -> String {
+    var words = Vector<String>.create();
+    let _ = splitWords(line, mut words);
+    return if (words.length > 1) words[1].clone() else String.create();
+}
+
+/// What follows the keyword, blanks and one `=`.
+fn valueStart(line: StringView) -> StringView {
+    var at: usize = 0;
+    while (at < line.length && isBlank(line[at])) { at += 1; }
+    while (at < line.length && !isBlank(line[at]) && line[at] != '=') { at += 1; }
+    while (at < line.length && isBlank(line[at])) { at += 1; }
+    if (at < line.length && line[at] == '=') {
+        at += 1;
+        while (at < line.length && isBlank(line[at])) { at += 1; }
+    }
+    return line[at..];
+}
+
+/// The value as it stands, without the comment behind it, which a value that takes the `whole` line does not have.
+fn valueIn(line: StringView, whole: bool) -> StringView {
+    let v = valueStart(line);
+    var end = v.length;
+    if (!whole) {
+        var quote: u8 = 0;
+        for (i in 0..v.length) {
+            let c = v[i];
+            if (quote != 0) {
+                if (c == quote) { quote = 0; }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '#' && (i == 0 || isBlank(v[i - 1]))) {
+                end = i;
+                break;
+            }
+        }
+    }
+    while (end > 0 && isBlank(v[end - 1])) { end -= 1; }
+    return v[..end];
+}
+
+/// One value as a word of the file.
+fn quoted(value: StringView) -> String {
+    var plain = !value.startsWith("#");
+    var double = false;
+    for (c in value.bytes()) {
+        if (isBlank(c) || c == '\'') { plain = false; }
+        if (c == '"') {
+            plain = false;
+            double = true;
+        }
+    }
+    if (plain) {
+        return String.from(value);
+    }
+    let q = if (double) "'" else "\"";
+    var out = String.from(q);
+    out.append(value);
+    out.append(q);
+    return out;
+}
+
+/// The words of `text`, each with the quotes it has.
+fn quotedParts(text: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    var at: usize = 0;
+    while (at < text.length) {
+        while (at < text.length && isBlank(text[at])) { at += 1; }
+        let from = at;
+        var quote: u8 = 0;
+        while (at < text.length && (quote != 0 || !isBlank(text[at]))) {
+            let c = text[at];
+            if (quote != 0) {
+                if (c == quote) { quote = 0; }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            }
+            at += 1;
+        }
+        if (at > from) { out.push(String.from(text[from..at])); }
+    }
+    return out;
+}

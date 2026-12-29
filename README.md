@@ -10,6 +10,7 @@ checklist of features and what is left out are in [docs/PLAN.md](docs/PLAN.md).
 - `unix/` is `ceesshd` for Linux, CosmoOS and macOS.
 - `windows/` is `ceesshd` for Windows 10 1809 and later.
 - `tray/` is an icon in Windows' notification area and macOS's menu bar that starts and stops the server.
+- `settings/` is the window that the icon's "Settings..." opens: the server's configuration as a form.
 - `install/` makes the packages: [install/README.md](install/README.md).
 
 ```sh
@@ -37,6 +38,21 @@ With `Subsystem rsync internal-rsync` it answers `rsync` itself, both ways, with
 folder and to reading: [how](docs/RSYNC.md#a-login-for-one-folder).
 
 `ceesshd -S` is the SFTP server alone, for another SSH server to run in place of OpenSSH's `sftp-server`.
+
+## Settings
+
+The icon's "Settings..." opens a window with most of the configuration in nine groups, from the port to the log. It
+changes the lines of `sshd_config` that you change and no others: comments, `Match` blocks and keywords it does not show
+stay. The server's own reader checks each value.
+
+Saving asks for an administrator. The server checks the whole file first, the old one stays beside it as
+`sshd_config.before-settings`, and the server restarts, which leaves open connections alone. If it does not stay up, the
+old file comes back.
+
+```sh
+cd settings && ceesafec build                  # needs ceesafec 0.95.127 or later, for CeeUI
+out/ceessh_settings /tmp/ceesshd.conf          # another file, saved as the user who runs this
+```
 
 ## Windows
 

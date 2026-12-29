@@ -3,17 +3,19 @@
 An SSH server written in CeeSafe. Read [README.md](README.md) for how to build and check it, and
 [docs/PLAN.md](docs/PLAN.md) for the design, the features and what is left out.
 
-This repository is four packages, each with its own `ceesafe.toml`. Run `ceesafec check` and `ceesafec fmt --check` in
-every one that a change reaches; a change in `src/` reaches `unix/` and `windows/` too.
+This repository is five packages, each with its own `ceesafe.toml`. Run `ceesafec check` and `ceesafec fmt --check` in
+every one that a change reaches; a change in `src/` reaches `unix/`, `windows/` and `settings/` too.
 
 - `.` is the library `ceessh`: the protocol, with no I/O. Its tests are in `tests/`: `ceesafec test`.
 - `unix/` is `ceesshd` for Linux, CosmoOS and macOS. Build it with `tools/build.sh`, which passes a flag that a plain
   `ceesafec build` does not.
 - `windows/` is `ceesshd` for Windows, and `tray/` the icon that starts and stops the server.
+- `settings/` is the window that changes `sshd_config`, with CeeUI. `ceesafec test` there runs its tests. A keyword whose
+  meaning or default changes in the server may need the same in `settings/src/fields.cee` and `form.cee`.
 
 `tools/*.py` check the built server against real clients. `dist/ceessh-*.tar.gz` is generated C that CosmoOS's port
 fetches by commit and SHA-256: do not remake it as part of another change. Keep the `ceesafec` version the same in all
-four manifests.
+manifests but `settings/`'s, which needs a later one for CeeUI.
 
 <!--CEESAFE START-->
 

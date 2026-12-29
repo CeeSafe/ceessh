@@ -1,0 +1,369 @@
+// The window: the groups at the left, one group's settings at the right, and the changes at the bottom.
+
+import ceessh;
+import ceeui;
+import ceeui_desktop;
+
+struct App<region r> {
+    form: Form<r>;
+    group: usize;
+    /// The configuration was named on the command line: it is saved by this program itself, and no server is restarted.
+    named: bool;
+    asking: bool;
+    /// The changes and warnings that the question shows.
+    changes: Vector<String>;
+    warnings: Vector<String>;
+    /// How the last save ended, or why it cannot begin.
+    note: String;
+    noteIsBad: bool;
+    /// What is being saved: `saving` while the system asks and the other program works.
+    text: String;
+    begin: bool;
+    saving: Saving?;
+}
+
+/// What a press asks for, done after the frame's views.
+enum Act { None, Show(usize), Undo, Ask, Save }
+
+fn openApp(path: StringView, named: bool) -> App<static> => App {
+    form: readForm(path, isWindows()),
+    group: 0,
+    named: named,
+    asking: false,
+    changes: Vector<String>.create(),
+    warnings: Vector<String>.create(),
+    note: String.create(),
+    noteIsBad: false,
+    text: String.create(),
+    begin: false,
+    saving: null,
+};
+
+impl<region r> App<r> {
+    fn say(borrow mut this, text: StringView, bad: bool) {
+        this.note = String.from(text);
+        this.noteIsBad = bad;
+    }
+
+    fn reload(borrow mut this) {
+        let path = this.form.path.clone();
+        this.form = readForm(path.view(), isWindows());
+    }
+
+    fn run(borrow mut this, act: Act) {
+        match (act) {
+            Act.None => {}
+            Act.Show(g) => { this.group = g; }
+            Act.Undo => {
+                this.reload();
+                this.note = String.create();
+            }
+            Act.Ask => {
+                if (this.form.faulty() is Some(g)) {
+                    this.group = g;
+                    this.say("One of these values is not right: see the red line.", true);
+                    return;
+                }
+                if (this.form.refusal() is Some(why)) {
+                    this.say(why.view(), true);
+                    return;
+                }
+                this.note = String.create();
+                this.changes.clear();
+                for (i in 0..this.form.entries.length) {
+                    if (this.form.entries[i].changed()) { this.changes.push(this.form.entries[i].change()); }
+                }
+                this.warnings = this.form.warnings();
+                this.asking = true;
+            }
+            Act.Save => {
+                this.asking = false;
+                this.text = this.form.proposed();
+                this.begin = true;
+            }
+        }
+    }
+
+    fn finish(borrow mut this, status: i32) {
+        this.saving = null;
+        if (status == SAVED) { this.reload(); }
+        this.say(
+            if (status == SAVED &&
+                this.named) "Saved. The file as it was is beside it, with .before-settings behind its name."
+                else outcome(status),
+            status != SAVED,
+        );
+    }
+}
+
+impl<region r> WindowApp for App<r> {
+    fn followsSystemLook(borrow this) -> bool => true;
+
+    fn frame(borrow mut this, ui: borrow mut Ui, _metrics: borrow Raster) {
+        appView(mut ui, mut this);
+    }
+
+    /// Begins a save once the question has gone from the window, and looks after one that is under way.
+    fn after(borrow mut this, ui: borrow mut Ui, _window: borrow mut Window, _raster: borrow mut Raster) {
+        if (this.begin) {
+            this.begin = false;
+            if (this.named) {
+                let status = saveHere(this.form.path.view(), this.form.original.view(), this.text.view());
+                this.finish(status);
+            } else {
+                match (beginSave(this.form.original.view(), this.text.view())) {
+                    Ok(s) => { this.saving = Some(s); }
+                    Err(status) => { this.finish(status); }
+                }
+            }
+            ui.requestFrame();
+        }
+        let ended = match (borrow mut this.saving) {
+            Some(s) => s.poll(),
+            null => { return; }
+        };
+        match (ended) {
+            Some(status) => {
+                this.finish(status);
+                ui.requestFrame();
+            }
+            null => { ui.requestFrameAfter(0.2); }
+        }
+    }
+}
+
+@builder fn appView<region r>(ui: borrow mut Ui, app: borrow mut App<r>) {
+    var act = Act.None;
+    if (app.form.broken.length > 0) {
+        VStack {
+            SystemImage("exclamationmark.triangle.fill").foregroundColor(Color.orange);
+            Text(app.form.broken.view()).multilineTextAlignment(TextAlign.Center);
+        }
+            .spacing(16.0)
+            .center()
+            .justify(Justify.Center)
+            .padding(40.0)
+            .maxWidth()
+            .maxHeight()
+            .background(Color.page);
+        return;
+    }
+    let busy = !app.saving.isNull() || app.begin;
+    VStack {
+        HStack {
+            sidebar(mut ui, app.form, app.group, mut act);
+            groupView(mut ui, mut app.form, app.group);
+        }
+            .spacing(0.0)
+            .alignTop()
+            .maxWidth()
+            .maxHeight();
+        Divider();
+        bottomBar(mut ui, app, busy, mut act);
+    }
+        .spacing(0.0)
+        .maxWidth()
+        .maxHeight()
+        .background(Color.page);
+    var save = false;
+    let named = app.named;
+    SheetWhile(mut app.asking) {
+        VStack {
+            Text("Save these changes?").title2().bold();
+            VStack {
+                for (c in app.changes.view()) { Text(c.view()); }
+            }
+                .leading()
+                .spacing(4.0)
+                .maxWidth();
+            for (w in app.warnings.view()) {
+                HStack {
+                    SystemImage("exclamationmark.triangle.fill").foregroundColor(Color.orange);
+                    Text(w.view()).maxWidth().leading();
+                }
+                    .spacing(8.0)
+                    .alignTop()
+                    .maxWidth();
+            }
+            if (!named) {
+                Text(
+                    "The server restarts, and open connections go on. If it does not run with these settings, the old ones come back.",
+                ).footnote().foregroundColor(Color.secondary);
+            }
+            HStack {
+                Spacer();
+                Button("Cancel") {}.role(ButtonRole.Cancel).dismisses();
+                Button("Save") { save = true; }.id("confirm").buttonStyle(ButtonStyle.BorderedProminent).dismisses();
+            }
+                .spacing(8.0)
+                .maxWidth();
+        }
+            .leading()
+            .spacing(14.0)
+            .width(460.0);
+    }
+    if (save) {
+        act = Act.Save;
+    }
+    match (act) {
+        Act.None => {}
+        _ => {
+            app.run(act);
+            ui.requestFrame();
+        }
+    }
+}
+
+@builder fn sidebar<region r>(ui: borrow mut Ui, form: borrow Form<r>, group: usize, act: borrow mut Act) {
+    VStack {
+        for (g in 0..GROUPS) {
+            let about = groupOf(g);
+            let here = g == group;
+            HStack {
+                SystemImage(about.symbol).foregroundColor(if (here) WHITE else Color.accentColor);
+                Text(about.title);
+                Spacer();
+                if (form.faultyIn(g)) {
+                    SystemImage("exclamationmark.triangle.fill").foregroundColor(Color.orange);
+                } else if (form.changedIn(g)) {
+                    Circle().fill(if (here) WHITE else Color.accentColor).frame(7.0, 7.0);
+                }
+            }
+                .spacing(10.0)
+                .paddingX(10.0)
+                .paddingY(7.0)
+                .maxWidth()
+                .foregroundColor(if (here) WHITE else Color.primary)
+                .background(if (here) Color.accentColor else Color.clear)
+                .cornerRadius(6.0)
+                .idHash(hashId(about.title))
+                .accessibilityLabel(about.title)
+                .accessibilitySelected(here)
+                .focusable()
+                .onTapGesture { act = Act.Show(g); }
+        }
+    }
+        .leading()
+        .spacing(2.0)
+        .padding(10.0)
+        .width(244.0)
+        .maxHeight();
+}
+
+@builder fn groupView<region r>(ui: borrow mut Ui, form: borrow mut Form<r>, group: usize) {
+    let about = groupOf(group);
+    VStack {
+        VStack {
+            Text(about.title).title2().bold();
+            Text(about.about).foregroundColor(Color.secondary);
+        }
+            .leading()
+            .spacing(4.0)
+            .paddingX(32.0)
+            .paddingTop(16.0)
+            .minHeight(64.0)
+            .maxWidth();
+        // Each group scrolls on its own, and begins at its top.
+        settingsList(mut ui, mut form, group);
+    }
+        .spacing(0.0)
+        .leading()
+        .maxWidth()
+        .maxHeight();
+}
+
+@builder fn settingsList<region r>(ui: borrow mut Ui, form: borrow mut Form<r>, group: usize) {
+    List {
+        for (i in 0..form.entries.length) {
+            if (form.entries[i].field.group == group) { entryView(mut ui, mut form.entries[i], i); }
+        }
+        if (form.rules.length > 0) {
+            Section("Rules for some logins") {
+                for (r in form.rules.view()) { Text(r.view()).monospaced().footnote(); }
+            }
+                .footer(
+                    "The file has other settings for these logins, which count over the ones here. They stay as they are; change them in the file.",
+                );
+        }
+    }
+        .idHash(0x67726F75 + truncate<u32>(group));
+}
+
+@builder fn entryView<region r>(ui: borrow mut Ui, e: borrow mut Entry<r>, i: usize) {
+    let f = e.field;
+    let id = 0x73657474 + truncate<u32>(i);
+    VStack {
+        if (e.locked.length > 0) {
+            Text(f.title);
+            Text(e.locked.view()).footnote().foregroundColor(Color.secondary);
+        } else {
+            match (f.kind) {
+                Kind.Flag | Kind.Subsystem => { Toggle(f.title, mut e.on); }
+                Kind.Choice => {
+                    let names = choiceNames(f.choices);
+                    HStack {
+                        Text(f.title);
+                        Spacer();
+                        HStack { Picker(f.title, mut e.choice, names.view()).labelsHidden(); }.width(260.0);
+                    }
+                        .maxWidth();
+                }
+                Kind.Word => {
+                    var edited = false;
+                    HStack {
+                        Text(f.title);
+                        Spacer();
+                        HStack {
+                            TextField(f.title, mut e.text).prompt(e.usual.view()).onEdit(() => { edited = true; });
+                        }
+                            .width(260.0);
+                    }
+                        .maxWidth();
+                    if (edited) { e.check(); }
+                }
+                _ => {
+                    var edited = false;
+                    Text(f.title);
+                    TextField(f.title, mut e.text).prompt(e.usual.view()).onEdit(() => { edited = true; });
+                    if (edited) { e.check(); }
+                }
+            }
+        }
+        if (e.problem.length > 0) {
+            Text(e.problem.view()).footnote().foregroundColor(Color.red);
+        } else if (f.hint.length > 0) {
+            Text(f.hint).footnote().foregroundColor(Color.secondary);
+        }
+    }
+        .leading()
+        .spacing(5.0)
+        .maxWidth()
+        .idHash(id);
+}
+
+@builder fn bottomBar<region r>(ui: borrow mut Ui, app: borrow App<r>, busy: bool, act: borrow mut Act) {
+    let n = app.form.changes();
+    HStack {
+        if (busy) {
+            ProgressView();
+            Text("Saving…");
+        } else if (app.note.length > 0 && (n == 0 || app.noteIsBad)) {
+            Text(app.note.view()).foregroundColor(if (app.noteIsBad) Color.red else Color.primary).maxWidth();
+        } else if (n == 0) {
+            Text(app.form.path.view()).footnote().foregroundColor(Color.secondary);
+        } else if (n == 1) {
+            Text("1 change is not saved");
+        } else {
+            FormatText($"{n} changes are not saved");
+        }
+        Spacer();
+        Button("Undo changes") { act = Act.Undo; }.id("undo").disabled(busy || n == 0);
+        Button("Save…") { act = Act.Ask; }.id("save").buttonStyle(ButtonStyle.BorderedProminent).keyboardShortcut(
+            "secondary-s",
+        ).disabled(busy || n == 0);
+    }
+        .spacing(10.0)
+        .paddingX(16.0)
+        .paddingY(10.0)
+        .maxWidth();
+}

@@ -1,0 +1,137 @@
+// The form over real files: what it reads, refuses and warns of, and that it saves what it shows.
+
+struct TestFolder {
+    path: String;
+
+    fn create() -> TestFolder => TestFolder { path: Directory.temporary()! };
+
+    fn file(borrow this, name: StringView) -> String {
+        var out = this.path.clone();
+        out.append("/");
+        out.append(name);
+        return out;
+    }
+
+    fn write(borrow this, name: StringView, text: StringView) -> String {
+        let path = this.file(name);
+        assert(writeWhole(path.view(), text.bytes()));
+        return path;
+    }
+}
+
+fn at<region r>(form: borrow Form<r>, keyword: StringView) -> usize {
+    for (i in 0..form.entries.length) {
+        if (form.entries[i].field.keyword == keyword) { return i; }
+    }
+    panic("no such setting");
+}
+
+@test
+fn itReadsWhatTheServerDoes() {
+    let folder = TestFolder.create();
+    let path = folder.write("c", "Port 2222\nport 23\nPasswordAuthentication no\nPasswordAuthentication yes\nLogLevel debug1\nMatch User a\n  PasswordAuthentication yes\n");
+    let form = readForm(path.view(), false);
+    assert(form.broken.length == 0);
+    assert(form.entries[at(form, "Port")].text.view() == "2222 23");
+    assert(!form.entries[at(form, "PasswordAuthentication")].on);
+    assert(form.entries[at(form, "PubkeyAuthentication")].on);
+    assert(form.entries[at(form, "LogLevel")].locked.length == 0);
+    assert(form.rules.length == 1);
+    // Nothing is changed by reading it.
+    assert(form.changes() == 0);
+    assert(form.proposed().view() == form.original.view());
+}
+
+@test
+fn aFileTheServerRefusesIsNotShown() {
+    let folder = TestFolder.create();
+    let path = folder.write("c", "Prot 22\n");
+    assert(readForm(path.view(), false).broken.length > 0);
+    assert(readForm(folder.file("none").view(), false).broken.length > 0);
+}
+
+@test
+fn wrongValuesAreRefused() {
+    let folder = TestFolder.create();
+    let path = folder.write("c", "Port 22\n");
+    var form = readForm(path.view(), false);
+    for (pair in [
+        "Port|0", "Port|22 x", "MaxStartups|0", "LoginGraceTime|soon", "RekeyLimit|much", "Ciphers|rot13", "MaxAuthTries|-1",
+        "AuthenticationMethods|magic", "Banner|a\"b'c", "ChannelTimeout|session", "SetEnv|A",
+    ]) {
+        let p = pair.splitOnce("|")!;
+        let i = at(form, p.left);
+        form.entries[i].text = LongText.of(p.right);
+        form.entries[i].check();
+        assert(form.entries[i].problem.length > 0);
+        assert(form.faulty() == Some(form.entries[i].field.group));
+        // The whole file is read again before it is saved, whatever the fields say.
+        assert(!form.refusal().isNull());
+        form.entries[i].text = LongText.of(form.entries[i].wasText.view());
+        form.entries[i].check();
+        assert(form.entries[i].problem.length == 0);
+    }
+    assert(form.refusal().isNull());
+}
+
+@test
+fn itKeepsSomeWayIn() {
+    let folder = TestFolder.create();
+    let path = folder.write("c", "PasswordAuthentication no\n");
+    var form = readForm(path.view(), false);
+    let keys = at(form, "PubkeyAuthentication");
+    form.entries[keys].on = false;
+    assert(!form.refusal().isNull());
+    let passwords = at(form, "PasswordAuthentication");
+    form.entries[passwords].on = true;
+    assert(form.refusal().isNull());
+    assert(form.warnings().length == 1);
+}
+
+@test
+fn includedSettingsAreLocked() {
+    let folder = TestFolder.create();
+    let inner = folder.write("inner", "MaxSessions 3\n");
+    var text = String.from("Include ");
+    text.append(inner.view());
+    text.append("\nPort 22\n");
+    let path = folder.write("c", text.view());
+    let form = readForm(path.view(), false);
+    assert(form.entries[at(form, "MaxSessions")].locked.length > 0);
+    assert(form.entries[at(form, "Port")].locked.length == 0);
+}
+
+@test
+fn savingKeepsTheOldFile() {
+    let folder = TestFolder.create();
+    let path = folder.write("c", "Port 22\n");
+    var form = readForm(path.view(), false);
+    let port = at(form, "Port");
+    form.entries[port].text = LongText.of("2222 ");
+    let text = form.proposed();
+    assert(text.view() == "Port 2222\n");
+    assert(saveHere(path.view(), form.original.view(), text.view()) == SAVED);
+    assert((readText(path.view())!).view() == "Port 2222\n");
+    assert((readText(folder.file("c.before-settings").view())!).view() == "Port 22\n");
+    // What was changed meanwhile is not lost.
+    assert(saveHere(path.view(), form.original.view(), "Port 1\n") == CHANGED_MEANWHILE);
+    assert((readText(path.view())!).view() == "Port 2222\n");
+}
+
+/// Where Windows' server differs from the others.
+@test
+fn windowsIsShownAsItIs() {
+    let folder = TestFolder.create();
+    let path = folder.write("c", "Port 22\n");
+    var form = readForm(path.view(), true);
+    let admins = at(form, "PermitRootLogin");
+    assert(choiceValue(form.entries[admins].field.choices, form.entries[admins].choice) == "yes");
+    assert(form.changes() == 0);
+    form.entries[admins].choice = choiceAt(form.entries[admins].field.choices, "prohibit-password")!;
+    assert(form.proposed().view() == "Port 22\nPermitRootLogin prohibit-password\n");
+    // Nobody could log in with it there.
+    for (i in 0..form.entries.length) { assert(form.entries[i].field.keyword != "ChrootDirectory"); }
+    let given = readForm(folder.write("d", "PermitRootLogin prohibit-password\n").view(), true);
+    let there = at(given, "PermitRootLogin");
+    assert(choiceValue(given.entries[there].field.choices, given.entries[there].choice) == "prohibit-password");
+}

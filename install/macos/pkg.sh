@@ -1,17 +1,18 @@
 #!/bin/sh
 # Makes ceessh's .pkg for macOS, on a Mac.
 #
-#   install/macos/pkg.sh <ceesshd> <ceessh-tray> <out folder>
+#   install/macos/pkg.sh <ceesshd> <ceessh-tray> <ceessh-settings> <out folder>
 #
 # SIGN_APP and SIGN_PKG name the certificates (security find-identity -v): "Developer ID Application" and "Developer ID
 # Installer". Without them the programs are signed ad hoc and the package not at all, which is good for tests only.
 # NOTARIZE=1 has Apple notarize the package, with the key in ~/.appstoreconnect (ASC_DIR): that sends it to Apple.
 set -eu
-usage="usage: pkg.sh <ceesshd> <ceessh-tray> <out folder>"
+usage="usage: pkg.sh <ceesshd> <ceessh-tray> <ceessh-settings> <out folder>"
 server=${1:?$usage}
 tray=${2:?$usage}
-mkdir -p "${3:?$usage}"
-out=$(cd "$3" && pwd)
+settings=${3:?$usage}
+mkdir -p "${4:?$usage}"
+out=$(cd "$4" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/unix/ceesafe.toml")
@@ -28,6 +29,11 @@ install -m 755 "$root/install/ceesshctl" "$top/opt/ceessh/ceesshctl"
 install -m 644 "$root/install/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" "$top/opt/ceessh/"
 install -m 755 "$tray" "$app/MacOS/ceessh"
 sed "s/VERSION/$version/" "$here/Info.plist" > "$app/Info.plist"
+# The settings app is one of its own, inside the menu bar's, which has no window and no place in the Dock.
+form="$app/Helpers/ceessh Settings.app"
+mkdir -p "$form/Contents/MacOS"
+install -m 755 "$settings" "$form/Contents/MacOS/ceessh-settings"
+sed "s/VERSION/$version/" "$here/Settings.plist" > "$form/Contents/Info.plist"
 install -m 644 "$here/com.ceesafe.ceesshd.plist" "$top/Library/LaunchDaemons/"
 install -m 644 "$here/com.ceesafe.ceessh.tray.plist" "$top/Library/LaunchAgents/"
 echo /opt/ceessh > "$top/private/etc/paths.d/ceessh"
@@ -42,6 +48,7 @@ sign() {
     codesign --verify --strict "$2"
 }
 sign com.ceesafe.ceesshd "$top/opt/ceessh/ceesshd"
+sign com.ceesafe.ceessh.settings "$form"
 sign com.ceesafe.ceessh.tray "$top/Applications/ceessh.app"
 
 mkdir "$work/scripts" "$work/resources"
