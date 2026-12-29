@@ -219,7 +219,7 @@ fn control(i: borrow Install, start: bool) -> String {
     };
     return match (status) {
         0 => String.create(),
-        3 => String.from("Port 22 has another SSH server: turn off Remote Login first"),
+        3 => String.from("Another server has its port: turn off Remote Login, or change the port in Settings"),
         _ => String.from("You may not start or stop it: ask an administrator"),
     };
 }
