@@ -28,10 +28,14 @@ say() { echo "ceesshctl: $*"; }
 fail() { echo "ceesshctl: $*" >&2; exit 1; }
 needRoot() { [ "$(id -u)" = 0 ] || fail "run with sudo"; }
 
-# The TCP ports that the configuration names, 22 without one, each with `any`, or `one` for an address of its own.
+# The TCP ports that the configuration names, 22 without one, each with where ceessh listens on it: an IPv4 address,
+# `v6` for one of IPv6, or `any` for all addresses and for a name.
 ports() {
     "$server" -T -f "$config" 2>/dev/null | awk '
-        function where(a) { return a ~ /^(\*|0\.0\.0\.0|\[?::\]?)$/ ? "any" : "one" }
+        function where(a) {
+            if (a ~ /^(\*|0\.0\.0\.0|\[?::\]?)$/) return "any"
+            return a ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ ? a : a ~ /:/ ? "v6" : "any"
+        }
         $1 == "port" { port[++n] = $2 + 0 }
         $1 == "listenaddress" {
             named = 1
@@ -46,8 +50,8 @@ ports() {
         }'
 }
 
-# Whether something listens on one of them. A server on one address leaves the others free, so for `one` only a server
-# on all of them counts, and for `any`, which $1 may ask for, each.
+# Whether something listens on one of them there; $1 may ask for `any`. A server on another address is not in the way,
+# one on all addresses is.
 portTaken() {
     ports | {
         while read -r port where; do
@@ -85,7 +89,9 @@ if [ -n "$mac" ]; then
     restartServer() { launchctl kickstart -k system/$label >/dev/null; }
     listening() {
         netstat -anp tcp | awk -v p="$1" -v w="$2" '
-            $NF == "LISTEN" && $4 ~ ("[.]" p "$") && (w == "any" || $4 ~ /^[*]/) { n = 1 } END { exit !n }'
+            $NF == "LISTEN" && $4 ~ ("[.]" p "$") &&
+                (w == "any" || $4 ~ /^[*]/ || $4 == w "." p || w == "v6" && $1 ~ /6/) { n = 1 }
+            END { exit !n }'
     }
     # Remote Login, in the system's settings: launchd listens, and starts OpenSSH's server for each connection.
     opensshUnits() { ! loaded com.openssh.sshd || echo "com.openssh.sshd enabled active"; }
@@ -105,11 +111,17 @@ else
     stopServer() { systemctl stop ceesshd.service; }
     keepOff() { systemctl disable ceesshd.service >/dev/null 2>&1; }
     restartServer() { systemctl restart ceesshd.service; }
-    # By the kernel's tables, which have the port in hexadecimal.
+    # By the kernel's tables, in hexadecimal: 127.0.0.1:22 is 0100007F:0016, and an address of IPv6 has 32 digits.
     listening() {
+        address=$2
+        case "$2" in
+            *.*) address=$(printf '%02X%02X%02X%02X' $(printf '%s\n' "$2" | awk -F. '{ print $4 + 0, $3 + 0, $2 + 0, $1 + 0 }')) ;;
+        esac
         cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
-            awk -v p="$(printf ':%04X' "$1")" -v w="$2" '
-                $4 == "0A" && $2 ~ (p "$") && (w == "any" || $2 ~ /^0+:/) { n = 1 } END { exit !n }'
+            awk -v p="$(printf ':%04X' "$1")" -v w="$address" '
+                $4 == "0A" && $2 ~ (p "$") &&
+                    (w == "any" || $2 ~ /^0+:/ || $2 == w p || w == "v6" && length($2) > 13) { n = 1 }
+                END { exit !n }'
     }
     # OpenSSH's units that are in use, one line for each: name, enabled or not, active or not. The socket comes first:
     # while it is there it starts the service again.
