@@ -42,9 +42,9 @@ and the passwords' hashes. New system code: pseudo-terminals, switching user, Co
 
 ## 4. Order of work
 
-Each stage ends with something that runs and is tested against stock clients. **All nine are built.** What is left is a
-real Windows machine and macOS, which nobody has tried: the Unix program is meant for macOS too, and only Linux and CosmoOS
-have run it.
+Each stage ends with something that runs and is tested against stock clients. **All nine are built,**
+and run on Linux, macOS, Windows 10 and 11, and CosmoOS. [install/README.md](../install/README.md) says what nobody has
+tried yet.
 
 1. **Log in and run a command, on Linux.** Version exchange, strict key exchange (the Terrapin fix), Curve25519, Ed25519
    host key and logins, ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC, rekeying, commands, shells on a terminal, exit
@@ -103,7 +103,7 @@ have run it.
 
 | | CosmoOS (its Linux personality) | Windows |
 |---|---|---|
-| Runs, tested | the package, on x86-64 and AArch64, in `make test-ports` | under Wine alone |
+| Runs, tested | the package, on x86-64 and AArch64, in `make test-ports` | on Windows 10 22H2 and Windows 11, x64; not on ARM64 |
 | Rights | as on Linux, but the kernel has no filter of system calls | the process that talks to the client is the system's own account and holds the host keys |
 | Not there | Unix-socket and agent forwarding (a message there carries no Unix socket), login records | Unix sockets, agent, X11, tunnels, `ChrootDirectory` (it refuses the login), `AuthorizedKeysCommand`, host-based logins, `UseDNS`, `HostKeyAgent`, the event log (it has a file) |
 
@@ -151,5 +151,4 @@ package that you choose to install.
 - **Two compiler versions.** `ceetls` needs ceesafec 0.95.77 or later and CosmoOS is pinned to 0.95.69. The CosmoOS port
   would build from a source archive that carries the generated C, as `make dist` does, so the pin can stay.
 - **CosmoOS's 1.3 rules** do not list this work, so its pull request will say you chose it.
-- **Windows** needs a real Windows machine for the last tests: GitHub's runners, or yours. Passwords above all: Wine takes
-  any.
+- **Windows on ARM64** needs a machine of that kind: its programs are built, and nobody has run them.
