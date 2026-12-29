@@ -3,15 +3,19 @@
 rsync_client_check.py - ceessh's rsync.exe on a Windows computer, against rsyncs here.
 
     python3 -I tools/rsync_client_check.py --host me@computer [--program out/ceesshd.exe] [--server unix/out/ceesshd]
-                                           [--rsync /usr/bin/rsync]... [--rounds 20] [--seed 1] [--only TEXT]
+                                           [--rsync /usr/bin/rsync]... [--rounds 20] [--seed 1] [--only TEXT] [--detached]
 
 The computer needs an SSH server that logs this user in without a question and forwards a port, and Windows' ssh. The program
 goes to a new folder in the user's own there. It copies to and from a server here that is started for this, with a key of its
 own, listens on 127.0.0.1 only, and is reached from there through that SSH server. At the end all of it is gone. The other
 side is ceessh's own rsync, and each --rsync (by default all that are here). Exit status 1 if a check fails.
+
+--detached is needed where the computer's own server is Microsoft's: in its sessions Windows' ssh does not read from a pipe
+(`echo x| ssh ...` hangs too), so there the copies are started outside of the session.
 """
 
 import argparse
+import base64
 import hashlib
 import os
 import random
@@ -92,7 +96,7 @@ def change(r, top):
 class Bed:
     def __init__(self, args):
         self.args, self.work = args, Path(tempfile.mkdtemp(prefix="rsync-client-"))
-        self.n = 0
+        self.n = self.k = 0
         self.ssh = ["ssh", "-o", "BatchMode=yes", args.host]
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -115,22 +119,55 @@ class Bed:
         self.shell = (f"ssh -p {self.port} -i {self.home}\\{self.there}\\key -o StrictHostKeyChecking=no "
                       "-o UserKnownHostsFile=NUL -o LogLevel=ERROR -o BatchMode=yes")
         self.me = f"{os.environ['USER']}@127.0.0.1"
-        for _ in range(40):
-            if self.rsync("", "--version")[0] == 0 and self.rsync("", f"-n {self.me}:{self.work}/keys .")[0] == 0:
-                return
-            time.sleep(0.5)
-        raise SystemExit("the server here is not reached from there: " + (self.work / "log").read_text())
+        try:
+            for _ in range(20):
+                if self.rsync("", "--version")[0] == 0 and self.rsync("", f"-n {self.me}:{self.work}/keys .", 60)[0] == 0:
+                    return
+                time.sleep(0.5)
+            why = (self.work / "log").read_text()
+        except subprocess.TimeoutExpired:
+            why = "a copy hangs; does it need --detached?"
+        self.close()
+        raise SystemExit("the server here is not reached from there: " + why)
 
     def run(self, line):
         """A line of cmd.exe there, in the folder of this test once that is there."""
         return subprocess.run([*self.ssh, line], stdin=subprocess.DEVNULL, capture_output=True, timeout=120).stdout.decode("utf-8", "replace")
 
-    def rsync(self, server, words, timeout=300):
-        """rsync.exe there, with `server` for the rsync here; its status, output and errors."""
+    def start(self, server, words):
+        """Starts rsync.exe there, with `server` for the rsync here."""
         path = f"--rsync-path={server}" if server else ""
-        line = f'cd {self.there} && rsync.exe -e "{self.shell}" {path} {words}'
-        r = subprocess.run([*self.ssh, line], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
-        return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), r.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+        line = f'rsync.exe -e "{self.shell}" {path} {words}'
+        if self.args.detached:
+            # The system starts a file with the line, and this waits for the status that it writes.
+            self.k += 1
+            at = f"{self.home}\\{self.there}"
+            batch = f'@cd /d "{at}"\r\n@{line} > c{self.k}.out 2> c{self.k}.err < NUL\r\n@echo %errorlevel% > c{self.k}.tmp\r\n@ren c{self.k}.tmp c{self.k}.end\r\n'
+            script = (f"$ProgressPreference='SilentlyContinue'; $f='{at}\\c{self.k}'; [IO.File]::WriteAllText(\"$f.cmd\", "
+                      f"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{base64.b64encode(batch.encode()).decode()}'))); "
+                      "$null = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{CommandLine=\"cmd /c `\"$f.cmd`\"\"}; "
+                      "while (-not (Test-Path \"$f.end\")) { Start-Sleep -Milliseconds 200 }; "
+                      "foreach ($e in 'out','err') { 'x' + [Convert]::ToBase64String([IO.File]::ReadAllBytes(\"$f.$e\")) }; "
+                      "exit [int](Get-Content \"$f.end\")")
+            line = "powershell -NoProfile -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode()
+        else:
+            line = f"cd {self.there} && {line}"
+        return subprocess.Popen([*self.ssh, line], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def finish(self, p, timeout=300):
+        """Its status, output and errors."""
+        try:
+            out, errors = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            raise
+        if self.args.detached:
+            out, errors = (base64.b64decode(x[1:]) for x in out.split())
+        return p.returncode, *(x.decode("utf-8", "replace").replace("\r\n", "\n") for x in (out, errors))
+
+    def rsync(self, server, words, timeout=300):
+        return self.finish(self.start(server, words), timeout)
 
     def good(self, server, words):
         status, out, errors = self.rsync(server, words)
@@ -266,16 +303,15 @@ def a_connection_that_breaks(bed, server):
     (t / "f").write_bytes(b"old" * 1000)
     bed.good(server, f"-t {bed.me}:{t}/f {far}\\")
     (t / "f").write_bytes(random.Random(2).randbytes(8 * 1024 * 1024))
-    p = subprocess.Popen([*bed.ssh, f'cd {bed.there} && rsync.exe -e "{bed.shell}" {"--rsync-path=" + server if server else ""} --bwlimit=500 -t {bed.me}:{t}/f {far}\\'],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    time.sleep(6)
+    p = bed.start(server, f"--bwlimit=500 -t {bed.me}:{t}/f {far}\\")
+    time.sleep(12 if bed.args.detached else 6)
     # The connection's own processes here: those that this test's server has started.
     for line in subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines():
         pid, parent = map(int, line.split())
         if parent == bed.server.pid:
             os.kill(pid, 15)
-    p.communicate(timeout=60)
-    if p.returncode == 0:
+    status, _, _ = bed.finish(p, 60)
+    if status == 0:
         raise AssertionError("it ended well")
     same(["f"], bed.run(f"dir /b /a {bed.there}\\{far}").split(), "the folder")
     bed.good(server, f"-t {far}\\f {bed.me}:{t}/back")
@@ -291,6 +327,7 @@ def main():
     p.add_argument("--rounds", type=int, default=20)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--only", default="")
+    p.add_argument("--detached", action="store_true")
     args = p.parse_args()
     others = args.rsync or [r for r in ("/usr/bin/rsync", "/opt/homebrew/bin/rsync", "/usr/local/bin/rsync") if os.access(r, os.X_OK)]
     bed, failed = Bed(args), 0

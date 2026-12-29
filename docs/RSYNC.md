@@ -116,6 +116,8 @@ protocol 29 from the other end. The installer puts it in `C:\Program Files\ceess
 - **Ctrl+C** ends the copy as a broken connection does: the old file stays.
 - **A connection that dies silently** is waited for without end, as in any rsync. For copies that run by themselves, give
   `--timeout=60`: they then end with status 30.
+- **Not within a session of Microsoft's SSH server without a terminal:** there Windows' `ssh` never reads from a pipe, and even
+  `echo x| ssh me@server cat` hangs. With a terminal (`ssh -t`), in a window, or started outside of the session, it works.
 - **The exit status** is rsync's: 0, or 23 if something was left out, 24 if a file went meanwhile, 255 if `ssh` could not
   connect.
 
