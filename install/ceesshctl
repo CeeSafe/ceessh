@@ -28,22 +28,33 @@ say() { echo "ceesshctl: $*"; }
 fail() { echo "ceesshctl: $*" >&2; exit 1; }
 needRoot() { [ "$(id -u)" = 0 ] || fail "run with sudo"; }
 
-# The TCP ports that the configuration names: `Port`'s, 22 without one, for each address without a port of its own.
+# The TCP ports that the configuration names, 22 without one, each with `any`, or `one` for an address of its own.
 ports() {
     "$server" -T -f "$config" 2>/dev/null | awk '
-        $1 == "port" { port[++n] = $2 }
+        function where(a) { return a ~ /^(\*|0\.0\.0\.0|\[?::\]?)$/ ? "any" : "one" }
+        $1 == "port" { port[++n] = $2 + 0 }
         $1 == "listenaddress" {
-            if ($2 ~ /^[^:]*:[0-9]+$/ || $2 ~ /\]:[0-9]+$/) { own = $2; sub(/.*:/, "", own); print own; named = 1 } else bare = 1
+            named = 1
+            if ($2 ~ /^[^:]*:[0-9]+$/ || $2 ~ /\]:[0-9]+$/) {
+                own = $2; sub(/.*:/, "", own); sub(/:[0-9]+$/, "", $2); print own + 0, where($2)
+            } else bare[where($2)] = 1
         }
-        END { if (bare || !named) { if (!n) print 22; for (i = 1; i <= n; i++) print port[i] } }'
+        END {
+            if (!named) bare["any"] = 1
+            if (!n) port[n = 1] = 22
+            for (w in bare) for (i = 1; i <= n; i++) print port[i], w
+        }'
 }
 
-# Whether something listens on one of them.
+# Whether something listens on one of them. A server on one address leaves the others free, so for `one` only a server
+# on all of them counts, and for `any`, which $1 may ask for, each.
 portTaken() {
-    for port in $(ports); do
-        ! listening "$port" || return 0
-    done
-    return 1
+    ports | {
+        while read -r port where; do
+            ! listening "$port" "${1:-$where}" || exit 0
+        done
+        exit 1
+    }
 }
 
 # The system's part: what starts and stops services, and which of them are OpenSSH's.
@@ -72,7 +83,10 @@ if [ -n "$mac" ]; then
     }
     keepOff() { launchctl disable system/$label; }
     restartServer() { launchctl kickstart -k system/$label >/dev/null; }
-    listening() { netstat -anp tcp | awk -v p="$1" '$NF == "LISTEN" && $4 ~ ("[.]" p "$") { n = 1 } END { exit !n }'; }
+    listening() {
+        netstat -anp tcp | awk -v p="$1" -v w="$2" '
+            $NF == "LISTEN" && $4 ~ ("[.]" p "$") && (w == "any" || $4 ~ /^[*]/) { n = 1 } END { exit !n }'
+    }
     # Remote Login, in the system's settings: launchd listens, and starts OpenSSH's server for each connection.
     opensshUnits() { ! loaded com.openssh.sshd || echo "com.openssh.sshd enabled active"; }
     stopUnit() {
@@ -94,7 +108,8 @@ else
     # By the kernel's tables, which have the port in hexadecimal.
     listening() {
         cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
-            awk -v p="$(printf ':%04X' "$1")" '$2 ~ (p "$") && $4 == "0A" { n = 1 } END { exit !n }'
+            awk -v p="$(printf ':%04X' "$1")" -v w="$2" '
+                $4 == "0A" && $2 ~ (p "$") && (w == "any" || $2 ~ /^0+:/) { n = 1 } END { exit !n }'
     }
     # OpenSSH's units that are in use, one line for each: name, enabled or not, active or not. The socket comes first:
     # while it is there it starts the service again.
@@ -231,7 +246,7 @@ replace() {
     mkdir -p "$state"
     printf '%s\n' "$units" > "$state/replaced"
     printf '%s\n' "$units" | while read -r unit _ _; do stopUnit "$unit" </dev/null; done
-    if startServer && sleep 2 && running && portTaken; then
+    if startServer && sleep 2 && running && portTaken any; then
         say "ceessh serves in place of OpenSSH's server. Try a new login before you close this one;"
         say "'sudo ceesshctl restore' goes back."
         return 0
@@ -276,7 +291,7 @@ configure() {
 # 3 when another server has a port of ceessh's: the tray says so.
 start() {
     if ! running && portTaken; then
-        echo "ceesshctl: another server has port $(ports | paste -sd ' ' -). If that is OpenSSH's, 'sudo ceesshctl replace' puts ceessh" \
+        echo "ceesshctl: another server has port $(ports | cut -d' ' -f1 | sort -un | paste -sd ' ' -). If that is OpenSSH's, 'sudo ceesshctl replace' puts ceessh" \
             "in its place; or give ceessh another Port in $config" >&2
         exit 3
     fi
