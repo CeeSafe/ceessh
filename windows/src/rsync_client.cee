@@ -1,0 +1,542 @@
+// rsync.exe: this program under that name is an rsync client, which copies files to and from a computer that `ssh` reaches.
+// src/rsync_client.cee reads its command line, and src has the protocol; this is what moves the bytes.
+
+import ceessh;
+
+@header("windows.h")
+extern "C" {
+    fn GetConsoleMode(handle: *mut void, mode: *mut CULong) -> i32;
+    fn SetConsoleOutputCP(page: u32) -> i32;
+    fn GetConsoleOutputCP() -> u32;
+    fn GetSystemDirectoryW(into: *mut u16, units: u32) -> u32;
+}
+
+const RSYNC_HELP: StringView = """
+    rsync of ceessh: copies folders to and from another computer through SSH, and only what has changed.
+
+      rsync [options] FILE... [user@]computer:FOLDER      up
+      rsync [options] [user@]computer:FILE... FOLDER      down
+
+      rsync -av .\\project me@server:backup/               the folder, into backup
+      rsync -av .\\project\\ me@server:backup/              what is in it (a slash at its end)
+      rsync -avn --delete me@server:www/ C:\\www\\          shows what a mirror would copy and delete; without n it does
+
+      -a  folders with all in them, links and times        -v  show the names (-i: and what changes)
+      -n  change nothing, only show                        -z  compress on the way
+      -c  compare what is in the files, not size and time  -u  leave files alone that are newer there
+      -P  show how far it is, and keep a part of a file    -q  show errors only
+      -r -l -t -p -o -g -I -W -O -J -x -L -k               as in any rsync; -a here is -rlt
+      --delete [--delete-after|-before|-delay|-excluded]   delete what the source does not have
+      --max-delete=N --force --ignore-errors
+      --exclude=P --include=P --exclude-from=FILE --include-from=FILE --filter=RULE -F
+      --existing --ignore-existing --size-only --modify-window=S --inplace --partial --mkpath
+      --bwlimit=KB --timeout=S --compress-level=N --numeric-ids --stats --progress
+      -e "ssh -p 2222"       how to reach the computer; ssh is Windows' own (or set RSYNC_RSH)
+      --rsync-path=PROGRAM   rsync there
+
+    The other computer needs rsync, or ceessh with `Subsystem rsync internal-rsync`.
+    """;
+
+/// Whether this program was started by the name of rsync.
+fn isRsyncClient() -> bool {
+    let Ok(path) = Process.executable() else { return false; };
+    let p = path.view();
+    let name = match (p.lastIndexOf("\\")) { Some(i) => p[i + 1..], null => p };
+    return name.equalsIgnoreAsciiCase("rsync.exe");
+}
+
+/// Ends for something wrong with the command line, or before anything was copied.
+fn failRsync(why: StringView) -> never {
+    var line = String.create();
+    line.format($"rsync: {why}\n");
+    Console.writeError(line.view());
+    Process.exit(1);
+}
+
+/// `~\x` is in the user's folder: Windows' shells leave that to the program.
+fn localPath(name: StringView) -> Vector<u8> {
+    if (name == "~" || name.startsWith("~/") || name.startsWith("~\\")) {
+        match (WindowsFiles {}.home("")) {
+            Some(home) => {
+                var out = home.clone();
+                out.extend(windowsSlashes(name[1..].bytes()).view());
+                return out;
+            }
+            null => {}
+        }
+    }
+    return windowsSlashes(name.bytes());
+}
+
+/// A file with rules, as text.
+fn rulesIn(name: StringView) -> String? {
+    let disk = RsyncDisk.create(true);
+    let Ok(bytes) = disk.text(localPath(name).view(), 1024 * 1024) else { return null; };
+    // Windows' editors may begin a file with this.
+    let mark = [0xEFu8, 0xBB, 0xBF];
+    let text = if (bytes.view().startsWith(mark[..])) bytes[3..] else bytes.view();
+    return Some(String.from(StringView.fromUtf8(text) ?? { return null; }));
+}
+
+fn runRsyncClient() -> never {
+    var words = Vector<String>.create();
+    var i: usize = 1;
+    while (i < Process.argumentCount()) {
+        words.push(String.from(Process.argument(i) ?? { failRsync("an argument is not text"); }));
+        i += 1;
+    }
+    if (words.length == 0) {
+        Console.writeLine(RSYNC_HELP);
+        Process.exit(1);
+    }
+    if (words[0].view() == "--server") {
+        failRsync(
+            "this one is a client only. For ceessh to answer rsync, its sshd_config needs: Subsystem rsync internal-rsync",
+        );
+    }
+    let ask = match (RsyncRequest.read(words.view(), true, (name) => rulesIn(name))) {
+        Ok(a) => a,
+        Err(why) => { failRsync(why.view()); }
+    };
+    match (ask) {
+        RsyncAsk.Help => {
+            Console.writeLine(RSYNC_HELP);
+            Process.exit(0);
+        }
+        RsyncAsk.Version => {
+            Console.writeLine($"rsync of {SOFTWARE}  protocol version {RSYNC_PROTOCOL}");
+            Process.exit(0);
+        }
+        RsyncAsk.Run(r) => { copyFiles(r); }
+    }
+}
+
+fn copyFiles(r: RsyncRequest) -> never {
+    let loose = RsyncDisk.create(true);
+    var places = Vector<Vector<u8>>.create();
+    for (name in r.local.view()) {
+        let path = localPath(name.view());
+        if (r.download) {
+            places.push(path);
+            continue;
+        }
+        match (rsyncLocalFiles(loose, path.view())) {
+            Ok(found) => { for (f in found.view()) { places.push(f.clone()); } }
+            Err(why) => { failRsync(why.view()); }
+        }
+    }
+    let o = match (r.options(places.view())) {
+        Ok(o) => o,
+        Err(why) => { failRsync(why.view()); }
+    };
+    let command = match (r.command()) {
+        Ok(c) => c,
+        Err(why) => { failRsync(why.view()); }
+    };
+    let link = startShell(r, command.view());
+    let follows = o.copyLinks || o.copyFolderLinks;
+    let files = RsyncDisk.create(follows);
+    let view = r.view;
+    let shown = RsyncShown {
+        // The console has its own idea of text: names are UTF-8.
+        console: isConsole(STD_OUTPUT_HANDLE),
+        progress: r.progress && !view.quiet,
+        summary: (view.names || r.stats) && !view.quiet,
+        dryRun: r.dryRun,
+        timeout: r.timeout,
+    };
+    if (r.download) {
+        let wanted = r.wanted();
+        converseWithServer(RsyncReceiver.client(files, o, r.rules, wanted, view), link, shown, 0);
+    }
+    let rate = o.rate;
+    converseWithServer(RsyncSender.client(files, o, r.rules, view), link, shown, rate);
+}
+
+/// The program that reaches the server, and the pipes to it.
+struct ShellLink {
+    process: Owned;
+    input: Pipe;
+    output: Pipe;
+}
+
+struct RsyncShown {
+    console: bool;
+    progress: bool;
+    summary: bool;
+    dryRun: bool;
+    timeout: u64;
+}
+
+/// Safety: the mode is written to memory that is there.
+fn isConsole(which: CULong) -> bool {
+    var mode: CULong = 0;
+    return unsafe { GetConsoleMode(GetStdHandle(which), borrow mut mode as *mut CULong) } != 0;
+}
+
+/// The words of `-e`: blanks between them, and quotes around what has some. A `\` is one of a path.
+fn shellWordsOf(text: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    var word = String.create();
+    var inside = false;
+    var any = false;
+    var quote: u8 = 0;
+    for (c in text.bytes()) {
+        if (quote != 0) {
+            if (c == quote) { quote = 0; } else { word.appendUtf8([c][..]); }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            inside = true;
+        } else if (c == ' ' || c == '\t') {
+            if (inside) { out.push(replace(mut word, String.create())); }
+            inside = false;
+        } else {
+            word.appendUtf8([c][..]);
+            inside = true;
+        }
+        any = true;
+    }
+    if (any && inside) { out.push(word); }
+    return out;
+}
+
+/// The file of a program: `ssh` is Windows' own if it is there, and any other is looked for in the folders of PATH. Never in
+/// the folder this runs in, where a file of that name could have come with what is copied.
+/// Safety: the buffer has the units that are said.
+fn programNamed(name: StringView) -> String? {
+    if (name.indexOf("\\").isSome() || name.indexOf("/").isSome()) {
+        return if (exists(name)) Some(String.from(name)) else null;
+    }
+    var file = String.from(name);
+    if (name.indexOf(".").isNull()) { file.append(".exe"); }
+    if (file.view().equalsIgnoreAsciiCase("ssh.exe")) {
+        var room = [0u16; 300];
+        let n = unsafe { GetSystemDirectoryW(borrow mut room[0] as *mut u16, 300) } as usize;
+        if (n > 0 && n < 300) {
+            var own = textOf(room[..n]);
+            own.append("\\OpenSSH\\ssh.exe");
+            if (exists(own.view())) {
+                return Some(own);
+            }
+        }
+    }
+    for (part in (Environment.variable("PATH") ?? "").split(";")) {
+        let folder = part.trim();
+        if (folder.length < 3 || (folder[1] != ':' && !folder.startsWith("\\\\"))) {
+            continue;
+        }
+        var path = String.from(folder);
+        if (!folder.endsWith("\\")) { path.append("\\"); }
+        path.append(file.view());
+        if (exists(path.view())) {
+            return Some(path);
+        }
+    }
+    return null;
+}
+
+/// Starts `ssh` with the server's command. It has the console, on which it asks for a password.
+/// Safety: every pointer is to memory that lives past the call it is given to, with the size it is given with.
+fn startShell(r: borrow RsyncRequest, command: StringView) -> ShellLink {
+    let given = match (borrow r.shell) {
+        Some(s) => s.clone(),
+        null => String.from(Environment.variable("RSYNC_RSH") ?? "ssh"),
+    };
+    let words = shellWordsOf(given.view());
+    if (words.length == 0) { failRsync("-e names no program"); }
+    let file = programNamed(words[0].view()) ?? {
+        var why = String.create();
+        let name = words[0].clone();
+        why.format($"there is no program {name}: Windows has ssh as an optional feature, OpenSSH Client");
+        failRsync(why.view());
+    };
+    var line = String.create();
+    quoted(mut line, file.view());
+    for (w in words[1..]) {
+        line.append(" ");
+        quoted(mut line, w.view());
+    }
+    match (borrow r.user) {
+        Some(u) => {
+            line.append(" -l ");
+            quoted(mut line, u.view());
+        }
+        null => {}
+    }
+    line.append(" ");
+    quoted(mut line, r.host.view());
+    line.append(" ");
+    quoted(mut line, command);
+
+    let give = makePipe(false, false) ?? { failRsync("no pipe can be made"); };
+    let keep = makePipe(true, false) ?? { failRsync("no pipe can be made"); };
+    var toIt = give;
+    var fromIt = keep;
+    toIt.theirs.inherited(true);
+    fromIt.theirs.inherited(true);
+    let errors = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let hasErrors = !errors.isNull() && errors as usize != INVALID;
+    if (hasErrors) {
+        unsafe { SetHandleInformation(errors, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); }
+    }
+    let none = 0 as *mut void;
+    var inherited = [toIt.theirs.h, fromIt.theirs.h, errors];
+    let count: usize = if (hasErrors) 24 else 16;
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST: it inherits these and no other.
+    var list = Attribute.of(0x20002, borrow mut inherited[0] as *mut *mut void as *mut void, count) ?? {
+        failRsync("a program cannot be started");
+    };
+    var startup =
+        Startup.of(list.ptr(), toIt.theirs.h, fromIt.theirs.h, if (hasErrors) errors else none);
+    var started = Started { process: none, thread: none, processId: 0, threadId: 0 };
+    let wideFile = Wide.of(file.view());
+    var wideLine = Wide.of(line.view());
+    let nobody = 0 as *mut SECURITY_ATTRIBUTES;
+    let made = unsafe { CreateProcessW(
+        wideFile.ptr(), wideLine.units.viewMut().ptr, nobody, nobody, 1, EXTENDED_STARTUPINFO_PRESENT, none,
+        0 as *u16, borrow mut startup as *mut Startup as *mut STARTUPINFOW,
+        borrow mut started as *mut Started as *mut PROCESS_INFORMATION,
+    ) };
+    if (made == 0) {
+        let code = lastError();
+        var why = String.create();
+        why.format($"{file} cannot be started: error {code}");
+        failRsync(why.view());
+    }
+    let thread = Owned { h: started.thread };
+    // From now on Ctrl+C ends ssh and not this program, which then sees its pipe end, and leaves no half of a file behind.
+    ignoreInterrupts();
+    toIt.theirs.shut();
+    fromIt.theirs.shut();
+    return ShellLink {
+        process: Owned { h: started.process },
+        input: Pipe.of(replace(mut fromIt.ours, Owned.none())),
+        output: Pipe.of(replace(mut toIt.ours, Owned.none())),
+    };
+}
+
+/// Safety: `SetConsoleCtrlHandler(null, 1)`: this process no longer takes notice of Ctrl+C.
+fn ignoreInterrupts() {
+    let a = systemCall("kernel32.dll", "SetConsoleCtrlHandler");
+    if (a != 0) {
+        let set = a as extern "C" fn(*mut void, i32) -> i32;
+        unsafe { set(0 as *mut void, 1); }
+    }
+}
+
+/// 1234567 as 1,234,567.
+fn grouped(n: u64) -> String {
+    let digits = n.toString();
+    var out = String.create();
+    var i: usize = 0;
+    for (c in digits.view().bytes()) {
+        if (i > 0 && (digits.length - i) % 3 == 0) { out.append(","); }
+        out.appendUtf8([c][..]);
+        i += 1;
+    }
+    return out;
+}
+
+/// Shows on the console how far a file is, over what was there before.
+fn showProgress(p: borrow RsyncProgress, rate: u64) {
+    let share = if (p.size == 0) 100u64 else (p.done.min(p.size) / 1024 * 100 / (p.size / 1024).max(1)).min(100);
+    let done = grouped(p.done);
+    let fast = grouped(rate / 1024);
+    Console.write($"\r  {done}  {share}%  {fast} KB/s        ");
+}
+
+/// How long the server may take to end after the last byte, in milliseconds.
+const RSYNC_LAST_WAIT: u64 = 10000;
+
+/// Moves the bytes between `side` and the server, to the end.
+/// Safety: the process is the one that `startShell` made.
+fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, rate: u64) -> never {
+    var side = one;
+    var link = to;
+    let idle = Owned.event();
+    let began = ticks();
+    var allowance = RsyncAllowance.create(rate, began);
+    // When the server was heard last, and when it was sent something.
+    var heard = began;
+    var spoke = began;
+    let quiet = if (shown.timeout == 0) 5000u64 else (shown.timeout * 1000 / 3).max(1000).min(5000);
+    var status: i32? = null;
+    // The last byte has gone, and the pipe is closed.
+    var closed: u64? = null;
+    var finished: u64? = null;
+    var late = false;
+    // The file that is shown on the console now, since when, and where it was then.
+    var file: usize = 0;
+    var since = began;
+    var from: u64 = 0;
+    var at = began;
+    var isOpen = false;
+    var page = 0u32;
+    if (shown.console) {
+        page = unsafe { GetConsoleOutputCP() };
+        unsafe { SetConsoleOutputCP(65001); }
+    }
+    loop {
+        var moved = false;
+        if (status.isNull()) {
+            match (side.turn()) {
+                RsyncTurn.Busy => { moved = true; }
+                RsyncTurn.Waiting => {}
+                RsyncTurn.Done(s) => { status = Some(s); }
+            }
+        }
+        let now = ticks();
+        let progress = if (shown.progress && shown.console && status.isNull()) side.progress() else null;
+        let news = side.news();
+        let hasNews = news.out.length > 0 || news.errors.length > 0;
+        let other = match (borrow progress) { Some(p) => p.index != file, null => true };
+        if (isOpen && (hasNews || other)) {
+            Console.write("\n");
+            isOpen = false;
+        }
+        if (news.out.length > 0) { Console.write(news.out.view()); }
+        if (news.errors.length > 0) { Console.writeError(news.errors.view()); }
+        match (borrow progress) {
+            Some(p) => {
+                if (other || p.done < from) {
+                    file = p.index;
+                    since = now;
+                    from = p.done;
+                    at = now;
+                } else if (now - at >= 500) {
+                    showProgress(p, (p.done - from) * 1000 / (now - since).max(1));
+                    at = now;
+                    isOpen = true;
+                }
+            }
+            null => { file = 0xFFFFFFFFFFFFFFFF; }
+        }
+        if (now - spoke >= quiet && status.isNull()) {
+            side.keepAlive();
+            spoke = now;
+        }
+
+        let waiting = if (closed.isNull()) side.replies().length else 0;
+        var held = false;
+        if (closed.isNull() && link.output.settle()) {
+            if (link.output.ended) {
+                // What the server said before it went is still to be read.
+                closed = Some(now);
+            } else if (waiting > 0) {
+                let most = allowance.of(waiting, now);
+                held = most == 0;
+                if (most > 0) {
+                    let n = link.output.write(side.replies()[..most]);
+                    side.sent(n);
+                    allowance.sent(n);
+                    spoke = now;
+                    moved = true;
+                }
+            } else {
+                match (status) {
+                    Some(s) => {
+                        // After a copy the server ends by itself, and may have something to say yet: one whose input ends
+                        // before it has read the last of it takes that for a broken connection. After a failure it may
+                        // wait for more, and ends when its input does.
+                        let when = finished ?? now;
+                        finished = Some(when);
+                        let whole = s == 0 || (s >= 23 && s <= 25);
+                        if (!whole || now - when > RSYNC_LAST_WAIT) {
+                            link.output.handle.shut();
+                            closed = Some(now);
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+
+        let hears = !link.input.ended && (status.isSome() || side.hasRoom());
+        if (hears && link.input.settle()) {
+            let n = link.input.waiting().length;
+            if (n > 0) {
+                if (status.isNull()) { side.receive(link.input.waiting()); }
+                link.input.take(n);
+                heard = now;
+                moved = true;
+            }
+            link.input.read();
+            moved = moved || link.input.ended;
+        }
+        if (moved) {
+            continue;
+        }
+
+        if (link.input.ended) {
+            break;
+        }
+        match (closed) {
+            Some(when) => {
+                if (now - when > RSYNC_LAST_WAIT) {
+                    late = true;
+                    break;
+                }
+            }
+            null => {}
+        }
+        if (shown.timeout > 0 && now - heard > shown.timeout * 1000) {
+            side.abandon();
+            Console.writeError($"rsync: nothing came from the server for {shown.timeout} seconds\n");
+            unsafe { TerminateProcess(link.process.h, 255); }
+            Process.exit(30);
+        }
+        // The last one is there so that there is always something to wait for.
+        var handles = Vector<*mut void>.create();
+        if (hears && link.input.busy) { handles.push(link.input.event.h); }
+        if (closed.isNull() && link.output.busy) { handles.push(link.output.event.h); }
+        handles.push(idle.h);
+        waitAny(handles, if (held) 20 else if (isOpen) 500 else 1000);
+    }
+
+    if (isOpen) { Console.write("\n"); }
+    if (status.isNull()) { side.abandon(); }
+    Console.writeError(side.complained());
+    var code: CULong = 0;
+    unsafe {
+        if (late || WaitForSingleObject(link.process.h, truncate<u32>(RSYNC_LAST_WAIT) as CULong) != 0) {
+            TerminateProcess(link.process.h, 255);
+        } else {
+            GetExitCodeProcess(link.process.h, borrow mut code as *mut CULong);
+        }
+    }
+    let theirs = truncate<i32>(low(code).min(255));
+    let totals = side.totals();
+    match (status) {
+        null => {
+            // ssh has said why itself if it could not log in.
+            if (theirs != 255) {
+                Console.writeError(
+                    $"rsync: the connection ended before all was done ({totals.received} bytes came from the server)\n",
+                );
+            }
+            if (totals.received == 0 && (theirs == 127 || theirs == 1 || theirs == 9009)) {
+                Console.writeError(
+                    "rsync: is there an rsync on the server? ceessh is one with the line: Subsystem rsync internal-rsync\n",
+                );
+            }
+        }
+        Some(_) => {
+            if (shown.summary) {
+                let sent = grouped(totals.sent);
+                let received = grouped(totals.received);
+                let size = grouped(totals.size);
+                let both = totals.sent + totals.received;
+                let speed = grouped(both * 1000 / (ticks() - began).max(1));
+                let gain = totals.size.min(1 << 50) * 100 / both.max(1);
+                let whole = gain / 100;
+                let part = gain % 100;
+                let end = if (shown.dryRun) " (DRY RUN)" else "";
+                Console.writeLine($"\nsent {sent} bytes  received {received} bytes  {speed} bytes/sec");
+                Console.writeLine($"total size is {size}  speedup is {whole}.{part:02}{end}");
+            }
+        }
+    }
+    if (page != 0) { unsafe { SetConsoleOutputCP(page); } }
+    let ours = status ?? 12;
+    Process.exit(if (theirs > ours) theirs else ours);
+}

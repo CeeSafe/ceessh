@@ -19,6 +19,7 @@ It reads the `sshd_config`, `authorized_keys` and host keys that you have for Op
 ## What it does
 
 - **rsync, both ways, without rsync on the server:** on Windows, macOS, Linux and CosmoOS. Off until you turn it on.
+- **`rsync` as a command on Windows:** a PC can start copies too, to and from any computer with SSH and rsync.
 - **Files:** SFTP and `scp`, with OpenSSH's extensions.
 - **Sessions:** shells and commands on a real terminal, on Windows too, with PowerShell or `cmd`.
 - **Logins:** keys, certificates, security keys and passwords, or several of them together.
@@ -34,7 +35,8 @@ operating system's. The full list, and what is left out, such as PAM on Linux an
 ## rsync on Windows
 
 Windows has no rsync, and `scp` is slow with many small files and copies everything again each time. ceessh answers rsync
-itself, so the PC needs nothing else. You start the copy on the other computer: a Mac, Linux, or anything with rsync.
+itself, so the PC needs nothing else. You start the copy on the other computer, a Mac, Linux, or anything with rsync; or
+[on the PC](#rsync-from-windows).
 
 **Turn it on,** in one of two ways:
 
@@ -82,6 +84,27 @@ Only what has changed crosses the line: after a change of 4 KB in a file of 8 MB
 - It is tested on Windows 10 22H2 and Windows 11, on x64. Nobody has tried it on ARM64.
 
 Every option, the differences from rsync, and more numbers: [docs/RSYNC.md](docs/RSYNC.md).
+
+### rsync from Windows
+
+The installer also brings a command `rsync`, for PowerShell and `cmd`. It copies to and from any computer that you reach by
+SSH and that has rsync, or ceessh with the line above. (After the installation, open a new window.)
+
+```bat
+rsync -av .\project me@server:backup/
+rsync -av me@server:backup/project C:\work\
+rsync -avn --delete C:\www\ me@server:/srv/www/
+```
+
+- **It uses Windows' own `ssh`,** with your keys and its `config`, and asks for a password as that does. For another port or
+  key: `-e "ssh -p 2222 -i C:\keys\id"`.
+- **Leave out the last `\` between quotes:** Windows reads `"C:\My files\"` as if the quote belonged to the name. Write
+  `"C:\My files/"`.
+- **`-a` is `-rlt` here:** Windows has no Unix permissions or owners, so files on the server keep theirs.
+- **One side has to be another computer.** Between two folders of one PC, use Windows' `robocopy`.
+
+`rsync --help` has the options, and [docs/RSYNC.md](docs/RSYNC.md#the-client-for-windows) the rest. If another rsync is
+installed, that one stays the command.
 
 ### A login for backups only
 
@@ -195,7 +218,8 @@ ceesshd -K C:\ProgramData\ssh\ssh_host_ed25519_key
 net start ceesshd
 ```
 
-A user can also run `ceesshd -f config` there for themselves, without the service.
+A user can also run `ceesshd -f config` there for themselves, without the service. A copy of `ceesshd.exe` that is named
+`rsync.exe` is the rsync client: it needs no installation.
 
 ### Test it
 
@@ -210,6 +234,7 @@ python3 -I tools/timing.py             # whether the new cryptography's time dep
 
 python3 -I tools/windows_check.py --server out/ceesshd.exe …    # OpenSSH's client against it, on Windows or Wine
 python3 -I tools/rsync_windows_check.py --host me@pc            # rsync from here to a test server that it starts on a PC
+python3 -I tools/rsync_client_check.py --host me@pc             # rsync.exe on a PC, to and from a test server here
 ```
 
 `ceesafec test` in `settings/` runs that package's tests. What CeeSafe lacked on the way is in

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- ceessh's .msi, for wixl (msitools): ceesshd.exe as a service, its tray app at login, and its settings app. setup.ps1 does the rest.
+<!-- ceessh's .msi, for wixl (msitools): ceesshd.exe as a service, its tray app at login, its settings app, and rsync.exe. setup.ps1 does the rest.
        msiexec /i ceessh.msi                      an SSH server that has port 22 keeps it
        msiexec /i ceessh.msi REPLACE_OPENSSH=1    in place of Windows' own OpenSSH server, until ceessh is removed -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
@@ -31,6 +31,11 @@
           <Component Id="Settings" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A06" Win64="yes">
             <File Id="ceessh_settings.exe" Name="ceessh-settings.exe" Source="$(var.Files)/ceessh-settings.exe" KeyPath="yes" />
           </Component>
+          <Directory Id="BINDIR" Name="bin">
+            <Component Id="Rsync" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A07" Win64="yes">
+              <File Id="rsync.exe" Source="$(var.Files)/rsync.exe" KeyPath="yes" />
+            </Component>
+          </Directory>
           <Component Id="Setup" Guid="0D6A7C1B-52C1-4E0E-8C55-6B6E7F1D2A03" Win64="yes">
             <File Id="setup.ps1" Source="$(var.Files)/setup.ps1" KeyPath="yes" />
             <File Id="sshd_config" Source="$(var.Files)/sshd_config" />
@@ -55,6 +60,7 @@
       <ComponentRef Id="Server" />
       <ComponentRef Id="Tray" />
       <ComponentRef Id="Settings" />
+      <ComponentRef Id="Rsync" />
       <ComponentRef Id="Setup" />
       <ComponentRef Id="Licenses" />
       <ComponentRef Id="StartMenu" />

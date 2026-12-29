@@ -11,6 +11,7 @@ const USAGE: StringView = """
                                 serve SFTP on standard input and output, as internal-sftp does
            ceesshd -R also|only options command
                                 answer a client's rsync there, as internal-rsync does with these options
+           a copy of this program named rsync.exe is an rsync client: rsync --help
       -D  stay in the foreground (it does, but for the service)
       -e  log to standard error (it does; the service's log is in C:\\ProgramData\\ssh\\logs)
       -d  serve one connection, without a new process, then end
@@ -48,6 +49,7 @@ fn programPath() -> String => match (Process.executable()) {
 };
 
 fn main() {
+    if (isRsyncClient()) { runRsyncClient(); }
     match (Process.argument(1) ?? "") {
         "-S" => { serveSftp(); }
         "-R" => {

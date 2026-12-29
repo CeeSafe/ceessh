@@ -92,6 +92,37 @@ In wildcards `?` stands for one byte, so `é` needs two. `{a,b}` is refused, bec
 `tools/rsync_windows_check.py` tests it from a Mac or Linux with a Windows computer that it can reach by SSH; with
 `--account`, as a user there who is no administrator.
 
+### The client for Windows
+
+`rsync.exe` starts copies on a Windows computer, up and down. It is `ceesshd.exe` under another name, and speaks the same
+protocol 29 from the other end. The installer puts it in `C:\Program Files\ceessh\bin`, at the end of the PATH.
+
+- **The other side:** rsync 2.6.4 or later, macOS's rsync, or ceessh with the `Subsystem` line; all through SSH. Not
+  `rsync://` or `host::module`, and not two folders of one computer.
+- **The program that connects:** Windows' own `ssh`, or what `-e` or `RSYNC_RSH` says. A program without a path is looked for
+  in the PATH, and never in the folder you are in.
+- **Paths here:** `.\x`, `C:\x`, `C:/x` and `~\x`. `*` and `?` are read by the client, since Windows' shells do not. A `[` is one
+  of the name. A host with a name of one letter needs a user before it: `me@c:x`.
+- **Paths there** are taken as you write them, with blanks and `$`; only `~` in front, and `*`, `?` and `[…]` in what you
+  download, mean something to the server's shell.
+- **Options:** `-r -l -t -p -o -g -c -z -u -I -W -O -J -x -L -k -n -v -i -q -P -F -f -e`, `-a` as `-rlt`, the kinds of `--delete`,
+  `--max-delete`, `--force`, `--ignore-errors`, `--exclude`, `--include`, both with `-from`, `--filter`, `--existing`,
+  `--ignore-existing`, `--size-only`, `--modify-window`, `--inplace`, `--partial`, `--mkpath`, `--numeric-ids`, `--bwlimit`,
+  `--timeout`, `--compress-level`, `--stats`, `--progress`, `--rsync-path`. Any other is refused by name, and nothing is copied.
+- **`-a` leaves out `-p -o -g -D`:** to Windows every file is 0644 or 0444, and `-p` would take the right to run from a
+  script on the server.
+- **A server cannot add files:** what you did not ask for, by the first name of its path, ends the copy before anything is
+  written. Within a folder that you asked for, it can still send what it likes.
+- **Ctrl+C** ends the copy as a broken connection does: the old file stays.
+- **A connection that dies silently** is waited for without end, as in any rsync. For copies that run by themselves, give
+  `--timeout=60`: they then end with status 30.
+- **Not within a session of Microsoft's SSH server without a terminal:** there Windows' `ssh` never reads from a pipe, and even
+  `echo x| ssh me@server cat` hangs. With a terminal (`ssh -t`), in a window, or started outside of the session, it works.
+- **The exit status** is rsync's: 0, or 23 if something was left out, 24 if a file went meanwhile, 255 if `ssh` could not
+  connect.
+
+`tools/rsync_client_check.py` tests it.
+
 ### A login for one folder
 
 From ceessh 0.1.8 on, `internal-rsync` can also be all that a login may do, in `authorized_keys` or after `ForceCommand` in the configuration:
