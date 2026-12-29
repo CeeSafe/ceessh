@@ -40,7 +40,7 @@ is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\Prog
 
 ## Not tried yet
 
-- macOS: installing the `.pkg`, and the server as root (it has served the user who runs it).
-- Saving in the settings window with a real administrator's prompt, on Windows and macOS.
+- macOS: `ceesshctl replace` and `restore`, a login of another user than the one at the screen, and that ceessh, left off
+  at installation because of Remote Login, stays off when the Mac restarts.
 - Windows: the ARM64 `.msi`, and removing ceessh. "Open log" in the tray needs an administrator, which the tray is not.
 - Linux: the x86-64 `.rpm`.
