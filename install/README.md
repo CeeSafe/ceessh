@@ -4,7 +4,7 @@
 |---|---|---|---|
 | Debian, Ubuntu (x86-64, ARM64) | `ceessh_VERSION_ARCH.deb` | `linux/packages.sh` (needs dpkg-deb, rpmbuild) | `ceesshctl`, systemd |
 | Fedora and its kin (x86-64, ARM64) | `ceessh-VERSION-1.ARCH.rpm` | the same | the same |
-| Windows 10 1809 and later (x64, ARM64) | `ceessh-VERSION-ARCH.msi` | `windows/msi.sh` (needs wixl) | the icon in the notification area |
+| Windows 10 1809 and later (x64, ARM64) | `ceessh-VERSION-ARCH.msi` | `windows/build.sh` (needs zig), `windows/msi.sh` (needs wixl) | the icon in the notification area |
 | macOS 13 and later (Apple and Intel) | `ceessh-VERSION.pkg` | `macos/build.sh`, `macos/pkg.sh` (on a Mac) | the icon in the menu bar, `ceesshctl` |
 
 **An SSH server that has port 22 keeps it.** Installing ceessh beside one leaves it as it is; taking its place is a step
