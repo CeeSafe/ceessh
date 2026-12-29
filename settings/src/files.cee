@@ -82,7 +82,8 @@ fn filesLike(pattern: StringView) -> Vector<String> {
     let slash = (text.lastIndexOf("/") ?? 0).max(text.lastIndexOf("\\") ?? 0);
     let part = text[slash + 1..];
     if (part.indexOf("*").isNull() && part.indexOf("?").isNull()) {
-        if (File.status(text).isOk()) { out.push(whole.clone()); }
+        // Not File.status, which Windows does not have.
+        if (File.open(text).isOk()) { out.push(whole.clone()); }
         return out;
     }
     let Ok(names) = Directory.list(text[..slash + 1]) else { return out; };

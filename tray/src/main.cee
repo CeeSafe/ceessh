@@ -256,7 +256,9 @@ fn findSettings() -> String {
     let at = me.view().lastIndexOf(mark) ?? { return String.create(); };
     var out = String.from(me.view()[..at]);
     out.append(if (isWindows()) "\\ceessh-settings.exe" else "/Helpers/ceessh Settings.app");
-    return if (File.status(out.view()).isOk()) out else String.create();
+    // Windows has no File.status; the macOS one is a folder.
+    let there = if (isWindows()) File.open(out.view()).isOk() else File.status(out.view()).isOk();
+    return if (there) out else String.create();
 }
 
 /// `CEESSH_TRAY_SERVICE` and `CEESSH_TRAY_HELPER` name others, for tests.
