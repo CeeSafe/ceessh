@@ -1,0 +1,626 @@
+// The command line of an rsync client: what its user asks for, and the command that a server runs for it. An option that is
+// not known here is refused with its name, since leaving one out could lose files.
+
+/// One transfer, in the words of its user.
+public struct RsyncRequest {
+    /// The program that reaches the server (`-e`); null for the usual one.
+    public shell: String?;
+    public user: String?;
+    public host: String;
+    /// Files come from the server.
+    public download: bool;
+    /// The files here: those to send, or the one place they go to.
+    public local: Vector<String>;
+    /// The files there, as their user named them.
+    public remote: Vector<String>;
+    /// The rules, in order, as rsync sends them.
+    public rules: Vector<Vector<u8>>;
+    public view: RsyncView;
+    public progress: bool;
+    public stats: bool;
+    public dryRun: bool;
+    /// Seconds without a byte from the server after which this side gives up; 0 for never.
+    public timeout: u64;
+    /// The options that each side needs to know, as words.
+    here: Vector<String>;
+    there: Vector<String>;
+    path: String;
+}
+
+public enum RsyncAsk {
+    Run(RsyncRequest),
+    Help,
+    Version,
+}
+
+/// The options with a letter, while they are read.
+struct RsyncFlags {
+    letters: [u32; 128];
+    delete: bool;
+}
+
+/// Options that only the receiving side has to know, those for both, and those that say nothing here.
+const RSYNC_FOR_RECEIVER: StringView =
+    " --delete --delete-before --delete-during --delete-after --delete-delay --delete-excluded --force --ignore-errors --partial --size-only --existing --ignore-non-existing --ignore-existing --mkpath ";
+const RSYNC_FOR_BOTH: StringView = " --numeric-ids --inplace ";
+const RSYNC_SAYS_NOTHING: StringView =
+    " --human-readable --no-human-readable --no-inc-recursive --no-i-r --inc-recursive --i-r --protect-args --secluded-args --no-protect-args --old-args --no-motd --outbuf --no-devices --no-specials --no-D ";
+
+/// Long names of the options with a letter.
+const RSYNC_LETTERS: StringView =
+    " recursive=r links=l perms=p times=t owner=o group=g checksum=c compress=z update=u ignore-times=I whole-file=W omit-dir-times=O omit-link-times=J one-file-system=x copy-links=L copy-dirlinks=k verbose=v quiet=q dry-run=n itemize-changes=i archive=a human-readable=h ";
+
+fn inWords(words: StringView, word: StringView) -> bool {
+    var w = String.from(" ");
+    w.append(word);
+    w.append(" ");
+    return words.indexOf(w.view()).isSome();
+}
+
+fn letterOf(name: StringView) -> u8? {
+    var w = String.from(" ");
+    w.append(name);
+    w.append("=");
+    let at = RSYNC_LETTERS.indexOf(w.view()) ?? { return null; };
+    return Some(RSYNC_LETTERS[at + w.length]);
+}
+
+fn refusedOption(option: StringView) -> String {
+    var m = String.create();
+    m.format($"the option {option} is not supported");
+    return m;
+}
+
+impl RsyncRequest {
+    /// Reads the words after the program's name. `drives`: `C:\x` is a file here, and `\` a slash. `text` reads a file here
+    /// for `--exclude-from`, null if it cannot.
+    public fn read(
+        words: Slice<String>,
+        drives: bool,
+        text: borrow mut fn(StringView) -> String?,
+    ) -> Result<RsyncAsk, String> {
+        var r = RsyncRequest {
+            shell: null,
+            user: null,
+            host: String.create(),
+            download: false,
+            local: Vector<String>.create(),
+            remote: Vector<String>.create(),
+            rules: Vector<Vector<u8>>.create(),
+            view: RsyncView { names: false, itemized: false, quiet: false },
+            progress: false,
+            stats: false,
+            dryRun: false,
+            timeout: 0,
+            here: Vector<String>.create(),
+            there: Vector<String>.create(),
+            path: String.from("rsync"),
+        };
+        var f = RsyncFlags {
+            letters: [0u32; 128],
+            delete: false,
+        };
+        // Options for the receiving side alone, whichever that is.
+        var receiver = Vector<String>.create();
+        var both = Vector<String>.create();
+        var places = Vector<String>.create();
+        var ruleFolders = 0;
+        var ended = false;
+        var i: usize = 0;
+        while (i < words.length) {
+            let word = words[i].view();
+            i += 1;
+            if (ended || word.length < 2 || word[0] != '-') {
+                places.push(String.from(word));
+                continue;
+            }
+            if (word == "--") {
+                ended = true;
+                continue;
+            }
+            if (!word.startsWith("--")) {
+                var k: usize = 1;
+                while (k < word.length) {
+                    let c = word[k];
+                    k += 1;
+                    match (c) {
+                        'e' | 'f' => {
+                            var value = word[k..];
+                            if (value.startsWith("=")) { value = value[1..]; }
+                            if (value.length == 0) {
+                                if (i == words.length) {
+                                    return Err(String.from(if (c == 'e') "-e needs a value" else "-f needs a value"));
+                                }
+                                value = words[i].view();
+                                i += 1;
+                            }
+                            if (c == 'e') { r.shell = Some(String.from(value)); } else { r.addFilter(value, text)?; }
+                            k = word.length;
+                        }
+                        'P' => {
+                            receiver.push(String.from("--partial"));
+                            r.progress = true;
+                        }
+                        'F' => {
+                            r.rule(if (ruleFolders == 0) ": /.rsync-filter" else "- .rsync-filter");
+                            ruleFolders += 1;
+                        }
+                        // Windows has no devices, and no other system here makes them from a list.
+                        'D' | 'h' => {}
+                        _ => { f.letter(c)?; }
+                    }
+                }
+                continue;
+            }
+            let halves = word.splitOnce("=");
+            let name = match (halves) { Some(h) => h.left, null => word };
+            // An option that needs a value has it after `=`, or in the next word.
+            var value: StringView = match (halves) { Some(h) => h.right, null => "" };
+            if (halves.isNull() && inWords(
+                " --rsh --rsync-path --exclude --include --exclude-from --include-from --filter --timeout --bwlimit --max-delete --modify-window --compress-level --contimeout --port ",
+                name,
+            )) {
+                if (i == words.length) {
+                    var m = String.create();
+                    m.format($"{name} needs a value");
+                    return Err(m);
+                }
+                value = words[i].view();
+                i += 1;
+            }
+            match (name) {
+                "--help" => { return Ok(RsyncAsk.Help); }
+                "--version" => { return Ok(RsyncAsk.Version); }
+                "--rsh" => { r.shell = Some(String.from(value)); }
+                "--rsync-path" => { r.path = String.from(value); }
+                "--exclude" => { r.addPattern(value, false); }
+                "--include" => { r.addPattern(value, true); }
+                "--exclude-from" | "--include-from" => { r.addPatterns(value, name == "--include-from", text)?; }
+                "--filter" => { r.addFilter(value, text)?; }
+                "--progress" => { r.progress = true; }
+                "--no-progress" => { r.progress = false; }
+                "--stats" => { r.stats = true; }
+                "--timeout" => {
+                    r.timeout = value.parseInt<u64>() ?? { return Err(refusedOption(word)); };
+                    both.push(textOfTwo("--timeout=", value));
+                }
+                "--bwlimit" => {
+                    let rate = rateOf(value) ?? { return Err(refusedOption(word)); };
+                    both.push(textOfTwo("--bwlimit=", rate.view()));
+                }
+                "--compress-level" => {
+                    if (value.parseInt<i32>().isNull()) {
+                        return Err(refusedOption(word));
+                    }
+                    both.push(textOfTwo("--compress-level=", value));
+                }
+                "--max-delete" | "--modify-window" => {
+                    if (value.parseInt<u32>().isNull()) {
+                        return Err(refusedOption(word));
+                    }
+                    receiver.push(textOfTwo(textOfTwo(name, "=").view(), value));
+                }
+                "--del" => {
+                    f.delete = true;
+                    receiver.push(String.from("--delete"));
+                }
+                _ if (halves.isNull() && inWords(RSYNC_FOR_RECEIVER, name)) => {
+                    f.delete = f.delete || name.startsWith("--delete");
+                    receiver.push(String.from(name));
+                }
+                _ if (halves.isNull() && inWords(RSYNC_FOR_BOTH, name)) => { both.push(String.from(name)); }
+                _ if (inWords(RSYNC_SAYS_NOTHING, name)) => {}
+                _ if (halves.isNull()) => {
+                    // `--perms`, `--no-perms` and `--no-p`.
+                    if (name.startsWith("--no-")) {
+                        let long = name[5..];
+                        let c = if (long.length == 1) long[0] else letterOf(long) ?? {
+                            return Err(refusedOption(name));
+                        };
+                        if (!inWords(" r l p t o g c z u W O J x v i ", oneLetter(c).view())) {
+                            return Err(refusedOption(name));
+                        }
+                        f.letters[c as usize] = 0;
+                    } else {
+                        f.letter(letterOf(name[2..]) ?? { return Err(refusedOption(name)); })?;
+                    }
+                }
+                _ => { return Err(refusedOption(name)); }
+            }
+        }
+        if (f.delete && f.letters['r' as usize] == 0) {
+            return Err(String.from("--delete needs -r"));
+        }
+        if (f.delete && f.letters['x' as usize] > 0) {
+            return Err(String.from("-x with --delete is not supported: folders that -x leaves out would be emptied"));
+        }
+        r.places(places.view(), drives)?;
+        r.dryRun = f.letters['n' as usize] > 0;
+        r.view = RsyncView {
+            names: f.letters['v' as usize] > 0 || r.progress,
+            itemized: f.letters['i' as usize] > 0,
+            quiet: f.letters['q' as usize] > 0,
+        };
+
+        // What both sides have to know, for the list has the same form for both; what only the receiving side acts on; and
+        // what only the sending side does.
+        let shared = f.pick("rltpogczxn");
+        let forReceiver = f.pick("uIWOJ");
+        let forSender = f.pick("Lk");
+        var there = String.from("-");
+        for (_ in 0..f.letters['v' as usize].min(3)) { there.append("v"); }
+        there.append(shared.view());
+        there.append(if (r.download) forSender.view() else forReceiver.view());
+        var here = String.from("-");
+        here.append(shared.view());
+        here.append(if (r.download) forReceiver.view() else forSender.view());
+        if (here.length > 1) { r.here.push(here); }
+        if (there.length > 1) { r.there.push(there); }
+        if (r.view.itemized) { r.there.push(String.from("--log-format=%i")); }
+        for (o in both.view()) {
+            r.here.push(o.clone());
+            r.there.push(o.clone());
+        }
+        for (o in receiver.view()) { if (r.download) { r.here.push(o.clone()); } else { r.there.push(o.clone()); } }
+        // The sending side has to know that the other one deletes: it sends its rules then.
+        if (!r.download && f.delete) { r.here.push(String.from("--delete")); }
+        for (o in receiver.view()) {
+            if (!r.download && o.view() == "--delete-excluded") { r.here.push(o.clone()); }
+        }
+        return Ok(RsyncAsk.Run(r));
+    }
+
+    fn rule(borrow mut this, text: StringView) { this.rules.push(textBytes(text)); }
+
+    /// `--exclude` and `--include`, whose pattern may say with `+ ` or `- ` that it is the other.
+    fn addPattern(borrow mut this, pattern: StringView, include: bool) {
+        if (pattern == "!" || pattern.startsWith("+ ") || pattern.startsWith("- ")) {
+            this.rule(pattern);
+            return;
+        }
+        this.rule(textOfTwo(if (include) "+ " else "- ", pattern).view());
+    }
+
+    fn addPatterns(
+        borrow mut this,
+        file: StringView,
+        include: bool,
+        text: borrow mut fn(StringView) -> String?,
+    ) -> Result<void, String> {
+        let all = text(file) ?? {
+            var m = String.create();
+            m.format($"cannot read \"{file}\"");
+            return Err(m);
+        };
+        for (part in all.view().split("\n")) {
+            let line = if (part.endsWith("\r")) part[..part.length - 1] else part;
+            if (line.length > 0 && line[0] != '#' && line[0] != ';') { this.addPattern(line, include); }
+        }
+        return Ok();
+    }
+
+    /// `--filter`, with the words for a rule's kind as rsync sends them.
+    fn addFilter(
+        borrow mut this,
+        filter: StringView,
+        text: borrow mut fn(StringView) -> String?,
+    ) -> Result<void, String> {
+        let rule = filter.trim();
+        if (rule == "!" || rule == "clear") {
+            this.rule("!");
+            return Ok();
+        }
+        let halves = rule.splitOnce(" ") ?? { return Err(textOfTwo("this is not a filter rule: ", rule)); };
+        var kind = halves.left;
+        var more: StringView = "";
+        match (kind.splitOnce(",")) {
+            Some(k) => {
+                kind = k.left;
+                more = k.right;
+            }
+            null => {}
+        }
+        if ((kind == "merge" || kind == ".") && more.length == 0) {
+            let all = text(halves.right) ?? { return Err(textOfTwo("cannot read the file of ", rule)); };
+            for (part in all.view().split("\n")) {
+                let line = part.trim();
+                if (line.length == 0 || line[0] == '#' || line[0] == ';') {
+                    continue;
+                }
+                if (line.startsWith("merge") || line[0] == '.') {
+                    return Err(textOfTwo("a file of rules names another one: ", line));
+                }
+                this.addFilter(line, text)?;
+            }
+            return Ok();
+        }
+        var letter: StringView = match (kind) {
+            "exclude" => "-",
+            "include" => "+",
+            "hide" => "H",
+            "show" => "S",
+            "protect" => "P",
+            "risk" => "R",
+            "dir-merge" => ":",
+            _ => "",
+        };
+        if (letter.length == 0) {
+            this.rule(rule);
+            return Ok();
+        }
+        var line = String.from(letter);
+        line.append(more);
+        line.append(" ");
+        line.append(halves.right);
+        this.rule(line.view());
+        return Ok();
+    }
+
+    /// Which of the names are here, and which on the server.
+    fn places(borrow mut this, places: Slice<String>, drives: bool) -> Result<void, String> {
+        if (places.length < 2) {
+            return Err(String.from("what is to be copied, and where to? For help: rsync --help"));
+        }
+        let last = placeOf(places[places.length - 1].view(), drives)?;
+        this.download = last.isNull();
+        for (k in 0..places.length) {
+            let isLast = k + 1 == places.length;
+            let text = places[k].view();
+            let place = placeOf(text, drives)?;
+            match (borrow place) {
+                Some(p) => {
+                    if (isLast == this.download) {
+                        return Err(String.from("one of the two sides has to be this computer"));
+                    }
+                    if (this.remote.length == 0) {
+                        this.host = p.host.clone();
+                        this.user = match (borrow p.user) { Some(u) => Some(u.clone()), null => null };
+                    } else if (p.host.length > 0 && (p.host != this.host || p.user != this.user)) {
+                        return Err(String.from("all files have to come from one server"));
+                    }
+                    this.remote.push(if (p.path.length == 0) String.from(".") else p.path.clone());
+                }
+                null => {
+                    if (!isLast && this.download) {
+                        return Err(String.from(
+                            "one of the two sides has to be another computer, as in user@computer:folder",
+                        ));
+                    }
+                    if (text.length == 0) {
+                        return Err(String.from("a name is empty"));
+                    }
+                    if (drives && text.indexOf("\"").isSome()) {
+                        return Err(String.from(
+                            "a name has a quote in it: Windows reads \\\" as one. Leave out the last \\, or write /",
+                        ));
+                    }
+                    if (drives && (text.startsWith("\\\\") || text.startsWith("//"))) {
+                        return Err(String.from("folders of other computers (\\\\server\\share) are not supported"));
+                    }
+                    this.local.push(String.from(text));
+                }
+            }
+        }
+        if (this.host.length == 0 || this.host.view()[0] == '-') {
+            return Err(String.from("the name of the server is missing"));
+        }
+        match (borrow this.user) {
+            Some(u) => {
+                if (u.length == 0 || u.view()[0] == '-') {
+                    return Err(String.from("the name of the user is missing"));
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The command for the server, for the shell there to read.
+    public fn command(borrow this) -> Result<String, String> {
+        var line = this.path.clone();
+        line.append(" --server");
+        if (this.download) { line.append(" --sender"); }
+        for (o in this.there.view()) {
+            line.append(" ");
+            line.append(o.view());
+        }
+        line.append(" .");
+        for (p in this.remote.view()) {
+            line.append(" ");
+            line.append(forShell(p.view(), this.download)?.view());
+        }
+        return Ok(line);
+    }
+
+    /// What the side here does. `places` are the files to send, or the one place that files go to.
+    public fn options(borrow this, places: Slice<Vector<u8>>) -> Result<RsyncOptions, String> {
+        var words = Vector<Vector<u8>>.create();
+        if (!this.download) { words.push(textBytes("--sender")); }
+        for (o in this.here.view()) { words.push(textBytes(o.view())); }
+        words.push(textBytes("."));
+        for (p in places) { words.push(p.clone()); }
+        return RsyncOptions.read(words.view());
+    }
+
+    /// The names that were asked for, with their wildcards: what a server may send.
+    public fn wanted(borrow this) -> Vector<RsyncWord> {
+        var out = Vector<RsyncWord>.create();
+        for (p in this.remote.view()) {
+            let text = p.view().bytes();
+            var end = text.length;
+            while (end > 0 && text[end - 1] == '/') { end -= 1; }
+            var from = end;
+            while (from > 0 && text[from - 1] != '/') { from -= 1; }
+            let name = text[from..end];
+            // What is in a folder can have any name, and so can a home folder.
+            let home = from == 0 && name.length > 0 && name[0] == '~';
+            if (isContents(text) || name.length == 0 || home) {
+                out.push(RsyncWord { text: Vector<u8>.create(), pattern: null });
+                continue;
+            }
+            out.push(RsyncWord {
+                text: copyOf(name),
+                pattern: if (hasWildcard(name)) Some(copyOf(name)) else null,
+            });
+        }
+        return out;
+    }
+}
+
+/// Whether a file of the list is, or is in, what `word` asks for; an empty one asks for anything.
+public fn rsyncIsNamed(word: borrow RsyncWord, name: Slice<u8>) -> bool {
+    if (word.text.length == 0) {
+        return true;
+    }
+    let first = name[..name.indexOfByte('/') ?? name.length];
+    return match (borrow word.pattern) {
+        // A name that the server's shell found no file for stands for itself.
+        Some(p) => wildMatches(p.view(), first) || word.text.view() == first,
+        null => word.text.view() == first,
+    };
+}
+
+fn hasWildcard(name: Slice<u8>) -> bool =>
+    name.indexOfByte('*').isSome() || name.indexOfByte('?').isSome() || name.indexOfByte('[').isSome();
+
+fn textOfTwo(a: StringView, b: StringView) -> String {
+    var out = String.from(a);
+    out.append(b);
+    return out;
+}
+
+fn oneLetter(c: u8) -> String {
+    var out = String.create();
+    out.appendChar(c as u32);
+    return out;
+}
+
+/// `--bwlimit` in KiB a second: `500`, `500k` or `2m`.
+fn rateOf(value: StringView) -> String? {
+    var number = value;
+    var times: u64 = 1;
+    if (value.endsWith("k") || value.endsWith("K")) { number = value[..value.length - 1]; }
+    if (value.endsWith("m") || value.endsWith("M")) {
+        number = value[..value.length - 1];
+        times = 1024;
+    }
+    let n = number.parseInt<u64>() ?? { return null; };
+    if (n > 1 << 40) {
+        return null;
+    }
+    return Some((n * times).toString());
+}
+
+impl RsyncFlags {
+    fn letter(borrow mut this, c: u8) -> Result<void, String> {
+        if (c == 'a') {
+            // Owners, groups and permissions are for `-o`, `-g` and `-p`: a system without them would take them from files
+            // that have them.
+            for (l in "rlt".bytes()) { this.letters[l as usize] = 1; }
+            return Ok();
+        }
+        if (c == 'h') {
+            return Ok();
+        }
+        if (!inWords(" r l p t o g c z u I W O J x L k v q n i ", oneLetter(c).view())) {
+            return Err(refusedOption(textOfTwo("-", oneLetter(c).view()).view()));
+        }
+        this.letters[c as usize] += 1;
+        return Ok();
+    }
+
+    /// Those of the letters that are set; `x` twice if it was given twice.
+    fn pick(borrow this, letters: StringView) -> String {
+        var out = String.create();
+        for (c in letters.bytes()) {
+            let n = this.letters[c as usize].min(if (c == 'x') 2 else 1);
+            for (_ in 0..n) { out.appendChar(c as u32); }
+        }
+        return out;
+    }
+}
+
+struct RsyncPlaceName {
+    user: String?;
+    host: String;
+    path: String;
+}
+
+/// A name on a server, `user@host:path`; null for one here.
+fn placeOf(text: StringView, drives: bool) -> Result<RsyncPlaceName?, String> {
+    if (text.startsWith("rsync://")) {
+        return Err(String.from("rsync:// is not supported: use user@computer:folder, which goes through SSH"));
+    }
+    // The address of a computer may have colons, in brackets.
+    let open = text.indexOf("[");
+    var from: usize = 0;
+    let slash = text.indexOf("/") ?? text.length;
+    match (open) {
+        Some(o) => {
+            let isHost = o < slash && (o == 0 || text[o - 1] == '@');
+            if (isHost) { from = text.indexOf("]:") ?? 0; }
+        }
+        null => {}
+    }
+    let colon = from + (text[from..].indexOf(":") ?? { return Ok(null); });
+    let isDrive = drives && colon == 1 && ((text[0] >= 'a' && text[0] <= 'z') || (text[0] >= 'A' && text[0] <= 'Z'));
+    if (isDrive || (from == 0 && slash < colon) || (drives && (text.indexOf("\\") ?? colon) < colon)) {
+        return Ok(null);
+    }
+    if (text[colon + 1..].startsWith(":")) {
+        return Err(String.from("host::module is not supported: use user@computer:folder, which goes through SSH"));
+    }
+    var host = text[..colon];
+    var user: String? = null;
+    match (host.lastIndexOf("@")) {
+        Some(at) => {
+            user = Some(String.from(host[..at]));
+            host = host[at + 1..];
+        }
+        null => {}
+    }
+    if (host.startsWith("[") && host.endsWith("]")) { host = host[1..host.length - 1]; }
+    return Ok(Some(RsyncPlaceName { user: user, host: String.from(host), path: String.from(text[colon + 1..]) }));
+}
+
+/// A name for the shell of the server, which is to read it as it is: but for `~` in front, and for wildcards if files are
+/// asked for.
+fn forShell(name: StringView, wild: bool) -> Result<String, String> {
+    var out = String.create();
+    // Not an option.
+    if (name.startsWith("-")) { out.append("./"); }
+    var i: usize = 0;
+    for (c in name.bytes()) {
+        if (c < 32 || c == 127) {
+            return Err(String.from("a name for the server has a control character"));
+        }
+        let plain = isNameByte(
+            c,
+        ) || c >= 0x80 || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == '=' ||
+            c == ',' || (c == '~' && i == 0) || (wild && (c == '*' || c == '?' || c == '[' || c == ']'));
+        if (!plain) { out.append("\\"); }
+        out.appendUtf8([c][..]);
+        i += 1;
+    }
+    return Ok(out);
+}
+
+/// The files here that a name stands for, whose wildcards no shell of Windows reads. Only `*` and `?` are any: no file there
+/// has them in its name, but many have a bracket.
+public fn rsyncLocalFiles<F: RsyncFiles>(files: borrow F, name: Slice<u8>) -> Result<Vector<Vector<u8>>, String> {
+    var words = Vector<RsyncWord>.create();
+    words.push(RsyncWord { text: textBytes("."), pattern: null });
+    var pattern: Vector<u8>? = null;
+    if (name.indexOfByte('*').isSome() || name.indexOfByte('?').isSome()) {
+        var p = Vector<u8>.create();
+        for (c in name) {
+            if (c == '[') { p.push('\\'); }
+            p.push(c);
+        }
+        pattern = Some(p);
+    }
+    words.push(RsyncWord { text: copyOf(name), pattern: pattern });
+    var found = rsyncExpand(files, words.view())?;
+    let _ = found.remove(0);
+    return Ok(found);
+}

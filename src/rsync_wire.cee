@@ -1,5 +1,5 @@
-// What both directions of rsync share: the bytes from the client and to it, in rsync's frames, and what the program around
-// it calls.
+// What both directions of rsync share: the bytes from the other side and to it, in rsync's frames, and what the program
+// around it calls. Only the server's bytes have frames; the client's go as they are.
 
 /// One side of a session, as the loop that moves the bytes sees it.
 public interface RsyncSide {
@@ -18,6 +18,38 @@ public interface RsyncSide {
     fn turn(borrow mut this) -> RsyncTurn;
     /// The connection is gone, or the session cannot go on: nothing half made is left, but for what `--partial` keeps.
     fn abandon(borrow mut this);
+    /// Where this is the client: what to show its user now, on the standard output and on the standard error stream.
+    fn news(borrow mut this) -> RsyncNews;
+    /// The file whose bytes are on their way, and how far it is.
+    fn progress(borrow this) -> RsyncProgress?;
+    fn totals(borrow this) -> RsyncTotals;
+}
+
+public struct RsyncNews {
+    public out: String;
+    public errors: String;
+}
+
+public struct RsyncProgress {
+    /// Its number in the list.
+    public index: usize;
+    public done: u64;
+    public size: u64;
+}
+
+public struct RsyncTotals {
+    public sent: u64;
+    public received: u64;
+    /// Of all files in the list.
+    public size: u64;
+}
+
+/// What the client's user wants to see.
+public struct RsyncView {
+    /// The names of the files that change; or, itemized, also how.
+    public names: bool;
+    public itemized: bool;
+    public quiet: bool;
 }
 
 /// What `--bwlimit` leaves to send now. The clock is the caller's, in milliseconds.
@@ -64,7 +96,22 @@ struct RsyncWire {
     /// All that has come and gone.
     received: u64;
     delivered: u64;
+    /// This side is the client, whose user sees this.
+    view: RsyncView?;
+    /// The server's frames have begun. Of the one at hand: its head as far as it is here, how much is to come, its tag, and
+    /// the text of a message.
+    framed: bool;
+    head: Vector<u8>;
+    left: usize;
+    tag: u8;
+    text: Vector<u8>;
+    /// The server has sent a frame that rsync does not have.
+    odd: bool;
+    news: RsyncNews;
 }
+
+/// The longest message that is shown whole.
+const RSYNC_LONGEST_MESSAGE: usize = 64 * 1024;
 
 impl RsyncWire {
     /// Both sides begin with their version.
@@ -78,6 +125,14 @@ impl RsyncWire {
             outputAt: 0,
             received: 0,
             delivered: 0,
+            view: null,
+            framed: false,
+            head: Vector<u8>.create(),
+            left: 0,
+            tag: 0,
+            text: Vector<u8>.create(),
+            odd: false,
+            news: RsyncNews { out: String.create(), errors: String.create() },
         };
         little(mut w.output, RSYNC_PROTOCOL);
         return w;
@@ -88,8 +143,114 @@ impl RsyncWire {
         this.input.copyWithin(this.at, 0, left);
         this.input.truncate(left);
         this.at = 0;
-        this.input.extend(bytes);
         this.received += bytes.length as u64;
+        if (this.framed) { this.unframe(bytes); } else { this.input.extend(bytes); }
+    }
+
+    fn isClient(borrow this) -> bool => this.view.isSome();
+
+    fn takeNews(borrow mut this) -> RsyncNews =>
+        replace(mut this.news, RsyncNews { out: String.create(), errors: String.create() });
+
+    /// Takes the server's bytes out of their frames, and shows its messages.
+    fn unframe(borrow mut this, bytes: Slice<u8>) {
+        var at: usize = 0;
+        while (at < bytes.length && !this.odd) {
+            if (this.left == 0) {
+                this.head.push(bytes[at]);
+                at += 1;
+                if (this.head.length < 4) {
+                    continue;
+                }
+                let word = this.head.view().readLE<u32>(0);
+                this.head.clear();
+                this.left = (word & 0xFFFFFF) as usize;
+                this.odd = word >> 24 < 7;
+                if (this.odd) {
+                    return;
+                }
+                this.tag = truncate<u8>((word >> 24) - 7);
+                if (this.left == 0 && this.tag != 0) { this.hear(); }
+                continue;
+            }
+            let n = this.left.min(bytes.length - at);
+            let part = bytes[at..at + n];
+            if (this.tag == 0) {
+                this.input.extend(part);
+            } else {
+                this.text.extend(part[..n.min(RSYNC_LONGEST_MESSAGE - this.text.length)]);
+            }
+            at += n;
+            this.left -= n;
+            if (this.left == 0 && this.tag != 0) { this.hear(); }
+        }
+    }
+
+    /// The server's message is complete.
+    fn hear(borrow mut this) {
+        let text = replace(mut this.text, Vector<u8>.create());
+        this.show(this.tag, text.view());
+    }
+
+    /// Shows the client's user a message, without what a terminal would obey.
+    fn show(borrow mut this, tag: u8, text: Slice<u8>) {
+        let quiet = match (borrow this.view) { Some(v) => v.quiet, null => true };
+        if (tag == RSYNC_DELETED) {
+            // A folder's name has a zero at its end.
+            let folder = text.length > 0 && text[text.length - 1] == 0;
+            let name = shownBytes(if (folder) text[..text.length - 1] else text);
+            let itemized = match (borrow this.view) { Some(v) => v.itemized, null => false };
+            if (!quiet) {
+                this.news.out.append(if (itemized) "*deleting   " else "deleting ");
+                this.news.out.append(name.view());
+                this.news.out.append(if (folder) "/\n" else "\n");
+            }
+            return;
+        }
+        // Errors and warnings; then what is only told. Others say nothing to a user, or are not in this protocol.
+        let wrong = tag == RSYNC_ERROR || tag == 3 || tag == 4 || tag == 5;
+        if (!wrong && (quiet || (tag != RSYNC_INFO && tag != 6 && tag != 7))) {
+            return;
+        }
+        var from: usize = 0;
+        while (from < text.length) {
+            var to = from;
+            while (to < text.length && text[to] != '\n') { to += 1; }
+            let end = if (to > from && text[to - 1] == '\r') to - 1 else to;
+            let line = shownBytes(text[from..end]);
+            let into = if (wrong) borrow mut this.news.errors else borrow mut this.news.out;
+            into.append(line.view());
+            into.append("\n");
+            from = to + 1;
+        }
+    }
+
+    /// Shows a file that changes, in the words of rsync's `-v` and `-i`. `sending`: its bytes go from here.
+    fn tellItem(borrow mut this, list: borrow RsyncList, i: usize, flags: u32, times: bool, sending: bool) {
+        let view = this.view ?? { return; };
+        // What only says how the rest is to be read is no change.
+        let changes = (flags & ~(ITEM_BASIS | ITEM_NAME | ITEM_LOCAL) & 0xFFFF) != 0;
+        let e = borrow list.entries[i];
+        let folder = e.kind == RsyncKind.Folder;
+        let plain = (flags & ITEM_TRANSFER) != 0 || (changes && (folder || (flags & ITEM_LOCAL) != 0));
+        if (view.quiet || (!view.names && !view.itemized) || (if (view.itemized) !changes else !plain)) {
+            return;
+        }
+        if (view.itemized) {
+            let words = itemWords(e.kind, flags, times, sending);
+            this.news.out.append(words.view());
+            this.news.out.append(" ");
+        }
+        let own = list.name(i);
+        let name = shownBytes(if (own.length == 0) ".".bytes() else own);
+        this.news.out.append(name.view());
+        if (folder) { this.news.out.append("/"); }
+        if (e.kind == RsyncKind.Link && e.moreLength > 0) {
+            let target = shownBytes(list.more(i));
+            this.news.out.append(" -> ");
+            this.news.out.append(target.view());
+        }
+        this.news.out.append("\n");
     }
 
     fn hasRoom(borrow this) -> bool => this.input.length - this.at < 2 * RSYNC_CHUNK;
@@ -133,9 +294,61 @@ impl RsyncWire {
         return Ok(true);
     }
 
+    /// The client's side of the greeting: the server's version, and the seed that it has chosen; null until they are here.
+    fn greetServer(borrow mut this, complaint: borrow mut String) -> Result<u32?, RsyncStop> {
+        var r = RsyncReader.of(this.input[this.at..]);
+        let version = r.u32();
+        if (r.short) {
+            return Ok(null);
+        }
+        if (version < RSYNC_PROTOCOL || version > 255) {
+            complaint.append(
+                if (version < RSYNC_PROTOCOL) "rsync: the server's rsync is too old: it needs to be 2.6.4 or later\n"
+                    else "rsync: the server does not answer as rsync: does its shell print something at the login?\n",
+            );
+            return Err(RsyncStop { status: 2 });
+        }
+        let seed = r.u32();
+        if (r.short) {
+            return Ok(null);
+        }
+        let from = this.at + r.at;
+        this.framed = true;
+        let rest = copyOf(this.input[from..]);
+        this.input.clear();
+        this.at = 0;
+        this.unframe(rest.view());
+        return Ok(Some(seed));
+    }
+
+    /// Sends the server the client's rules, and their end, but for those that are for this side alone: a server may take
+    /// one for its own. `sending`: this side sends. `excluded`: what it leaves out goes there, so that a rule that names no
+    /// side is for this one.
+    fn sendRules(borrow mut this, rules: Slice<Vector<u8>>, sending: bool, excluded: bool) {
+        for (r in rules) {
+            let head = r[..blankIn(r.view()) ?? r.length];
+            let kind = if (head.length > 0) head[0] else 0;
+            let forSender = kind == 'H' || kind == 'S' || head.indexOfByte('s').isSome();
+            let forReceiver = kind == 'P' || kind == 'R' || head.indexOfByte('r').isSome();
+            let plain = head.indexOfByte('-').isSome() || head.indexOfByte('+').isSome();
+            let own = if (sending) forSender && !forReceiver else forReceiver && !forSender;
+            if (own || (excluded && plain && !forSender && !forReceiver)) {
+                continue;
+            }
+            little(mut this.plain, truncate<u32>(r.length));
+            this.plain.extend(r.view());
+        }
+        little(mut this.plain, 0);
+    }
+
     /// Puts the answers so far in frames, after the messages that waited for them.
     fn frame(borrow mut this) {
         if (this.plain.length == 0) {
+            return;
+        }
+        if (this.isClient()) {
+            this.output.extend(this.plain.view());
+            this.plain.clear();
             return;
         }
         this.tell();
@@ -154,11 +367,42 @@ impl RsyncWire {
         this.messages.clear();
     }
 
-    /// Sends the client a message; `held` until there is an answer to go behind it.
+    /// Sends the client a message; `held` until there is an answer to go behind it. Where this is the client, shows it.
     fn message(borrow mut this, tag: u8, text: Slice<u8>, held: bool) {
+        if (this.isClient()) {
+            this.show(tag, text);
+            return;
+        }
         this.frame();
         little(mut this.messages, ((7 + tag as u32) << 24) | truncate<u32>(text.length));
         this.messages.extend(text);
         if (!held) { this.tell(); }
     }
+}
+
+/// What has changed of a file, as rsync's manual has it under `--itemize-changes`.
+fn itemWords(kind: RsyncKind, flags: u32, times: bool, sending: bool) -> String {
+    var c = [0x2Eu8; 11];
+    c[0] = if ((flags & ITEM_LOCAL) != 0) 'c' else if ((flags & ITEM_TRANSFER) == 0) '.' else if (sending) '<' else '>';
+    c[1] = match (kind) {
+        RsyncKind.File => 'f',
+        RsyncKind.Folder => 'd',
+        RsyncKind.Link => 'L',
+        RsyncKind.Device => 'D',
+        RsyncKind.Special => 'S',
+    };
+    if ((flags & ITEM_NEW) != 0) {
+        for (i in 2usize..11) { c[i] = '+'; }
+    } else {
+        if ((flags & ITEM_CHANGE) != 0) { c[2] = 'c'; }
+        if ((flags & ITEM_SIZE) != 0 && kind != RsyncKind.Link) { c[3] = 's'; }
+        if ((flags & ITEM_TIME) != 0) { c[4] = if (times) 't' else 'T'; }
+        if ((flags & ITEM_PERMISSIONS) != 0) { c[5] = 'p'; }
+        if ((flags & ITEM_OWNER) != 0) { c[6] = 'o'; }
+        if ((flags & ITEM_GROUP) != 0) { c[7] = 'g'; }
+        var any = false;
+        for (i in 2usize..11) { any = any || c[i] != '.'; }
+        if (!any) { for (i in 2usize..11) { c[i] = ' '; } }
+    }
+    return String.from(StringView.fromUtf8(c[..])!);
 }

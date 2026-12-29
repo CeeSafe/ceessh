@@ -1,7 +1,8 @@
 # What ceessh's .msi does beside copying files; it runs this as the system. By hand, as an administrator:
 #
 #   setup.ps1 install [-User <SID>] [-Replace]    the service ceesshd, a host key and configuration if there are none, a
-#                                                 firewall rule, and for that user the right to start and stop the service
+#                                                 firewall rule, for that user the right to start and stop the service,
+#                                                 and rsync.exe at the end of the PATH
 #   setup.ps1 remove                              takes these away again, except the keys and the configuration
 #
 # An SSH server that has port 22 keeps it, unless -Replace says otherwise; `remove` gives OpenSSH's its place back.
@@ -32,6 +33,23 @@ function StopAndWait($which) {
     if ((Service $which).Status -eq 'Stopped') { return }
     Stop-Service $which -Force
     (Service $which).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+}
+
+# Puts the folder of rsync.exe at the end of the system's PATH, where another rsync comes first; or takes it out.
+function Path($add) {
+    $folder = Join-Path $PSScriptRoot 'bin'
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    # As it is written, with its %SystemRoot%.
+    $was = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $parts = @($was -split ';' | Where-Object { $_.TrimEnd('\') -ne $folder })
+    if ($add) { $parts = @($parts | Where-Object { $_ }) + $folder }
+    $now = $parts -join ';'
+    if ($now -ne $was -and $was) {
+        $key.SetValue('Path', $now, $key.GetValueKind('Path'))
+        # This tells the programs that run, though it changes nothing itself.
+        [Environment]::SetEnvironmentVariable('ceessh-setup', $null, 'Machine')
+    }
+    $key.Close()
 }
 
 function GiveBack {
@@ -76,6 +94,8 @@ function Install {
     }
     if ((Run $program @('-T')) -ne 0) { throw "ceessh cannot serve ${config}: see $log" }
 
+    try { Path $true } catch { Say "rsync is not in the PATH: $_" }
+
     $microsoft = Service 'sshd'
     if ($Replace -eq '1' -and $microsoft -and $microsoft.StartType -ne 'Disabled') {
         $was = "$($microsoft.StartType)"
@@ -117,6 +137,7 @@ function Remove {
     }
     Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     GiveBack
+    try { Path $false } catch { Say "$_" }
     Remove-Item $record -ErrorAction SilentlyContinue
 }
 

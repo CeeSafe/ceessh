@@ -20,6 +20,8 @@ rev=$(sed -n 's/^ceeui = .*rev = "\([0-9a-f]*\)".*/\1/p' "$root/settings/ceesafe
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$server" "$work/ceesshd.exe"
+# The same program is an rsync client under this name.
+cp "$server" "$work/rsync.exe"
 cp "$tray" "$work/ceessh-tray.exe"
 cp "$settings" "$work/ceessh-settings.exe"
 cp "$here/setup.ps1" "$here/sshd_config" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/dist/COPYING" "$root/dist/COPYING.RUNTIME" "$root/settings/NOTICES.txt" "$work/"

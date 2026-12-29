@@ -143,6 +143,15 @@ impl RsyncList {
 
     public fn entry(borrow this, i: usize) -> borrow(this) RsyncEntry => borrow this.entries[i];
 
+    /// The bytes of all files, as rsync counts them.
+    fn size(borrow this) -> u64 {
+        var n: u64 = 0;
+        for (e in this.entries.view()) {
+            if (e.kind == RsyncKind.File || e.kind == RsyncKind.Link) { n = n.wrappingAdd(e.size); }
+        }
+        return n;
+    }
+
     public fn name(borrow this, i: usize) -> Slice<u8> {
         let e = borrow this.entries[i];
         return this.text[e.at..e.at + e.length];

@@ -432,3 +432,105 @@ fn limitsOfRsync() -> Result<void, TestFailure> {
     Check.isTrue(RsyncLimits.read("-d /x/%u", "/home/me", "").isErr(), "no name")?;
     return Ok();
 }
+
+/// What a client's words come to: the server's command, or `!` and why not.
+fn asked(line: StringView) -> String {
+    var words = Vector<String>.create();
+    for (w in line.split(" ")) { words.push(String.from(w)); }
+    return match (RsyncRequest.read(words.view(), true, (name) => rulesFile(name))) {
+        Ok(RsyncAsk.Run(r)) => match (r.command()) {
+            Ok(c) => c,
+            Err(why) => String.from("!"),
+        },
+        Ok(_) => String.from("?"),
+        Err(why) => {
+            var m = String.from("! ");
+            m.append(why.view());
+            m
+        }
+    };
+}
+
+fn rulesFile(name: StringView) -> String? =>
+    if (name == "rules") Some(String.from("# a comment\r\n*.o\r\n\r\n+ keep\n- /x\n")) else null;
+
+@test
+fn commandsOfTheClient() -> Result<void, TestFailure> {
+    for (pair in [
+        "-av x me@pc:y|rsync --server -vrlt . y", "-av me@pc:y x|rsync --server --sender -vrlt . y", "-a C:\\x pc:|rsync --server -rlt . .",
+        "-a pc:a$b;c ./|rsync --server --sender -rlt . a\\$b\\;c", "-a pc:*.txt x|rsync --server --sender -rlt . *.txt",
+        "-a x pc:*|rsync --server -rlt . \\*", "-a x pc:~/y|rsync --server -rlt . ~/y", "-a x pc:-y|rsync --server -rlt . ./-y",
+        "-a x pc:C:\\y|rsync --server -rlt . C:\\\\y", "-a x [::1]:y|rsync --server -rlt . y", "-ap x pc:y|rsync --server -rltp . y",
+        "-aux x pc:y|rsync --server -rltxu . y", "-aux pc:y x|rsync --server --sender -rltx . y",
+        "-a --no-links x pc:y|rsync --server -rt . y", "-a --delete-after x pc:y|rsync --server -rlt --delete-after . y",
+        "-a --delete pc:y x|rsync --server --sender -rlt . y", "-aP x pc:y|rsync --server -rlt --partial . y",
+        "-ai x pc:y|rsync --server -rlt --log-format=%i . y", "-a --bwlimit 2m x pc:y|rsync --server -rlt --bwlimit=2048 . y",
+        "-a --rsync-path=/x/rsync x pc:y|/x/rsync --server -rlt . y", "-a a pc:b pc:c|! one of the two sides has to be this computer",
+        "-a pc:a :b x|rsync --server --sender -rlt . a b", "-a pc:a other:b x|! all files have to come from one server",
+        "-a x y|! one of the two sides has to be another computer, as in user@computer:folder", "-aA x pc:y|! the option -A is not supported",
+        "-a --files-from=z x pc:y|! the option --files-from is not supported", "-t --delete x pc:y|! --delete needs -r",
+        "-a --timeout=x x pc:y|! the option --timeout=x is not supported", "-a -- -x pc:y|rsync --server -rlt . y",
+        "-a x pc::y|! host::module is not supported: use user@computer:folder, which goes through SSH", "-a x -oProxyCommand=z:y|! the option -y is not supported",
+        "-a -- x -oProxyCommand=z:y|! the name of the server is missing", "-a -- x -lroot@pc:y|! the name of the user is missing", "--help|?",
+    ]) {
+        let h = pair.splitOnce("|")!;
+        let got = asked(h.left);
+        Check.equalText(h.right, got.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn rulesOfTheClient() -> Result<void, TestFailure> {
+    var words = Vector<String>.create();
+    for (w in [
+        "-a", "--exclude", "*.tmp", "--include=a b", "--exclude-from=rules", "--filter=dir-merge,n .x", "--filter", "protect y", "-F", "-F", "--exclude=+ z",
+        "--filter=merge rules2", "x", "pc:y",
+    ]) { words.push(String.from(w)); }
+    let r = match (RsyncRequest.read(
+        words.view(),
+        true,
+        (name) => if (name == "rules2") Some(String.from("H q\n# c\ninclude,s w\n")) else rulesFile(name),
+    )) {
+        Ok(RsyncAsk.Run(r)) => r,
+        _ => { return Check.fail("refused"); }
+    };
+    var all = String.create();
+    for (rule in r.rules.view()) {
+        all.append(StringView.fromUtf8(rule.view())!);
+        all.append("|");
+    }
+    Check.equalText(
+        "- *.tmp|+ a b|- *.o|+ keep|- /x|:n .x|P y|: /.rsync-filter|- .rsync-filter|+ z|H q|+s w|",
+        all.view(),
+    )?;
+    return Ok();
+}
+
+/// Whether the first name of `from` lets a server send `name`.
+fn maySend(from: StringView, name: StringView) -> bool {
+    var words = Vector<String>.create();
+    for (w in ["-a", from, "x"]) { words.push(String.from(w)); }
+    match (RsyncRequest.read(words.view(), true, (n) => rulesFile(n))) {
+        Ok(RsyncAsk.Run(r)) => {
+            for (w in r.wanted().view()) { if (rsyncIsNamed(w, name.bytes())) { return true; } }
+            return false;
+        }
+        _ => { return false; }
+    }
+}
+
+@test
+fn onlyWhatWasAskedForComes() -> Result<void, TestFailure> {
+    for (from in ["pc:a/docs", "pc:docs", "pc:~/docs", "pc:*/do*", "pc:/x/[d]ocs"]) {
+        Check.isTrue(maySend(from, "docs"), from)?;
+        Check.isTrue(maySend(from, "docs/in/file"), from)?;
+        Check.isTrue(!maySend(from, "evil"), from)?;
+        Check.isTrue(!maySend(from, ".ssh/authorized_keys"), from)?;
+        Check.isTrue(!maySend(from, "."), from)?;
+    }
+    Check.isTrue(!maySend("pc:docs", "docs2"), "docs2")?;
+    // What is in a folder has names that are not known here.
+    for (from in ["pc:docs/", "pc:docs/.", "pc:", "pc:~"]) { Check.isTrue(maySend(from, "anything"), from)?; }
+    return Ok();
+}

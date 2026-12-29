@@ -34,6 +34,8 @@ is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\Prog
   without a password, and nothing else. Quit leaves the server as it is.
 - **Settings** (the icon's "Settings...") runs without those rights too, and asks for an administrator each time it saves:
   Windows runs `ceessh-settings --install` as one, macOS `ceesshctl configure`. The Linux packages do not have the window.
+- **`rsync` on Windows** is `bin\rsync.exe`, the server's program under another name, at the end of the PATH. Windows that are
+  open do not know of it yet.
 - **Windows' server** can be made on Linux or macOS (`tools/windows.sh`), with ceesafec 0.95.124 or later.
 - **Signing.** `SIGN_APP`, `SIGN_PKG` and `NOTARIZE=1` are for `macos/pkg.sh`. The Windows and Linux packages are not
   signed.
