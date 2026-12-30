@@ -44,5 +44,5 @@ is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\Prog
 
 - macOS: `ceesshctl replace` and `restore`, a login of another user than the one at the screen, and that ceessh, left off
   at installation because of Remote Login, stays off when the Mac restarts.
-- Windows: the ARM64 `.msi`, and removing ceessh. "Open log" in the tray needs an administrator, which the tray is not.
+- Windows: the ARM64 `.msi`. "Open log" in the tray needs an administrator, which the tray is not.
 - Linux: the x86-64 `.rpm`.

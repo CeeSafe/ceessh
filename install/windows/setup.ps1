@@ -3,7 +3,8 @@
 #   setup.ps1 install [-User <SID>] [-Replace]    the service ceesshd, a host key and configuration if there are none, a
 #                                                 firewall rule, for that user the right to start and stop the service,
 #                                                 and rsync.exe at the end of the PATH
-#   setup.ps1 remove                              takes these away again, except the keys and the configuration
+#   setup.ps1 remove                              takes these away again, except the keys and the configuration, and
+#                                                 closes the tray icon
 #
 # An SSH server that has port 22 keeps it, unless -Replace says otherwise; `remove` gives OpenSSH's its place back.
 param([Parameter(Mandatory)][ValidateSet('install', 'remove')][string]$Action, [string]$User = '', [string]$Replace = '')
@@ -130,7 +131,17 @@ function Install {
     }
 }
 
+# Ends the tray icon of this folder in everybody's session: it would stay without its program, and hold the folder.
+function CloseTray {
+    $tray = Join-Path $PSScriptRoot 'ceessh-tray.exe'
+    foreach ($process in Get-Process 'ceessh-tray' -ErrorAction SilentlyContinue | Where-Object Path -eq $tray) {
+        Stop-Process -InputObject $process -Force
+        $null = $process.WaitForExit(5000)
+    }
+}
+
 function Remove {
+    try { CloseTray } catch { Say "the tray icon stays: $_" }
     if (Service $name) {
         try { StopAndWait $name } catch { Say "$_" }
         $null = Run $program @('-U')
