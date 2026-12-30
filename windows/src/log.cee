@@ -1,4 +1,27 @@
-// The log: lines on standard error, which a service's is a file.
+// The log: lines on standard error, which a service's is a file. Only in a file do they begin with the time: a console, or a
+// program that reads them, shows them at once.
+
+@header("windows.h")
+extern "C" {
+    @ctype("SYSTEMTIME")
+    struct SYSTEMTIME;
+    fn GetLocalTime(now: *mut SYSTEMTIME);
+    fn GetFileType(file: *mut void) -> CULong;
+    const FILE_TYPE_DISK: CULong;
+}
+
+/// `SYSTEMTIME`.
+@repr(C)
+struct ClockTime {
+    year: u16;
+    month: u16;
+    dayOfWeek: u16;
+    day: u16;
+    hour: u16;
+    minute: u16;
+    second: u16;
+    millisecond: u16;
+}
 
 const LOG_ERROR: u32 = 2;
 const LOG_INFO: u32 = 3;
@@ -9,6 +32,17 @@ static mut LOG_LEVEL: u32 = LOG_INFO;
 
 fn logLine(text: StringView) { logAt(LOG_INFO, text); }
 
+/// The computer's own time, as `2026-12-30 21:05:11.123 `.
+/// Safety: the system fills in the one record it is given.
+fn timeShown() -> String {
+    var t =
+        ClockTime { year: 0, month: 0, dayOfWeek: 0, day: 0, hour: 0, minute: 0, second: 0, millisecond: 0 };
+    unsafe { GetLocalTime(borrow mut t as *mut ClockTime as *mut SYSTEMTIME); }
+    var s = String.create();
+    s.format($"{t.year:04}-{t.month:02}-{t.day:02} {t.hour:02}:{t.minute:02}:{t.second:02}.{t.millisecond:03} ");
+    return s;
+}
+
 /// One line, with the process it is about.
 /// Safety: the bytes are readable for the call; a line that cannot be written is lost.
 fn logAt(level: u32, text: StringView) {
@@ -16,12 +50,13 @@ fn logAt(level: u32, text: StringView) {
         return;
     }
     let pid = low(unsafe { GetCurrentProcessId() });
-    var line = String.create();
+    let to = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    var line = if (low(unsafe { GetFileType(to) }) == low(FILE_TYPE_DISK)) timeShown() else String.create();
     line.format($"ceesshd[{pid}]: {text}\r\n");
     var moved: CULong = 0;
     unsafe {
         WriteFile(
-            GetStdHandle(STD_ERROR_HANDLE), line.view().bytes().ptr as *void, truncate<u32>(line.length) as CULong,
+            to, line.view().bytes().ptr as *void, truncate<u32>(line.length) as CULong,
             borrow mut moved as *mut CULong, 0 as *mut OVERLAPPED,
         );
     }

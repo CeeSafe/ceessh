@@ -88,6 +88,7 @@ fn serve(source: ConfigSource, config: Config, keys: HostKeys, socket: Socket, p
     };
     c.server.setRekeyBytes(rekeyBytes);
     c.run();
+    if (c.server.loggedIn()) { c.noteEnd(); }
     return c.status;
 }
 
@@ -98,6 +99,24 @@ impl Connection {
         var line = String.create();
         line.format($"{text} from {host} port {port}");
         logLine(line.view());
+    }
+
+    /// The connection of someone who was logged in is over, with what still ran.
+    fn noteEnd(borrow this) {
+        let login = this.login.asBorrow() ?? { return; };
+        let account = login.account.asBorrow() ?? { return; };
+        let user = account.name.view();
+        var running = 0u32;
+        for (s in this.sessions.view()) {
+            match (s) {
+                Some(session) => { if (session.started && !session.reported) { running += 1; } }
+                null => {}
+            }
+        }
+        var line = String.create();
+        line.format($"Closed connection of {user}");
+        if (running > 0) { line.format($" (sessions still running: {running})"); }
+        this.note(line.view());
     }
 
     fn run(borrow mut this) {
@@ -432,6 +451,9 @@ impl Connection {
         }
         let status = s.ended ?? { return Ok(); };
         s.reported = true;
+        var line = String.create();
+        line.format($"session {id} ended with status {status}");
+        this.note(line.view());
         this.server.eof(id)?;
         this.server.exitStatus(id, status)?;
         return this.server.close(id);
