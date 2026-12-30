@@ -8,7 +8,8 @@ rsync_client_check.py - ceessh's rsync.exe on a Windows computer, against rsyncs
 The computer needs an SSH server that logs this user in without a question and forwards a port, and Windows' ssh. The program
 goes to a new folder in the user's own there. It copies to and from a server here that is started for this, with a key of its
 own, listens on 127.0.0.1 only, and is reached from there through that SSH server. At the end all of it is gone. The other
-side is ceessh's own rsync, and each --rsync (by default all that are here). Exit status 1 if a check fails.
+side is ceessh's own rsync, and each --rsync (by default all that are here). Exit status 1 if a check fails. When a copy hangs, what runs on both
+sides is printed before it is stopped.
 
 --detached is needed where the computer's own server is Microsoft's: in its sessions Windows' ssh does not read from a pipe
 (`echo x| ssh ...` hangs too), so there the copies are started outside of the session.
@@ -19,6 +20,7 @@ import base64
 import hashlib
 import os
 import random
+import re
 import shutil
 import socket
 import stat
@@ -159,12 +161,51 @@ class Bed:
         try:
             out, errors = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            self.look(p)
             p.kill()
             p.communicate()
             raise
         if self.args.detached:
             out, errors = (base64.b64decode(x[1:]) for x in out.split())
         return p.returncode, *(x.decode("utf-8", "replace").replace("\r\n", "\n") for x in (out, errors))
+
+    def look(self, p):
+        """Prints what runs and is connected on both sides while a copy hangs: afterwards nobody can tell which side it was."""
+        def here(*words):
+            # A program that is not here, or hangs too, must not cost the rest of the report.
+            try:
+                return subprocess.run(words, capture_output=True, timeout=60).stdout.decode("utf-8", "replace").splitlines()
+            except (subprocess.TimeoutExpired, OSError) as e:
+                print(f"  {words[0]} says nothing: {e}", flush=True)
+                return []
+
+        script = ("$ProgressPreference='SilentlyContinue'; Get-Date -Format 'yyyy-MM-dd HH:mm:ss'; "
+                  "Get-CimInstance Win32_Process -Filter \"Name='rsync.exe' or Name='ssh.exe' or Name='ceesshd.exe'\" | ForEach-Object { "
+                  "\"$($_.ProcessId) of $($_.ParentProcessId) since $($_.CreationDate.ToString('HH:mm:ss')) "
+                  "cpu $(($_.KernelModeTime + $_.UserModeTime) / 10000) ms: $($_.CommandLine)\" }; "
+                  f"netstat -ano | Select-String ':{self.port} '; "
+                  f"Get-ChildItem -Recurse -File '{self.home}\\{self.there}' | ForEach-Object {{ "
+                  "\"$($_.LastWriteTime.ToString('HH:mm:ss')) $($_.Length) $($_.FullName)\" }")
+        print(f"A copy hangs: {time.strftime('%Y-%m-%d %H:%M:%S')} here, its ssh is {p.pid}", flush=True)
+        processes = here("ps", "-axo", "pid,ppid,stat,etime,command")
+        mine = [x for x in processes[1:] if str(self.work) in x or "rsync --server" in x or x.split()[0] in (str(p.pid), str(self.tunnel.pid))]
+        print("\n".join(["  here:", *("    " + x[:200] for x in mine)]))
+        sockets = here("netstat", "-an") if shutil.which("netstat") else here("ss", "-tan")
+        print("\n".join("    " + x for x in sockets if re.search(rf"[.:]{self.port}\s", x)))
+        if sys.platform == "darwin":
+            for x in mine:
+                at = [y.strip()[:100] for y in here("sample", x.split()[0], "1") if "libsystem_kernel" in y or "_dyld_start" in y]
+                print(f"    {x.split()[0]} is at", at[:2])
+        try:
+            print("  the server's log:\n    " + "\n    ".join((self.work / "log").read_text(errors="replace").splitlines()[-8:]))
+        except OSError as e:
+            print("  the server's log cannot be read:", e)
+        print("  there:", flush=True)
+        try:
+            out = self.run("powershell -NoProfile -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode())
+            print("\n".join("    " + x[:300] for x in out.splitlines() if x.strip()), flush=True)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print("    it does not answer:", e, flush=True)
 
     def rsync(self, server, words, timeout=300):
         return self.finish(self.start(server, words), timeout)

@@ -174,6 +174,8 @@ svc start ceesshd      # stops dropbear and takes port 22
 | macOS | `/etc/ceessh/sshd_config` | `/Library/Logs/ceesshd.log` |
 | Linux | `/etc/ceessh/sshd_config` | `journalctl -u ceesshd` |
 
+On Windows each line of the log has the time, and the log says with what status a session ended, and when a connection closed.
+
 On Windows it reads what Windows' own OpenSSH server reads: also each user's `.ssh\authorized_keys`,
 `administrators_authorized_keys` for administrators, and the registry's `DefaultShell`. Windows itself checks passwords.
 
