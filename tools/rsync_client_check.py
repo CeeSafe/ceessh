@@ -172,7 +172,12 @@ class Bed:
     def look(self, p):
         """Prints what runs and is connected on both sides while a copy hangs: afterwards nobody can tell which side it was."""
         def here(*words):
-            return subprocess.run(words, capture_output=True, timeout=60).stdout.decode("utf-8", "replace").splitlines()
+            # A program that is not here, or hangs too, must not cost the rest of the report.
+            try:
+                return subprocess.run(words, capture_output=True, timeout=60).stdout.decode("utf-8", "replace").splitlines()
+            except (subprocess.TimeoutExpired, OSError) as e:
+                print(f"  {words[0]} says nothing: {e}", flush=True)
+                return []
 
         script = ("$ProgressPreference='SilentlyContinue'; Get-Date -Format 'yyyy-MM-dd HH:mm:ss'; "
                   "Get-CimInstance Win32_Process -Filter \"Name='rsync.exe' or Name='ssh.exe' or Name='ceesshd.exe'\" | ForEach-Object { "
@@ -182,21 +187,25 @@ class Bed:
                   f"Get-ChildItem -Recurse -File '{self.home}\\{self.there}' | ForEach-Object {{ "
                   "\"$($_.LastWriteTime.ToString('HH:mm:ss')) $($_.Length) $($_.FullName)\" }")
         print(f"A copy hangs: {time.strftime('%Y-%m-%d %H:%M:%S')} here, its ssh is {p.pid}", flush=True)
+        processes = here("ps", "-axo", "pid,ppid,stat,etime,command")
+        mine = [x for x in processes[1:] if str(self.work) in x or "rsync --server" in x or x.split()[0] in (str(p.pid), str(self.tunnel.pid))]
+        print("\n".join(["  here:", *("    " + x[:200] for x in mine)]))
+        sockets = here("netstat", "-an") if shutil.which("netstat") else here("ss", "-tan")
+        print("\n".join("    " + x for x in sockets if re.search(rf"[.:]{self.port}\s", x)))
+        if sys.platform == "darwin":
+            for x in mine:
+                at = [y.strip()[:100] for y in here("sample", x.split()[0], "1") if "libsystem_kernel" in y or "_dyld_start" in y]
+                print(f"    {x.split()[0]} is at", at[:2])
         try:
-            processes = here("ps", "-axo", "pid,ppid,stat,etime,command")
-            mine = [x for x in processes[1:] if str(self.work) in x or "rsync --server" in x or x.split()[0] in (str(p.pid), str(self.tunnel.pid))]
-            print("\n".join(["  here:", *("    " + x[:200] for x in mine)]))
-            print("\n".join("    " + x for x in here("netstat", "-an") if re.search(rf"[.:]{self.port}\s", x)))
-            if sys.platform == "darwin":
-                for x in mine:
-                    at = [y.strip()[:100] for y in here("sample", x.split()[0], "1") if "libsystem_kernel" in y or "_dyld_start" in y]
-                    print(f"    {x.split()[0]} is at", at[:2])
             print("  the server's log:\n    " + "\n    ".join((self.work / "log").read_text(errors="replace").splitlines()[-8:]))
-            print("  there:", flush=True)
+        except OSError as e:
+            print("  the server's log cannot be read:", e)
+        print("  there:", flush=True)
+        try:
             out = self.run("powershell -NoProfile -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode())
             print("\n".join("    " + x[:300] for x in out.splitlines() if x.strip()), flush=True)
         except (subprocess.TimeoutExpired, OSError) as e:
-            print("  not all could be seen:", e, flush=True)
+            print("    it does not answer:", e, flush=True)
 
     def rsync(self, server, words, timeout=300):
         return self.finish(self.start(server, words), timeout)
