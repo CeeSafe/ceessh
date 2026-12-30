@@ -1,9 +1,8 @@
 # rsync built into ceessh
 
 Written on 2026-12-24 as a plan, on ceessh 0.1.3 (`cffe96d`), after section 3 of [SPEED.md](SPEED.md). **All
-five steps are built: uploads and downloads, on Linux, macOS, Windows and CosmoOS, and logins limited to one folder
-(not tried on CosmoOS).** The next section says what they do; the
-rest is the plan, corrected where the work showed it wrong.
+five steps are built, on Linux, macOS, Windows and CosmoOS: uploads and downloads, and logins limited to one folder.**
+The next section says what they do; the rest is the plan, corrected where the work showed it wrong.
 
 ## What works now
 
@@ -33,6 +32,8 @@ need no rsync on the server:
 - **CosmoOS** has it from its ceessh 0.1.6 package on (`f13788d2`, 26 December 2026): its boot test copies a tree there
   and back three times with each rsync of the host. Before, CosmoOS refused every `open` with `O_PATH`, which that way
   of opening folders uses (until `0b58a871`), and its package was 0.1.5, which lacks the same change as on old kernels.
+  A login for one folder works there from the 0.1.10 package on (`3cda9108`, 30 December 2026), which the boot test
+  tries too, with `-d` in `authorized_keys`; `-R` and `ForceCommand` were not tried there.
 - **Accounts without a shell:** like `internal-sftp`, it does not run the login shell. An account that has `nologin` or
   `git-shell` as its shell, and a key or password to log in with, can copy both ways once this line is there. A `Match`
   block with `ForceCommand` prevents it.
