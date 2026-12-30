@@ -143,7 +143,7 @@ beside them has the checksums.
 Or give ceessh another port and keep both. If that is on Windows, allow the port in the firewall: the installer opens 22 only.
 More, and what nobody has tried yet: [install/README.md](install/README.md).
 
-**CosmoOS** has ceessh 0.1.6 as an optional package. Its own server stays dropbear until you switch:
+**CosmoOS** has ceessh 0.1.10 as an optional package. Its own server stays dropbear until you switch:
 
 ```sh
 pkg install ceessh
