@@ -120,7 +120,23 @@ can only read. Do not give write access to a home folder this way:
 
 ## Install
 
-From the [releases](https://github.com/CeeSafe/ceessh/releases):
+On macOS and Linux (Debian, Ubuntu, Fedora and their kin), in a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CeeSafe/ceessh/main/install/web/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/CeeSafe/ceessh/main/install/web/install.ps1 | iex
+```
+
+Each downloads the newest release's package for the system, checks it against the release's `SHA256SUMS`, and installs it,
+for which the system asks for an administrator. The same line updates ceessh later.
+[install/README.md](install/README.md#the-one-line-installers) has the options, and how to remove it.
+
+Or take the package yourself from the [releases](https://github.com/CeeSafe/ceessh/releases):
 
 | System | File |
 |---|---|
