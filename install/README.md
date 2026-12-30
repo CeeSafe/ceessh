@@ -22,6 +22,24 @@ On Linux and macOS its configuration is `/etc/ceessh/sshd_config`; `replace` mak
 out, and changes nothing if ceessh cannot serve what remains. It uses the host keys in `/etc/ssh`, and makes one if there
 is none. On Windows it reads what Windows' own OpenSSH server reads, in `C:\ProgramData\ssh`.
 
+## The one-line installers
+
+`web/install.sh` (macOS, Linux) and `web/install.ps1` (Windows) download the package above for the system, check it against
+the release's `SHA256SUMS`, on macOS also its signature, and hand it to the system's own installer. They are served from
+`main`, so a change to them reaches everybody when it is merged.
+
+| | macOS, Linux | Windows |
+|---|---|---|
+| Install or update | `curl -fsSL URL/install.sh \| sh` | `irm URL/install.ps1 \| iex` |
+| With an option | `curl -fsSL URL/install.sh \| sh -s -- OPTION` | `& ([scriptblock]::Create((irm URL/install.ps1))) OPTION` |
+| In place of OpenSSH's server | `--replace` | `-Replace` |
+| Remove | `--remove` | `-Remove` |
+| From a folder with the release's files | `--from FOLDER` | `-From FOLDER` |
+| Another version than the newest | `CEESSH_VERSION=0.1.10` in the environment of `sh` | `$env:CEESSH_VERSION = '0.1.10'` before |
+
+`URL` is `https://raw.githubusercontent.com/CeeSafe/ceessh/main/install/web`. The checksums come from the same place as the
+packages: they find a broken download, not a forged release.
+
 ## What to know
 
 - **Linux: no PAM.** `UsePAM yes`, which the distributions set, is left out: no second factor by PAM, no limits from
