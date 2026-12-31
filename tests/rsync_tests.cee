@@ -508,6 +508,22 @@ fn rulesOfTheClient() -> Result<void, TestFailure> {
     return Ok();
 }
 
+@test
+fn timeoutOfTheClient() -> Result<void, TestFailure> {
+    for (pair in ["-a|unsaid", "--timeout=0|0", "--timeout=60|60"]) {
+        let h = pair.splitOnce("|")!;
+        var words = Vector<String>.create();
+        for (w in [h.left, "x", "pc:y"]) { words.push(String.from(w)); }
+        let r = match (RsyncRequest.read(words.view(), true, (n) => rulesFile(n))) {
+            Ok(RsyncAsk.Run(r)) => r,
+            _ => { return Check.fail("refused"); }
+        };
+        let got = match (r.timeout) { Some(n) => n.toString(), null => String.from("unsaid") };
+        Check.equalText(h.right, got.view())?;
+    }
+    return Ok();
+}
+
 /// Whether the first name of `from` lets a server send `name`.
 fn maySend(from: StringView, name: StringView) -> bool {
     var words = Vector<String>.create();

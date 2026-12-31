@@ -40,9 +40,14 @@ const RSYNC_HELP: StringView = """
 /// Whether this program was started by the name of rsync.
 fn isRsyncClient() -> bool {
     let Ok(path) = Process.executable() else { return false; };
-    let p = path.view();
-    let name = match (p.lastIndexOf("\\")) { Some(i) => p[i + 1..], null => p };
-    return name.equalsIgnoreAsciiCase("rsync.exe");
+    return isNamed(path.view(), "rsync.exe");
+}
+
+/// Whether the file at `path` has the name `name`.
+fn isNamed(path: StringView, name: StringView) -> bool {
+    var start: usize = 0;
+    for (i in 0..path.length) { if (path[i] == '\\' || path[i] == '/') { start = i + 1; } }
+    return path[start..].equalsIgnoreAsciiCase(name);
 }
 
 /// Ends for something wrong with the command line, or before anything was copied.
@@ -143,7 +148,9 @@ fn copyFiles(r: RsyncRequest) -> never {
         progress: r.progress && !view.quiet,
         summary: (view.names || r.stats) && !view.quiet,
         dryRun: r.dryRun,
-        timeout: r.timeout,
+        timeout: r.timeout ?? 0,
+        // A server that compares by checksum may read a large file for longer than that, and say nothing.
+        patience: if (r.timeout.isNull() && !o.checksum) RSYNC_PATIENCE else 0,
     };
     if (r.download) {
         let wanted = r.wanted();
@@ -165,7 +172,10 @@ struct RsyncShown {
     progress: bool;
     summary: bool;
     dryRun: bool;
+    /// Seconds without a byte from the server, as the user set it; 0 for no limit.
     timeout: u64;
+    /// Seconds in which nothing moves in either direction, once the server has said something; 0 for no limit.
+    patience: u64;
 }
 
 /// Safety: the mode is written to memory that is there.
@@ -255,6 +265,10 @@ fn startShell(r: borrow RsyncRequest, command: StringView) -> ShellLink {
     for (w in words[1..]) {
         line.append(" ");
         quoted(mut line, w.view());
+    }
+    if (isNamed(file.view(), "ssh.exe")) {
+        // It then notices after about 80 seconds that the connection is dead. The first value counts: one in -e wins.
+        line.append(" -o ServerAliveInterval=20 -o ServerAliveCountMax=3");
     }
     match (borrow r.user) {
         Some(u) => {
@@ -348,6 +362,12 @@ fn showProgress(p: borrow RsyncProgress, rate: u64) {
 /// How long the server may take to end after the last byte, in milliseconds.
 const RSYNC_LAST_WAIT: u64 = 10000;
 
+/// How long `ssh` may take to end by itself after its output has, in milliseconds.
+const RSYNC_EXIT_WAIT: u32 = 500;
+
+/// Without `--timeout`: after how many seconds in which nothing moves a copy is given up.
+const RSYNC_PATIENCE: u64 = 300;
+
 /// Moves the bytes between `side` and the server, to the end.
 /// Safety: the process is the one that `startShell` made.
 fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, rate: u64) -> never {
@@ -359,6 +379,10 @@ fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, ra
     // When the server was heard last, and when it was sent something.
     var heard = began;
     var spoke = began;
+    // When something last moved, in either direction or on this side, and whether the server has said anything yet: before
+    // that `ssh` may be asking for a password.
+    var stirred = began;
+    var greeted = false;
     let quiet = if (shown.timeout == 0) 5000u64 else (shown.timeout * 1000 / 3).max(1000).min(5000);
     var status: i32? = null;
     // The last byte has gone, and the pipe is closed.
@@ -380,7 +404,10 @@ fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, ra
         var moved = false;
         if (status.isNull()) {
             match (side.turn()) {
-                RsyncTurn.Busy => { moved = true; }
+                RsyncTurn.Busy => {
+                    moved = true;
+                    stirred = ticks();
+                }
                 RsyncTurn.Waiting => {}
                 RsyncTurn.Done(s) => { status = Some(s); }
             }
@@ -430,6 +457,7 @@ fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, ra
                     side.sent(n);
                     allowance.sent(n);
                     spoke = now;
+                    if (n > 0) { stirred = now; }
                     moved = true;
                 }
             } else {
@@ -458,6 +486,8 @@ fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, ra
                 if (status.isNull()) { side.receive(link.input.waiting()); }
                 link.input.take(n);
                 heard = now;
+                stirred = now;
+                greeted = true;
                 moved = true;
             }
             link.input.read();
@@ -479,9 +509,18 @@ fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, ra
             }
             null => {}
         }
-        if (shown.timeout > 0 && now - heard > shown.timeout * 1000) {
+        let unheard = shown.timeout > 0 && now - heard > shown.timeout * 1000;
+        if (unheard || (shown.patience > 0 && greeted && status.isNull() && now - stirred > shown.patience * 1000)) {
             side.abandon();
-            Console.writeError($"rsync: nothing came from the server for {shown.timeout} seconds\n");
+            if (isOpen) { Console.write("\n"); }
+            if (unheard) {
+                Console.writeError($"rsync: nothing came from the server for {shown.timeout} seconds\n");
+            } else {
+                Console.writeError(
+                    $"rsync: nothing has moved for {shown.patience} seconds (--timeout=S sets another limit, and --timeout=0 none)\n",
+                );
+            }
+            if (page != 0) { unsafe { SetConsoleOutputCP(page); } }
             unsafe { TerminateProcess(link.process.h, 255); }
             Process.exit(30);
         }
@@ -497,6 +536,10 @@ fn converseWithServer<S: RsyncSide>(one: S, to: ShellLink, shown: RsyncShown, ra
     if (status.isNull()) { side.abandon(); }
     Console.writeError(side.complained());
     var code: CULong = 0;
+    // Windows' ssh does not always end while its input is open, and nobody reads that any more.
+    if (!late && unsafe { WaitForSingleObject(link.process.h, RSYNC_EXIT_WAIT as CULong) } != 0) {
+        link.output.handle.shut();
+    }
     unsafe {
         if (late || WaitForSingleObject(link.process.h, truncate<u32>(RSYNC_LAST_WAIT) as CULong) != 0) {
             TerminateProcess(link.process.h, 255);
