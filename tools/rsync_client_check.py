@@ -22,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -366,6 +367,48 @@ def a_connection_that_breaks(bed, server):
     same(["f"], bed.run(f"dir /b /a {bed.there}\\{far}").split(), "the folder")
     bed.good(server, f"-t {far}\\f {bed.me}:{t}/back")
     same(b"old" * 1000, (t / "back").read_bytes(), "the old file")
+
+
+@check
+def a_server_that_falls_silent(bed, server):
+    """The copy ends by itself: soon if the connection's own process stands still, and after 5 minutes if only its rsync does."""
+    t, far = bed.new()
+    (t / "f").write_bytes(random.Random(3).randbytes(8 * 1024 * 1024))
+
+    def below(top):
+        """The processes that came from `top`, and what each runs."""
+        lines = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout.splitlines()
+        rows = [(int(x[0]), int(x[1]), x[2]) for x in (y.split(None, 2) for y in lines) if len(x) == 3]
+        found, new = {}, {top}
+        while new:
+            more = {pid: command for pid, parent, command in rows if parent in new and pid not in found}
+            found.update(more)
+            new = set(more)
+        return found
+
+    for who, expected, limit in (("connection", 255, 150), ("rsync", 30, 400)):
+        # One server is enough for the long wait; ceessh's own rsync is no process of its own.
+        if who == "rsync" and server != "/usr/bin/rsync":
+            continue
+        p = bed.start(server, f"--bwlimit=500 -t {bed.me}:{t}/f {far}\\")
+        time.sleep(12 if bed.args.detached else 6)
+        stopped = [pid for pid, command in below(bed.server.pid).items() if who == "connection" or "rsync --server" in command]
+        if not stopped:
+            raise AssertionError(f"no {who} to stop")
+        began = time.time()
+        for pid in stopped:
+            os.kill(pid, signal.SIGSTOP)
+        try:
+            status, _, errors = bed.finish(p, limit)
+        finally:
+            for pid in stopped:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        print(f"      {who} stopped: status {status} after {time.time() - began:.0f} s, {errors.strip()!r}", flush=True)
+        same(expected, status, who)
+        same([], bed.run(f"dir /b /a {bed.there}\\{far}").split(), "the folder")
 
 
 def main():

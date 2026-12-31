@@ -115,8 +115,11 @@ protocol 29 from the other end. The installer puts it in `C:\Program Files\ceess
 - **A server cannot add files:** what you did not ask for, by the first name of its path, ends the copy before anything is
   written. Within a folder that you asked for, it can still send what it likes.
 - **Ctrl+C** ends the copy as a broken connection does: the old file stays.
-- **A connection that dies silently** is waited for without end, as in any rsync. For copies that run by themselves, give
-  `--timeout=60`: they then end with status 30.
+- **A connection that dies silently** ends the copy after about 80 seconds with status 255: `ssh` is started with
+  `ServerAliveInterval=20`, which one in `-e` replaces, but not one in your `ssh` configuration.
+- **A server that is there and does nothing** ends it after 5 minutes in which nothing moves, with status 30. `--timeout=S`
+  sets another limit, `--timeout=0` none, and with `-c` there is none unless you set one: a server may read a large file for
+  long. Until the server has said something there is no limit either, as `ssh` may be asking for a password.
 - **Not within a session of Microsoft's SSH server without a terminal:** there Windows' `ssh` never reads from a pipe, and even
   `echo x| ssh me@server cat` hangs. With a terminal (`ssh -t`), in a window, or started outside of the session, it works.
 - **The exit status** is rsync's: 0, or 23 if something was left out, 24 if a file went meanwhile, 255 if `ssh` could not

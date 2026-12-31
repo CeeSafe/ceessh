@@ -19,8 +19,8 @@ public struct RsyncRequest {
     public progress: bool;
     public stats: bool;
     public dryRun: bool;
-    /// Seconds without a byte from the server after which this side gives up; 0 for never.
-    public timeout: u64;
+    /// Seconds without a byte from the server after which this side gives up, 0 for never; null if the user did not say.
+    public timeout: u64?;
     /// The options that each side needs to know, as words.
     here: Vector<String>;
     there: Vector<String>;
@@ -91,7 +91,7 @@ impl RsyncRequest {
             progress: false,
             stats: false,
             dryRun: false,
-            timeout: 0,
+            timeout: null,
             here: Vector<String>.create(),
             there: Vector<String>.create(),
             path: String.from("rsync"),
@@ -181,7 +181,7 @@ impl RsyncRequest {
                 "--no-progress" => { r.progress = false; }
                 "--stats" => { r.stats = true; }
                 "--timeout" => {
-                    r.timeout = value.parseInt<u64>() ?? { return Err(refusedOption(word)); };
+                    r.timeout = Some(value.parseInt<u64>() ?? { return Err(refusedOption(word)); });
                     both.push(textOfTwo("--timeout=", value));
                 }
                 "--bwlimit" => {
